@@ -644,7 +644,7 @@ TASK_FILTERS: dict[str, dict[str, Any]] = {
 # max_ram_gb cap gates model-pull validation in install.sh and the profile
 # server. The active default is 64gb (fits M5 / mid GPU class).
 
-PROFILES_VERSION = 38  # bump to force-refresh preset profiles on all machines
+PROFILES_VERSION = 39  # bump to force-refresh preset profiles on all machines
 
 DEFAULT_PROFILES = {
     "version": PROFILES_VERSION,
@@ -691,8 +691,15 @@ DEFAULT_PROFILES = {
                 "code": "qwen3.6:27b-coding-mxfp8",
                 "general": "qwen3.8:27b-mlx",
                 "reasoning": "qwen3.8:27b-mlx",
-                "long_context": "qwen3.8:27b-mlx",
-                "translation": "qwen3.8:27b-mlx",
+                # Qwen4-35B-A3B (2026-12-04 bake-off vs qwen3.8:27b-mlx):
+                # 4-6x the prefill (a 154K-token prompt in ~100s; the dense
+                # 27B can't fit one in the 300s MCP timeout) and won blind
+                # translation 4/5. Both tasks run think-off, which sidesteps
+                # its thinking-mode runaways — why general/reasoning stay on
+                # 3.8. ~24-26GB resident (n-gram table is mmapped). Needs
+                # Ollama >=0.40.21.
+                "long_context": "qwen4:35b-a3b-nvfp4",
+                "translation": "qwen4:35b-a3b-nvfp4",
                 "vision": "qwen3.8:27b",
                 "transcription": "whisper-v3-turbo",
                 "decision": LAYA_MULTILINGUAL_REPO,
@@ -727,8 +734,9 @@ DEFAULT_PROFILES = {
                 # qwen3.6:27b-mlx-bf16). Same tag the 64gb tier uses.
                 "general": "qwen3.8:27b-mlx",
                 "reasoning": "qwen3.8:27b-mlx",
-                "long_context": "qwen3.8:27b-mlx",
-                "translation": "qwen3.8:27b-mlx",
+                # Same Qwen4 split as the 64gb tier (see the comment there).
+                "long_context": "qwen4:35b-a3b-nvfp4",
+                "translation": "qwen4:35b-a3b-nvfp4",
                 "vision": "qwen3.8:27b",
                 "transcription": "whisper-v3-turbo",
                 "decision": LAYA_MULTILINGUAL_REPO,
@@ -835,8 +843,11 @@ def warm_model_names(data: dict) -> set[str]:
 # structured output). Additive: a family with no entry gets {} and is
 # unchanged. mlx-openai-server models are NOT here — that path already
 # defaults to temp 0.7 (verified from the live server env).
+# qwen4 bakes the same 1.0; 0.7 matches Qwen's non-thinking recommendation
+# and is what the 2026-12-04 bake-off validated.
 OLLAMA_SAMPLING_OVERRIDES: dict[str, dict[str, float]] = {
     "qwen3": {"temperature": 0.7},
+    "qwen4": {"temperature": 0.7},
 }
 
 

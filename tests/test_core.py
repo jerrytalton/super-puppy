@@ -502,7 +502,8 @@ class TestOllamaSampling:
         Modelfile, and top_p/top_k there are already correct so we leave them."""
         from lib.models import ollama_sampling
         for tag in ("qwen3.8:27b-mlx", "qwen3.8:27b",
-                    "qwen3-coder-next:latest", "qwen3.8-uncensored:27b"):
+                    "qwen3-coder-next:latest", "qwen3.8-uncensored:27b",
+                    "qwen4:35b-a3b-nvfp4", "qwen4:35b-a3b-q4_K_M"):
             assert ollama_sampling(tag) == {"temperature": 0.7}, tag
 
     def test_non_qwen_models_untouched(self):
@@ -528,7 +529,7 @@ class TestAutopull:
         prof = DEFAULT_PROFILES["profiles"]["128gb"]
         assert profile_ollama_models(prof) == {
             "qwen3-coder-next:latest", "qwen3.8:27b-mlx", "qwen3.8:27b",
-            "qwen3-embedding:8b",
+            "qwen4:35b-a3b-nvfp4", "qwen3-embedding:8b",
         }
 
     def test_profile_ollama_models_namespaced_tag_is_ollamas(self):
