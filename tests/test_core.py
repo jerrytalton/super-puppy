@@ -24,6 +24,10 @@ for mod_name in ("rumps", "objc", "AppKit", "WebKit"):
 
 # objc.typedSelector must return a passthrough decorator
 sys.modules["objc"].typedSelector = lambda sig: lambda fn: fn
+# LocalModelsApp must be a real class for object.__new__; with a MagicMock
+# base these tests only passed when another test module installed one first.
+if "rumps" in _MACOS_STUBS:
+    _MACOS_STUBS["rumps"].App = type("App", (), {})
 
 import app.menubar as menubar
 
@@ -502,7 +506,8 @@ class TestOllamaSampling:
         Modelfile, and top_p/top_k there are already correct so we leave them."""
         from lib.models import ollama_sampling
         for tag in ("qwen3.8:27b-mlx", "qwen3.8:27b",
-                    "qwen3-coder-next:latest", "qwen3.8-uncensored:27b"):
+                    "qwen3-coder-next:latest", "qwen3.8-uncensored:27b",
+                    "qwen4:35b-a3b-nvfp4", "qwen4:35b-a3b-q4_K_M"):
             assert ollama_sampling(tag) == {"temperature": 0.7}, tag
 
     def test_non_qwen_models_untouched(self):
@@ -528,7 +533,7 @@ class TestAutopull:
         prof = DEFAULT_PROFILES["profiles"]["128gb"]
         assert profile_ollama_models(prof) == {
             "qwen3-coder-next:latest", "qwen3.8:27b-mlx", "qwen3.8:27b",
-            "qwen3-embedding:8b",
+            "qwen4:35b-a3b-nvfp4", "qwen3-embedding:8b",
         }
 
     def test_profile_ollama_models_namespaced_tag_is_ollamas(self):
@@ -763,6 +768,333 @@ class TestAutopull:
         import app.menubar as menubar
         assert menubar.autopull_due(
             needed={"a:1"}, installed={"a:1"}, failed_at={}, now=0.0) == []
+
+
+# Captured live from Homebrew's Ollama 0.40.20 pulling qwen4:35b-a3b-nvfp4.
+OLLAMA_TOO_OLD_PULL_STREAM = [
+    b'{"status":"pulling manifest"}',
+    b'{"error":"pull model manifest: 412: \\nThe model you are attempting to '
+    b'pull requires a newer version of Ollama.\\n\\nPlease download the latest '
+    b'version at:\\n\\n\\thttps://ollama.com/download\\n"}',
+]
+
+
+@pytest.fixture()
+def fake_ollama():
+    """A real HTTP server speaking the three Ollama endpoints the version
+    check reads. Tests set `.version`, `.tags`, and `.requires`."""
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    state = MagicMock()
+    state.version = "0.40.21"
+    state.tags = []
+    state.requires = {}
+    state.show_fails = set()
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def _send(self, body):
+            data = json.dumps(body).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+        def do_GET(self):
+            if self.path == "/api/version":
+                self._send({"version": state.version})
+            elif self.path == "/api/tags":
+                self._send({"models": [{"name": t} for t in state.tags]})
+            else:
+                self.send_error(404)
+
+        def do_POST(self):
+            if self.path != "/api/show":
+                self.send_error(404)
+                return
+            length = int(self.headers["Content-Length"])
+            model = json.loads(self.rfile.read(length))["model"]
+            if model in state.show_fails:
+                self.send_error(500)
+                return
+            self._send({"requires": state.requires.get(model, ""),
+                        "details": {}})
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    state.port = server.server_address[1]
+    yield state
+    server.shutdown()
+
+
+def _version_check_app(port, active_tasks):
+    app = object.__new__(menubar.LocalModelsApp)
+    app.ollama_port = port
+    app.ollama_version = ""
+    app._ollama_outdated = {}
+    app._ollama_outdated_notified = set()
+    app._ollama_outdated_lock = threading.Lock()
+    app._autopull_failed_at = {}
+    app._autopull_cancel = threading.Event()
+    app._autopull_start_notified = set()
+    app._autopull_fail_notified = set()
+    app._autopull_current = None
+    app._autopull_lock = threading.Lock()
+    app._autopull_thread = None
+    app.conf = {}
+    app._profiles = {"active": "p", "profiles": {"p": {"tasks": active_tasks}}}
+    return app
+
+
+def _no_hf_or_mlx_pulls():
+    return (patch.object(menubar, "profile_hf_models", return_value=set()),
+            patch.object(menubar, "profile_mlx_subfolder_models",
+                         return_value=set()))
+
+
+class TestOllamaVersionCheck:
+    """A profile pick can need a newer Ollama than the machine runs (Qwen4
+    needs 0.40.21). Without this check the fleet sees only "Model download
+    failed", or chat errors after Restart Ollama swaps in an older binary."""
+
+    def test_shortfalls_compare_versions_numerically(self):
+        """"0.40.9" sorts after "0.40.21" as a string; comparing that way
+        would flag the wrong models in both directions."""
+        assert menubar.ollama_requirement_shortfalls("0.40.9", {
+            "new:1": "0.40.21", "old:1": "0.32.12",
+            "same:1": "0.40.9", "unknown:1": "",
+        }) == {"new:1": "0.40.21"}
+        assert menubar.ollama_requirement_shortfalls(
+            "0.40.21", {"a:1": "0.40.9"}) == {}
+
+    def test_shortfalls_treat_prerelease_as_its_release(self):
+        assert menubar.ollama_requirement_shortfalls(
+            "0.40.21-rc1", {"a:1": "0.40.21"}) == {}
+
+    def test_shortfalls_skip_unknown_server_versions(self):
+        """Source builds report "0.0.0" (upstream version/version.go);
+        flagging every model on one would be a false alarm."""
+        for unknown in ("0.0.0", "dev", ""):
+            assert menubar.ollama_requirement_shortfalls(
+                unknown, {"a:1": "0.40.21"}) == {}, unknown
+
+    def test_update_advice_follows_the_binary_restart_launches(self, tmp_path):
+        """With both installed, Restart Ollama launches Homebrew's. Telling
+        that user to update the app sends them around the same loop."""
+        cellar = tmp_path / "Cellar/ollama/0.40.20/bin/ollama"
+        app_bin = tmp_path / "Applications/Ollama.app/Contents/Resources/ollama"
+        for target in (cellar, app_bin):
+            target.parent.mkdir(parents=True)
+            target.write_text("")
+        brew_link = tmp_path / "brew-ollama"
+        brew_link.symlink_to(cellar)
+        app_link = tmp_path / "usr-local-ollama"
+        app_link.symlink_to(app_bin)
+        assert "brew upgrade ollama" in menubar.ollama_update_advice(str(brew_link))
+        assert "Ollama app" in menubar.ollama_update_advice(str(app_link))
+        assert "Ollama app" not in menubar.ollama_update_advice(str(brew_link))
+        assert menubar.ollama_update_advice(None)
+
+    def test_autopull_stream_raises_on_ollama_too_old(self):
+        """Ollama's 412 refusal is not a transient failure: the user has to
+        update Ollama, so it must not fold into the generic failure path."""
+        import io
+
+        class FakeResp(io.BytesIO):
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+        dummy = MagicMock()
+        dummy._autopull_cancel = threading.Event()
+        resp = FakeResp(b"".join(l + b"\n" for l in OLLAMA_TOO_OLD_PULL_STREAM))
+        with patch.object(menubar.urllib.request, "urlopen", return_value=resp):
+            with pytest.raises(menubar.OllamaTooOldError):
+                menubar.LocalModelsApp._autopull_stream(
+                    dummy, "http://localhost:1", "qwen4:35b-a3b-nvfp4")
+
+    def test_check_flags_installed_model_and_notifies_once(self, fake_ollama):
+        """The Restart-Ollama trap: an older binary comes up under models it
+        can't run. /api/show's `requires` names the version needed."""
+        fake_ollama.version = "0.40.20"
+        fake_ollama.tags = ["qwen4:35b-a3b-nvfp4", "qwen3.8:27b", "extra:1"]
+        fake_ollama.requires = {"qwen4:35b-a3b-nvfp4": "0.40.21",
+                                "qwen3.8:27b": "0.32.12",
+                                "extra:1": "9.9.9"}
+        app = _version_check_app(fake_ollama.port, {
+            "long_context": "qwen4:35b-a3b-nvfp4", "vision": "qwen3.8:27b"})
+        with patch.object(menubar, "load_profiles", return_value=app._profiles), \
+             patch.object(menubar.rumps, "notification") as notify:
+            app._check_ollama_requirements()
+            app._check_ollama_requirements()
+        assert app.ollama_version == "0.40.20"
+        assert app._ollama_outdated == {"qwen4:35b-a3b-nvfp4": "0.40.21"}
+        notify.assert_called_once()
+        body = notify.call_args.args[2]
+        assert "0.40.20" in body and "0.40.21" in body
+        assert "qwen4:35b-a3b-nvfp4" in body
+
+    def test_upgrade_clears_stale_verdicts_and_retry_cooldown(self, fake_ollama):
+        """After the user updates Ollama, a refused pull must retry on the
+        next warm tick, not wait out the hour-long failure cooldown."""
+        fake_ollama.version = "0.40.21"
+        app = _version_check_app(fake_ollama.port, {
+            "long_context": "qwen4:35b-a3b-nvfp4"})
+        app.ollama_version = "0.40.20"
+        app._ollama_outdated = {"qwen4:35b-a3b-nvfp4": ""}
+        app._autopull_failed_at = {"qwen4:35b-a3b-nvfp4": time.time(),
+                                   "other:1": time.time()}
+        with patch.object(menubar, "load_profiles", return_value=app._profiles), \
+             patch.object(menubar.rumps, "notification") as notify:
+            app._check_ollama_requirements()
+        assert app.ollama_version == "0.40.21"
+        assert app._ollama_outdated == {}
+        assert "qwen4:35b-a3b-nvfp4" not in app._autopull_failed_at
+        assert "other:1" in app._autopull_failed_at
+        notify.assert_not_called()
+
+    def test_pull_refusal_survives_check_on_same_version(self, fake_ollama):
+        """A refused (never-pulled) model has no /api/show to consult, so
+        the periodic check must not clear it while the server is unchanged."""
+        fake_ollama.version = "0.40.20"
+        fake_ollama.tags = ["qwen3.8:27b"]
+        app = _version_check_app(fake_ollama.port, {
+            "long_context": "qwen4:35b-a3b-nvfp4", "vision": "qwen3.8:27b"})
+        app.ollama_version = "0.40.20"
+        app._ollama_outdated = {"qwen4:35b-a3b-nvfp4": ""}
+        with patch.object(menubar, "load_profiles", return_value=app._profiles), \
+             patch.object(menubar.rumps, "notification"):
+            app._check_ollama_requirements()
+        assert app._ollama_outdated == {"qwen4:35b-a3b-nvfp4": ""}
+
+    def test_autopull_refusal_notifies_update_not_download_failed(self, fake_ollama):
+        """What the user sees when the fleet's Ollama is too old for a new
+        pick: an update instruction naming the running version."""
+        fake_ollama.version = "0.40.20"
+        fake_ollama.tags = ["qwen3.8:27b"]
+        app = _version_check_app(fake_ollama.port, {
+            "long_context": "qwen4:35b-a3b-nvfp4", "vision": "qwen3.8:27b"})
+        app._autopull_cancel = threading.Event()
+        app._autopull_start_notified = set()
+        app._autopull_fail_notified = set()
+        app._autopull_current = None
+
+        def refuse(base, name):
+            raise menubar.OllamaTooOldError(name)
+
+        with patch.object(menubar, "load_profiles", return_value=app._profiles), \
+             patch.object(menubar, "profile_hf_models", return_value=set()), \
+             patch.object(menubar, "profile_mlx_subfolder_models",
+                          return_value=set()), \
+             patch.object(menubar.LocalModelsApp, "_autopull_stream",
+                          lambda self, base, name: refuse(base, name)), \
+             patch.object(menubar.rumps, "notification") as notify:
+            app._autopull_worker()
+        subtitles = [c.args[1] for c in notify.call_args_list]
+        assert "Model download failed" not in subtitles
+        assert "Ollama needs an update" in subtitles
+        assert app._ollama_outdated == {"qwen4:35b-a3b-nvfp4": ""}
+        assert "qwen4:35b-a3b-nvfp4" in app._autopull_failed_at
+
+    def test_refusal_is_recorded_under_the_version_that_refused(self, fake_ollama):
+        """A batch can run for hours; if the server is updated mid-batch, the
+        refusal must not be pinned on the new version ("0.40.21 is too
+        old") with its retry cooldown left standing."""
+        fake_ollama.version = "0.40.20"
+        fake_ollama.tags = ["other:1"]
+        app = _version_check_app(fake_ollama.port, {
+            "long_context": "a:1", "general": "b:1", "vision": "other:1"})
+
+        def pull(self, base, name):
+            if name == "a:1":
+                raise menubar.OllamaTooOldError(name)
+            fake_ollama.version = "0.40.21"
+            return True
+
+        hf, mlx = _no_hf_or_mlx_pulls()
+        with patch.object(menubar, "load_profiles", return_value=app._profiles), \
+             hf, mlx, patch.object(menubar.LocalModelsApp, "_autopull_stream", pull), \
+             patch.object(menubar.rumps, "notification") as notify:
+            app._autopull_worker()
+            bodies = [c.args[2] for c in notify.call_args_list
+                      if c.args[1] == "Ollama needs an update"]
+            assert len(bodies) == 1 and "Ollama 0.40.20 " in bodies[0]
+            app._check_ollama_requirements()
+        assert app.ollama_version == "0.40.21"
+        assert app._ollama_outdated == {}
+        assert "a:1" not in app._autopull_failed_at
+
+    def test_profile_switch_drops_verdicts_for_unused_models(self, fake_ollama):
+        """A warning about a model the active profile no longer uses is a
+        false alarm that would never clear on its own."""
+        fake_ollama.version = "0.40.20"
+        fake_ollama.tags = ["qwen4:35b-a3b-nvfp4", "qwen3.8:27b"]
+        fake_ollama.requires = {"qwen4:35b-a3b-nvfp4": "0.40.21"}
+        app = _version_check_app(fake_ollama.port, {"vision": "qwen3.8:27b"})
+        app.ollama_version = "0.40.20"
+        app._ollama_outdated = {"qwen4:35b-a3b-nvfp4": "0.40.21",
+                                "never-pulled:1": ""}
+        with patch.object(menubar, "load_profiles", return_value=app._profiles), \
+             patch.object(menubar.rumps, "notification"):
+            app._check_ollama_requirements()
+        assert app._ollama_outdated == {}
+
+    def test_one_failing_show_does_not_stall_the_check(self, fake_ollama):
+        """One broken manifest must not freeze the check: the upgrade still
+        has to clear old verdicts and release the refused pull."""
+        fake_ollama.version = "0.40.21"
+        fake_ollama.tags = ["broken:1", "qwen3.8:27b"]
+        fake_ollama.show_fails = {"broken:1"}
+        app = _version_check_app(fake_ollama.port, {
+            "code": "broken:1", "vision": "qwen3.8:27b",
+            "long_context": "qwen4:35b-a3b-nvfp4"})
+        app.ollama_version = "0.40.20"
+        app._ollama_outdated = {"qwen4:35b-a3b-nvfp4": ""}
+        app._autopull_failed_at = {"qwen4:35b-a3b-nvfp4": time.time()}
+        with patch.object(menubar, "load_profiles", return_value=app._profiles), \
+             patch.object(menubar.rumps, "notification"):
+            app._check_ollama_requirements()
+        assert app.ollama_version == "0.40.21"
+        assert app._ollama_outdated == {}
+        assert app._autopull_failed_at == {}
+
+    def test_notification_names_the_binary_restart_launches(self, fake_ollama):
+        fake_ollama.version = "0.40.20"
+        fake_ollama.tags = ["qwen4:35b-a3b-nvfp4"]
+        fake_ollama.requires = {"qwen4:35b-a3b-nvfp4": "0.40.21"}
+        app = _version_check_app(fake_ollama.port, {
+            "long_context": "qwen4:35b-a3b-nvfp4"})
+        with patch.object(menubar, "load_profiles", return_value=app._profiles), \
+             patch.object(menubar.shutil, "which",
+                          return_value="/opt/homebrew/bin/ollama"), \
+             patch.object(menubar.rumps, "notification") as notify:
+            app._check_ollama_requirements()
+        assert "/opt/homebrew/bin/ollama" in notify.call_args.args[2]
+
+    def test_upgrade_repulls_refused_model_in_the_same_tick(self, fake_ollama):
+        """The check must run before the puller on a tick, or the upgrade's
+        cooldown release only takes effect a tick later."""
+        fake_ollama.version = "0.40.21"
+        fake_ollama.tags = ["other:1"]
+        app = _version_check_app(fake_ollama.port, {
+            "long_context": "q:1", "vision": "other:1"})
+        app.ollama_version = "0.40.20"
+        app._ollama_outdated = {"q:1": ""}
+        app._autopull_failed_at = {"q:1": time.time()}
+        pulled = []
+        hf, mlx = _no_hf_or_mlx_pulls()
+        with patch.object(menubar, "load_profiles", return_value=app._profiles), \
+             hf, mlx, patch.object(menubar.LocalModelsApp, "_autopull_stream",
+                                   lambda self, base, name: pulled.append(name) or True), \
+             patch.object(menubar.rumps, "notification"):
+            app._check_ollama_then_autopull()
+            app._autopull_thread.join(timeout=10)
+        assert pulled == ["q:1"]
 
 
 class TestModelHasVision:

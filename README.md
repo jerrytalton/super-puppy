@@ -235,8 +235,8 @@ Profiles are keyed to the machine class they target — the installer picks one 
 | Tier | Workhorse (general/reason/long-ctx/translate) | Code | Vision | Notable |
 |------|-----------------------------------------------|------|--------|---------|
 | **32GB** | `qwen3.5-9b` (small, fast) | (reuse) | `qwen3.8:27b` | embeddinggemma, Voxtral TTS, light image gen |
-| **64GB** | `qwen3.8:27b-mlx` (dense, MLX) | `qwen3.6:27b-coding-mxfp8` | `qwen3.8:27b` | + computer-use, Voxtral TTS |
-| **128GB** | `qwen3.8:27b-mlx` (dense, MLX) | `qwen3-coder-next` | `qwen3.8:27b` | + image edit, video |
+| **64GB** | `qwen3.8:27b-mlx` (dense, MLX); long-ctx/translate: `qwen4:35b-a3b-nvfp4`† | `qwen3.6:27b-coding-mxfp8` | `qwen3.8:27b` | + computer-use, Voxtral TTS |
+| **128GB** | `qwen3.8:27b-mlx` (dense, MLX); long-ctx/translate: `qwen4:35b-a3b-nvfp4`† | `qwen3-coder-next` | `qwen3.8:27b` | + image edit, video |
 | **512GB** | `glm-5.2` (frontier)\* | `qwen3-coder-next` | `qwen3.8:27b` | full multimedia stack |
 
 A 256GB machine runs the `128gb` tier; a 512GB machine runs `512gb`.
@@ -245,6 +245,10 @@ A 256GB machine runs the `128gb` tier; a 512GB machine runs `512gb`.
 build, provisioned by `install.sh` on 512GB machines) from a ~244GiB Q2K
 GGUF — always resident, OpenAI-compatible on localhost:8002. See
 [docs/troubleshooting.md](docs/troubleshooting.md) for build/run details.
+
+† Qwen4-35B-A3B (3B active) prefills 4–6× faster than the dense 27B, so
+long prompts finish inside the 300s request timeout; it runs those tasks
+with thinking off. Requires Ollama ≥ 0.40.21.
 
 #### Warm vs on-demand
 
