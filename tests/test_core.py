@@ -24,6 +24,10 @@ for mod_name in ("rumps", "objc", "AppKit", "WebKit"):
 
 # objc.typedSelector must return a passthrough decorator
 sys.modules["objc"].typedSelector = lambda sig: lambda fn: fn
+# LocalModelsApp must be a real class for object.__new__; with a MagicMock
+# base these tests only passed when another test module installed one first.
+if "rumps" in _MACOS_STUBS:
+    _MACOS_STUBS["rumps"].App = type("App", (), {})
 
 import app.menubar as menubar
 
