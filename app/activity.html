@@ -212,6 +212,7 @@ nav a.active { color: #fff; background: var(--accent); }
 .history-table .dur { font-variant-numeric: tabular-nums; text-align: right; }
 .history-table .status-ok { color: var(--green); }
 .history-table .status-error { color: var(--red); cursor: help; }
+.history-table .status-cancelled { color: var(--text3); cursor: help; }
 .history-table .col-tool { width: 14%; }
 .history-table .col-model { width: 30%; }
 .history-table .col-backend { width: 16%; }
@@ -440,8 +441,10 @@ function renderHistory(history) {
   }
   const visible = history.slice(0, historyVisible);
   tbody.innerHTML = visible.map(r => {
-    const statusCls = r.status === 'ok' ? 'status-ok' : 'status-error';
-    const statusIcon = r.status === 'ok' ? '\u2713' : '\u2717';
+    const statusCls = r.status === 'ok' ? 'status-ok'
+      : r.status === 'cancelled' ? 'status-cancelled' : 'status-error';
+    const statusIcon = r.status === 'ok' ? '\u2713'
+      : r.status === 'cancelled' ? '\u2013' : '\u2717';
     const title = r.error_msg ? ` title="${esc(r.error_msg)}"` : '';
     return `<tr>
       <td>${esc(r.tool)}</td>

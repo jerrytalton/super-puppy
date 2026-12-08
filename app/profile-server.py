@@ -2186,11 +2186,16 @@ def _track_playground(tool, model, backend):
     with _playground_lock:
         _playground_active[tid] = {"tool": tool, "model": model, "backend": backend,
                                    "started": started}
-    error = None
+    status, error_msg = "ok", None
     try:
         yield
+    except GeneratorExit:
+        # A streamed response the browser stopped (Stop, closed tab): Flask
+        # closes the generator mid-stream. Not a backend error.
+        status, error_msg = "cancelled", "client disconnected before the response finished"
+        raise
     except Exception as e:
-        error = e
+        status, error_msg = "error", str(e)
         raise
     finally:
         with _playground_lock:
@@ -2198,10 +2203,10 @@ def _track_playground(tool, model, backend):
         completed_at = time.time()
         activity.log_request(
             tool=tool, model=model, backend=backend, source="playground",
-            status="error" if error else "ok",
+            status=status,
             duration_ms=int((completed_at - started) * 1000),
             started_at=started, completed_at=completed_at,
-            error_msg=str(error) if error else None,
+            error_msg=error_msg,
         )
 
 
@@ -2373,17 +2378,12 @@ def _chat(model, backend, messages, timeout=600, tool="chat", image_b64=None, th
 def _chat_stream(model, backend, messages, think=True, tool="chat"):
     """Stream chat tokens as SSE events. Yields 'data: {...}\\n\\n' strings.
 
-    The whole body runs inside try/finally so a streaming error
-    (ChunkedEncodingError, ConnectionResetError, the model dying mid-
-    response) still cleans up _playground_active. Otherwise that dict
-    grows unbounded over the profile-server's lifetime and /api/gpu
-    shows phantom in-flight tasks.
+    The whole body runs inside _track_playground, like every other
+    Playground call, so the stream shows on /api/gpu while it runs and is
+    logged to the activity DB when it ends: ok, error (a backend failure
+    mid-stream), or cancelled (the browser stopped it).
     """
-    _stream_tid = threading.get_ident()
-    with _playground_lock:
-        _playground_active[_stream_tid] = {"tool": tool, "model": model, "backend": backend,
-                                           "started": time.time()}
-    try:
+    with _track_playground(tool, model, backend):
         if backend == "ds4":
             # OpenAI-style SSE like MLX, but: never forward the MLX-
             # convention chat_template_kwargs.enable_thinking shim (broken
@@ -2486,9 +2486,6 @@ def _chat_stream(model, backend, messages, think=True, tool="chat"):
                     f"Stream ({model} via {backend}): "
                     f"{_requests_error_detail(e)}") from e
         yield "data: {\"done\": true}\n\n"
-    finally:
-        with _playground_lock:
-            _playground_active.pop(_stream_tid, None)
 
 
 STREAM_TOOLS = {"code", "general", "review", "translate", "summarize"}
