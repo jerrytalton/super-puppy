@@ -1057,21 +1057,75 @@ def ollama_requirement_shortfalls(server_version, requires_by_model):
     }
 
 
-def ollama_update_advice(path):
-    """How to update the Ollama that Restart Ollama launches (`path`, as
-    shutil.which resolves it). Homebrew's and the app's copies update
-    separately, and with both installed Homebrew's is first on PATH."""
-    if not path:
-        return "Install or update Ollama, then Restart Ollama from this menu."
-    real = os.path.realpath(path)
+OLLAMA_APP = "/Applications/Ollama.app"
+
+
+def ollama_app_installed():
+    """Whether start-local-models launches Ollama through the app. The app
+    owns the server when installed: it updates itself and passes its
+    settings (context length) to the server it starts. Needs the executable,
+    not just the folder: `open` on a damaged bundle fails."""
+    return os.access(f"{OLLAMA_APP}/Contents/MacOS/Ollama", os.X_OK)
+
+
+def ollama_restart_target():
+    """The Ollama that Restart Ollama (via start-local-models) launches."""
+    return OLLAMA_APP if ollama_app_installed() else shutil.which("ollama")
+
+
+def ollama_listener_binary(port):
+    """Executable of the process listening on `port` ('' if none): what is
+    actually serving, which isn't always what SP meant to launch."""
+    pids = subprocess.run(
+        ["lsof", "-t", f"-iTCP:{port}", "-sTCP:LISTEN"],
+        capture_output=True, text=True, timeout=10).stdout.split()
+    if not pids:
+        return ""
+    return subprocess.run(
+        ["ps", "-o", "comm=", "-p", pids[0]],
+        capture_output=True, text=True, timeout=5).stdout.strip()
+
+
+def brew_ollama_service_loaded():
+    """Whether launchd runs Homebrew's Ollama service (`brew services start
+    ollama`). It's KeepAlive: killed, it respawns at once and rebinds the
+    port before the app's server can."""
+    return subprocess.run(["launchctl", "list", "sh.brew.ollama"],
+                          capture_output=True, timeout=5).returncode == 0
+
+
+def ollama_takeover_warning(serving, brew_service):
+    """What to tell the user when the app is installed but another Ollama
+    (`serving`) holds the port; None when the app serves or isn't installed."""
+    if not (ollama_app_installed() and serving):
+        return None
+    if os.path.realpath(serving).startswith(os.path.realpath(OLLAMA_APP) + "/"):
+        return None
+    if brew_service:
+        return (f"{serving} is serving instead of Ollama.app, and the Homebrew "
+                "service sh.brew.ollama keeps relaunching Homebrew's Ollama. "
+                "Run brew services stop ollama, then Restart Ollama.")
+    return (f"{serving} is serving instead of Ollama.app. Restart Ollama to "
+            "switch to the app.")
+
+
+def ollama_update_advice(serving, brew_service):
+    """How to get a new enough Ollama serving, given the binary `serving`
+    now. Homebrew's and the app's copies update separately."""
+    takeover = ollama_takeover_warning(serving, brew_service)
+    if takeover:
+        return takeover
+    real = os.path.realpath(serving) if serving else ""
     if "/Cellar/" in real:
-        how = "run brew upgrade ollama"
-    elif ".app/" in real:
-        how = "update the Ollama app (Check for Updates)"
-    else:
-        how = "update it"
-    return (f"Restart Ollama launches {path}: {how}, then Restart Ollama "
-            "from this menu.")
+        restart = ("brew services restart ollama" if brew_service
+                   else "Restart Ollama from this menu")
+        return f"Run brew upgrade ollama, then {restart}."
+    if ".app/" in real or real.endswith(".app"):
+        return ("Update the Ollama app (Check for Updates), then Restart "
+                "Ollama from this menu.")
+    if serving:
+        return f"Update {serving}, then Restart Ollama from this menu."
+    return "Install or update Ollama, then Restart Ollama from this menu."
 
 
 def get_ollama_version(base_url, timeout=3):
@@ -1858,6 +1912,7 @@ class LocalModelsApp(rumps.App):
         self._ollama_outdated = {}
         self._ollama_outdated_notified = set()  # (server version, model)
         self._ollama_outdated_lock = threading.Lock()
+        self._ollama_takeover_notified = set()  # serving binaries warned about
         self.heartbeat_timer = rumps.Timer(self._on_heartbeat_tick, 900)
         self.heartbeat_timer.start()
         threading.Timer(30, lambda: self._on_heartbeat_tick(None)).start()
@@ -2018,9 +2073,9 @@ class LocalModelsApp(rumps.App):
         """Flag active-profile models the running Ollama is too old for.
 
         Installed models are checked against their manifest's `requires`,
-        which catches Restart Ollama launching an older binary from PATH
-        (Homebrew's, when both it and the app are installed). Models that
-        were never pulled are flagged by the auto-puller's refusal instead.
+        which catches an older binary serving them (PATH's `ollama serve`
+        without the app, or a Homebrew service holding the port). Models
+        that were never pulled are flagged by the auto-puller's refusal.
         """
         base = f"http://localhost:{self.ollama_port}"
         version = get_ollama_version(base)
@@ -2048,8 +2103,25 @@ class LocalModelsApp(rumps.App):
         pulls' cooldowns, and this same tick's puller should see that."""
         try:
             self._check_ollama_requirements()
+            self._check_ollama_ownership()
         finally:
             self._maybe_autopull()
+
+    def _check_ollama_ownership(self, always=False):
+        """With the app installed, warn when another Ollama holds the port:
+        a Homebrew service, or a server an older SP started from PATH. It
+        serves without the app's settings or updates. Once per serving
+        binary per run, unless `always` (right after a Restart that didn't
+        take)."""
+        serving = ollama_listener_binary(self.ollama_port)
+        warning = ollama_takeover_warning(serving, brew_ollama_service_loaded())
+        if not warning or (serving in self._ollama_takeover_notified
+                           and not always):
+            return
+        self._ollama_takeover_notified.add(serving)
+        logging.warning("ollama: %s is serving instead of the app", serving)
+        rumps.notification("Super Puppy", "Ollama isn't running from the app",
+                           warning)
 
     def _record_ollama_outdated(self, version, outdated, checked=(),
                                 relevant=None):
@@ -2087,7 +2159,8 @@ class LocalModelsApp(rumps.App):
         rumps.notification(
             "Super Puppy", "Ollama needs an update",
             f"Ollama {version} is too old for {', '.join(announce)}{needs}. "
-            + ollama_update_advice(shutil.which("ollama")))
+            + ollama_update_advice(ollama_listener_binary(self.ollama_port),
+                                   brew_ollama_service_loaded()))
 
     def _autopull_mlx_subfolder(self, served_name):
         """Pull one MLX subfolder model into its stable local dir.
@@ -2581,8 +2654,11 @@ class LocalModelsApp(rumps.App):
             f"Desktop IP: {self.desktop_ip}",
             f"Desktop FQDN: {getattr(self, 'desktop_fqdn', '')}",
             f"Ollama: {'up' if self.ollama_ok else 'down'}",
-            f"Ollama version: {self.ollama_version or 'unknown'} "
-            f"(Restart Ollama launches {shutil.which('ollama') or 'nothing: not on PATH'})",
+            f"Ollama version: {self.ollama_version or 'unknown'}, serving: "
+            f"{ollama_listener_binary(self.ollama_port) or 'nothing'} "
+            f"(Restart Ollama launches {ollama_restart_target() or 'nothing: not on PATH'})",
+            f"Homebrew Ollama service (sh.brew.ollama): "
+            f"{'loaded' if brew_ollama_service_loaded() else 'not loaded'}",
             f"MLX: {'up' if self.mlx_ok else 'down'}",
         ]
         if self._ollama_outdated:
@@ -2769,33 +2845,47 @@ class LocalModelsApp(rumps.App):
             self.stop_services()
 
     def _restart_ollama(self, _):
-        """Restart just Ollama."""
+        """Restart just Ollama: stop it here, then start it the one way
+        startup does (start-local-models: via Ollama.app when installed)."""
         self.ollama_ok = False
         self.ollama_loading = True
+        # Holds off the auto-restart, which would otherwise run
+        # start-local-models alongside this while Ollama is down.
+        self._last_restart_attempt = time.time()
         self._update_menu()
+        app_process = f"{OLLAMA_APP}/Contents/MacOS/"
         def _do():
             try:
-                # Kill Ollama.app first — it auto-respawns `ollama serve`
-                # with default (localhost) binding, racing our restart.
-                subprocess.run(["pkill", "-f", "Ollama.app"],
+                # Stop the app too, not just its server: a server the app
+                # respawns keeps the env the app was launched with, while a
+                # relaunched app picks up the session's current settings.
+                subprocess.run(["pkill", "-f", app_process],
                                capture_output=True, timeout=5)
                 subprocess.run(["pkill", "-x", "ollama"],
                                capture_output=True, timeout=5)
-                time.sleep(2)
-                env = os.environ.copy()
-                subprocess.Popen(
-                    ["ollama", "serve"], env=env,
-                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                    start_new_session=True)
-                for _ in range(10):
-                    time.sleep(1)
-                    if probe_service(OLLAMA_LOCAL, 2):
+                # start-local-models does nothing while any `ollama` process
+                # is still up. A Homebrew service respawns at once; the
+                # ownership check below names it.
+                for _ in range(20):
+                    time.sleep(0.5)
+                    ollama_up = subprocess.run(
+                        ["pgrep", "-x", "ollama"], capture_output=True,
+                        timeout=5).returncode == 0
+                    if not (ollama_up or process_is_running(app_process)):
                         break
+                if process_is_running(app_process):
+                    raise RuntimeError("Ollama.app did not quit within 10s")
+                result = subprocess.run(
+                    [os.path.expanduser("~/.local/bin/start-local-models")],
+                    capture_output=True, text=True, timeout=300)
+                if result.returncode != 0:
+                    output = (result.stderr + result.stdout).strip()
+                    raise RuntimeError(output.splitlines()[-1] if output
+                                       else f"exit {result.returncode}")
             except Exception as e:
                 rumps.notification("Local Models", "Ollama restart failed", str(e))
             self.refresh(None)
-            # The restart launches whichever `ollama` is first on PATH, which
-            # can be older than the server it just replaced.
+            self._check_ollama_ownership(always=True)
             self._check_ollama_requirements()
         threading.Thread(target=_do, daemon=True).start()
 
