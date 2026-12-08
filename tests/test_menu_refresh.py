@@ -144,6 +144,23 @@ class TestUpdateMenuNoMissingAttrs:
         app.menu_ds4.hide.assert_called_once()
 
 
+class TestOllamaRowShowsOutdatedServer:
+    def test_outdated_ollama_row_is_yellow_with_update_needed(self):
+        """A notification is easy to miss; the Ollama row must keep saying
+        the server is too old until it's updated."""
+        rows = []
+        app = _bare_app(ollama_ok=True, ollama_models=["m1"],
+                        ollama_version="0.40.20",
+                        _ollama_outdated={"qwen4:35b-a3b-nvfp4": "0.40.21"})
+        with patch.object(menubar.LocalModelsApp, "_styled_menu",
+                          lambda self, *a, **kw: rows.append(a)):
+            app._update_menu()
+        ollama_row = next(r for r in rows if r[0] is app.menu_ollama)
+        assert ollama_row[1] == "\U0001f7e1"
+        assert "update needed" in ollama_row[3]
+        assert "0.40.20" in ollama_row[3]
+
+
 class TestRemoteReachabilityRequiresLiveBackend:
     """Tailscale serve listens on 8100 even when the MCP backend is dead.
 

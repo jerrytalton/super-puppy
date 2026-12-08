@@ -128,18 +128,22 @@ use `--include "8-bit/*" --local-dir ~/.local/share/super-puppy/models/Qwen3.8-2
 On the 64gb and 128gb tiers, `long_context` and `translation` use
 `qwen4:35b-a3b-nvfp4`, whose manifest requires **Ollama ≥ 0.40.21**
 (`ollama show qwen4:35b-a3b-nvfp4` prints `requires`). On an older Ollama
-the auto-puller's pull fails (first failure raises a macOS notification) and
-retries hourly; until the model arrives, those two tasks fall back to the
-profile's `general` pick. Nothing in Super Puppy upgrades Ollama: `install.sh`
-only installs it when missing. Fix: `brew upgrade ollama` for a Homebrew
+the pull is refused; the menu bar sends an "Ollama needs an update"
+notification, turns the Ollama row yellow (`<version> — update needed`), and
+lists the affected models in Copy Diagnostics. Until the model arrives, those
+two tasks fall back to the profile's `general` pick. Nothing in Super Puppy
+upgrades Ollama: `install.sh` only installs it when missing. Fix: `brew upgrade ollama` for a Homebrew
 install (what `install.sh` uses), or Ollama app → Check for Updates, then wait
-for the next warm tick or run `ollama pull qwen4:35b-a3b-nvfp4`.
+for the next warm tick (the menu bar retries as soon as it sees the new
+version) or run `ollama pull qwen4:35b-a3b-nvfp4`.
 
 If both the app and Homebrew's `ollama` are installed, update both. The app
 updates itself, but the menu's **Restart Ollama** and `start-local-models`
 launch whichever `ollama` comes first on PATH, which is Homebrew's. A stale
 Homebrew copy then replaces the current server, and Qwen4 requests fail with
-`unsupported architecture: Qwen4MoeForConditionalGeneration`.
+`unsupported architecture: Qwen4MoeForConditionalGeneration`. The menu bar
+flags this right after the restart; Copy Diagnostics names the binary
+Restart Ollama launches.
 
 Long prompts also need Ollama's context length set high enough (Ollama app
 Settings → Context length, or `OLLAMA_CONTEXT_LENGTH`); the stack doesn't

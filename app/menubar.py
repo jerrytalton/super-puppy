@@ -17,6 +17,7 @@ import json
 import logging
 import os
 import re
+import shutil
 import signal
 import socket
 import subprocess
@@ -1026,6 +1027,69 @@ def autopull_due(needed, installed, failed_at, now, retry_s=AUTOPULL_RETRY_S):
     return due
 
 
+OLLAMA_TOO_OLD_MARKER = "requires a newer version of Ollama"
+
+
+class OllamaTooOldError(Exception):
+    """Ollama refused a pull because the model needs a newer Ollama."""
+
+
+def ollama_version_tuple(version):
+    """'0.40.21' -> (0, 40, 21); None when there's no release number.
+
+    A pre-release counts as its release ('0.40.21-rc1' -> (0, 40, 21)):
+    the check exists to catch servers a whole release behind.
+    """
+    match = re.match(r"(\d+)\.(\d+)\.(\d+)", version or "")
+    return tuple(int(part) for part in match.groups()) if match else None
+
+
+def ollama_requirement_shortfalls(server_version, requires_by_model):
+    """The models the running Ollama is too old for, mapped to the version
+    each needs. Numeric comparison: as strings, "0.40.9" > "0.40.21".
+    Source builds report "0.0.0", which says nothing about what they run."""
+    server = ollama_version_tuple(server_version)
+    if server is None or server == (0, 0, 0):
+        return {}
+    return {
+        model: needed for model, needed in requires_by_model.items()
+        if (need := ollama_version_tuple(needed)) and need > server
+    }
+
+
+def ollama_update_advice(path):
+    """How to update the Ollama that Restart Ollama launches (`path`, as
+    shutil.which resolves it). Homebrew's and the app's copies update
+    separately, and with both installed Homebrew's is first on PATH."""
+    if not path:
+        return "Install or update Ollama, then Restart Ollama from this menu."
+    real = os.path.realpath(path)
+    if "/Cellar/" in real:
+        how = "run brew upgrade ollama"
+    elif ".app/" in real:
+        how = "update the Ollama app (Check for Updates)"
+    else:
+        how = "update it"
+    return (f"Restart Ollama launches {path}: {how}, then Restart Ollama "
+            "from this menu.")
+
+
+def get_ollama_version(base_url, timeout=3):
+    data = http_get_json(f"{base_url}/api/version", timeout=timeout)
+    return data.get("version", "") if isinstance(data, dict) else ""
+
+
+def get_ollama_requires(base_url, model, timeout=5):
+    """The minimum Ollama version a pulled model's manifest declares ('' if
+    none). /api/show serves it even on a server too old to run the model."""
+    req = urllib.request.Request(
+        f"{base_url}/api/show", data=json.dumps({"model": model}).encode(),
+        method="POST")
+    req.add_header("Content-Type", "application/json")
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return json.load(resp).get("requires") or ""
+
+
 def save_profiles(data):
     os.makedirs(os.path.dirname(PROFILES_FILE), exist_ok=True)
     # Atomic write — the profile server (another process) and Flask threads can
@@ -1789,6 +1853,11 @@ class LocalModelsApp(rumps.App):
         # of a stuck pull (full disk) must not re-notify forever.
         self._autopull_start_notified = set()
         self._autopull_fail_notified = set()
+        self.ollama_version = ""        # what the running server last reported
+        # model -> Ollama version it needs ("" when a pull refusal didn't say)
+        self._ollama_outdated = {}
+        self._ollama_outdated_notified = set()  # (server version, model)
+        self._ollama_outdated_lock = threading.Lock()
         self.heartbeat_timer = rumps.Timer(self._on_heartbeat_tick, 900)
         self.heartbeat_timer.start()
         threading.Timer(30, lambda: self._on_heartbeat_tick(None)).start()
@@ -1810,7 +1879,8 @@ class LocalModelsApp(rumps.App):
         """Keep the active profile's warm models resident (re-ping before idle unload)."""
         if self.mode not in ("server", "offline") or not self.servers_started:
             return
-        self._maybe_autopull()
+        threading.Thread(target=self._check_ollama_then_autopull,
+                         daemon=True).start()
         targets = warm_ping_targets(load_profiles(),
                                     mlx_served=set(self.mlx_config_info))
         if not targets:
@@ -1892,6 +1962,7 @@ class LocalModelsApp(rumps.App):
             is_hf = "/" in name or name in MLX_SUBFOLDER_REPOS
             self._autopull_current = (name, None if is_hf else 0)
             logging.info("autopull: pulling %s", name)
+            refused = False
             try:
                 if name in MLX_SUBFOLDER_REPOS:
                     ok = self._autopull_mlx_subfolder(name)
@@ -1899,6 +1970,10 @@ class LocalModelsApp(rumps.App):
                     ok = self._autopull_hf(name)
                 else:
                     ok = self._autopull_stream(base, name)
+            except OllamaTooOldError:
+                logging.warning("autopull: %s needs a newer Ollama", name)
+                refused = True
+                ok = False
             except Exception as e:
                 logging.warning("autopull: %s failed: %s", name, e)
                 ok = False
@@ -1907,7 +1982,17 @@ class LocalModelsApp(rumps.App):
                 pulled.append(name)
             else:
                 self._autopull_failed_at[name] = time.time()
-                if not self._autopull_cancel.is_set():
+                if refused:
+                    # Recorded now, not after the batch: the HF downloads
+                    # behind it can take hours, and the server may change.
+                    version = get_ollama_version(base)
+                    if version:
+                        self._record_ollama_outdated(version, {name: ""})
+                    else:
+                        # Down right after refusing: no version to pin the
+                        # verdict on, so retry once Ollama is back instead.
+                        self._autopull_failed_at.pop(name, None)
+                elif not self._autopull_cancel.is_set():
                     failed.append(name)
             self._autopull_current = None
         if self._autopull_cancel.is_set():
@@ -1928,6 +2013,81 @@ class LocalModelsApp(rumps.App):
                 "Super Puppy", "Model download failed",
                 f"{', '.join(new_failures)} — retrying hourly; "
                 "see Copy Diagnostics for details.")
+
+    def _check_ollama_requirements(self):
+        """Flag active-profile models the running Ollama is too old for.
+
+        Installed models are checked against their manifest's `requires`,
+        which catches Restart Ollama launching an older binary from PATH
+        (Homebrew's, when both it and the app are installed). Models that
+        were never pulled are flagged by the auto-puller's refusal instead.
+        """
+        base = f"http://localhost:{self.ollama_port}"
+        version = get_ollama_version(base)
+        if not version:
+            return
+        data = load_profiles()
+        profile = (data.get("profiles") or {}).get(data.get("active")) or {}
+        profile_models = profile_ollama_models(profile)
+        installed = profile_models & set(get_ollama_models(base))
+        requires = {}
+        for model in sorted(installed):
+            try:
+                requires[model] = get_ollama_requires(base, model)
+            except (OSError, ValueError) as e:
+                # Can't judge this one; it keeps whatever verdict it had,
+                # and the rest of the check (incl. an upgrade) still lands.
+                logging.warning("ollama version check: /api/show %s failed: %s",
+                                model, e)
+        self._record_ollama_outdated(
+            version, ollama_requirement_shortfalls(version, requires),
+            checked=set(requires), relevant=profile_models)
+
+    def _check_ollama_then_autopull(self):
+        """The check goes first: an upgrade it detects releases refused
+        pulls' cooldowns, and this same tick's puller should see that."""
+        try:
+            self._check_ollama_requirements()
+        finally:
+            self._maybe_autopull()
+
+    def _record_ollama_outdated(self, version, outdated, checked=(),
+                                relevant=None):
+        """Merge `outdated` ({model: version it needs}) into the verdicts for
+        the server at `version`, drop `checked` models found fine and, when
+        given, anything outside `relevant` (the active profile's models),
+        then announce what's new.
+
+        A different server version voids every earlier verdict: the user
+        updated, or a restart switched binaries. Refused pulls get their
+        retry cooldown cleared so they go again right away.
+        """
+        with self._ollama_outdated_lock:
+            if version != self.ollama_version:
+                for model in self._ollama_outdated:
+                    self._autopull_failed_at.pop(model, None)
+                self._ollama_outdated = {}
+                self.ollama_version = version
+            for model in checked:
+                self._ollama_outdated.pop(model, None)
+            if relevant is not None:
+                for model in set(self._ollama_outdated) - set(relevant):
+                    del self._ollama_outdated[model]
+            self._ollama_outdated.update(outdated)
+            announce = sorted(m for m in outdated
+                              if (version, m) not in self._ollama_outdated_notified)
+            self._ollama_outdated_notified.update((version, m) for m in announce)
+        if not announce:
+            return
+        logging.warning("ollama %s too old for %s", version,
+                        {m: outdated[m] or "newer" for m in announce})
+        needed = sorted({outdated[m] for m in announce if outdated[m]},
+                        key=ollama_version_tuple)
+        needs = f" (needs {needed[-1]})" if needed else ""
+        rumps.notification(
+            "Super Puppy", "Ollama needs an update",
+            f"Ollama {version} is too old for {', '.join(announce)}{needs}. "
+            + ollama_update_advice(shutil.which("ollama")))
 
     def _autopull_mlx_subfolder(self, served_name):
         """Pull one MLX subfolder model into its stable local dir.
@@ -1996,6 +2156,8 @@ class LocalModelsApp(rumps.App):
                 except json.JSONDecodeError:
                     continue
                 if chunk.get("error"):
+                    if OLLAMA_TOO_OLD_MARKER in chunk["error"]:
+                        raise OllamaTooOldError(chunk["error"])
                     logging.warning("autopull: %s failed: %s",
                                     name, chunk["error"])
                     return False
@@ -2072,7 +2234,7 @@ class LocalModelsApp(rumps.App):
                 self._refresh_client_mode()
         self._main_thread_update()
         if self.mode in ("server", "offline"):
-            self._maybe_autopull()
+            self._check_ollama_then_autopull()
 
     def _provision_mcp_token_env(self):
         """Publish SP_MCP_TOKEN into the GUI login session so GUI-launched
@@ -2419,8 +2581,14 @@ class LocalModelsApp(rumps.App):
             f"Desktop IP: {self.desktop_ip}",
             f"Desktop FQDN: {getattr(self, 'desktop_fqdn', '')}",
             f"Ollama: {'up' if self.ollama_ok else 'down'}",
+            f"Ollama version: {self.ollama_version or 'unknown'} "
+            f"(Restart Ollama launches {shutil.which('ollama') or 'nothing: not on PATH'})",
             f"MLX: {'up' if self.mlx_ok else 'down'}",
         ]
+        if self._ollama_outdated:
+            lines.append("Ollama too old for: " + ", ".join(
+                f"{model} (needs {needed or 'newer'})"
+                for model, needed in sorted(self._ollama_outdated.items())))
         if self.ds4_present:
             lines.append(f"ds4: {'up' if self.ds4_ok else 'down'}")
         lines.append(
@@ -2626,6 +2794,9 @@ class LocalModelsApp(rumps.App):
             except Exception as e:
                 rumps.notification("Local Models", "Ollama restart failed", str(e))
             self.refresh(None)
+            # The restart launches whichever `ollama` is first on PATH, which
+            # can be older than the server it just replaced.
+            self._check_ollama_requirements()
         threading.Thread(target=_do, daemon=True).start()
 
     def _restart_mlx(self, _):
@@ -3106,6 +3277,9 @@ class LocalModelsApp(rumps.App):
             if self.ollama_ok and pulling and pulling[1] is not None:
                 self._styled_menu(self.menu_ollama, GRN, "Ollama",
                                   f"pulling {pulling[0]} {pulling[1]}%")
+            elif self.ollama_ok and getattr(self, "_ollama_outdated", None):
+                self._styled_menu(self.menu_ollama, YEL, "Ollama",
+                                  f"{self.ollama_version} — update needed")
             elif self.ollama_ok:
                 self._styled_menu(self.menu_ollama, GRN, "Ollama",
                                   f"{ollama_n} models")
