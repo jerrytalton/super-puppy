@@ -1126,3 +1126,246 @@ class TestDs4YamlGate:
         models = self._discover(tmp_path, ds4_installed_value=False)
         assert "glm-5.2" in models
         assert models["glm-5.2"]["backend"] == "mlx"
+
+
+# ── Model table refresh ─────────────────────────────────────────────
+
+class _FakeBackends:
+    """httpx.AsyncClient stand-in over mutable backend state, so the real
+    discover_models control flow runs against backends that change."""
+
+    def __init__(self):
+        self.ds4_up = False
+        self.ollama_tags = []  # [(name, digest)]
+        self.ollama_version = "0.40.21"
+        self.show_fails = set()
+        self.show_status = {}  # name -> HTTP status for /api/show
+        self.show_calls = []
+
+    def client_class(self):
+        backends = self
+
+        class _Resp:
+            def __init__(self, body, status_code=200):
+                self._body = body
+                self.status_code = status_code
+
+            def json(self):
+                return self._body
+
+        class _Client:
+            def __init__(self, *args, **kwargs):
+                pass
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args):
+                return False
+
+            async def get(self, url, **kwargs):
+                if url == f"{server.OLLAMA_URL}/api/version":
+                    return _Resp({"version": backends.ollama_version})
+                if url == f"{server.OLLAMA_URL}/api/tags":
+                    return _Resp({"models": [
+                        {"name": name, "digest": digest,
+                         "details": {"parameter_size": "8B"}}
+                        for name, digest in backends.ollama_tags]})
+                if url.startswith(server.DS4_URL) and backends.ds4_up:
+                    return _Resp({"data": [{"id": "glm-5.2"}]})
+                raise ConnectionError(f"{url} down")
+
+            async def post(self, url, json=None, **kwargs):
+                backends.show_calls.append(json["name"])
+                if json["name"] in backends.show_fails:
+                    raise TimeoutError("show timed out")
+                status = backends.show_status.get(json["name"], 200)
+                if status != 200:
+                    return _Resp({"error": "model not found"}, status)
+                return _Resp({"model_info": {"llama.context_length": 8192},
+                              "details": {"family": "llama"}})
+
+        return _Client
+
+
+@pytest.fixture
+def fake_backends(monkeypatch, tmp_path):
+    import lib.hf_scanner as hf_scanner
+    backends = _FakeBackends()
+    # raising=False: httpx is a MagicMock here, and earlier patch.object
+    # cleanups can leave AsyncClient deleted from it.
+    monkeypatch.setattr(server.httpx, "AsyncClient", backends.client_class(),
+                        raising=False)
+    monkeypatch.setattr(server, "MLX_SERVER_CONFIG", tmp_path / "absent.yaml")
+    monkeypatch.setattr(hf_scanner, "scan_hf_cache", lambda *a, **kw: [])
+    monkeypatch.setattr(server, "_ollama_show_cache", {})
+    monkeypatch.setattr(server, "_backend_reachable", {})
+    monkeypatch.setattr(server, "_models", {})
+    return backends
+
+
+class TestModelRefresh:
+    def test_backend_that_comes_up_while_serving_becomes_routable(
+            self, fake_backends, monkeypatch):
+        """Discovery used to run only at startup and in local_models_status.
+        At boot the MCP server starts ~25s before ds4, so glm-5.2 stayed
+        missing (requests fell back to other models) until someone happened
+        to call local_models_status. Driven through main() so the refresher
+        has to be wired into the real serving path."""
+        monkeypatch.setattr(server, "MODEL_REFRESH_INTERVAL_S", 0.01)
+        monkeypatch.setattr(server.activity, "init_db", lambda: None)
+        monkeypatch.setattr(server.anyio, "run",
+                            lambda fn, *args: asyncio.run(fn(*args)),
+                            raising=False)
+        startup_table = {}
+
+        class _UvicornServer:
+            def __init__(self, config):
+                pass
+
+            async def serve(self):
+                startup_table.update(server._models)
+                fake_backends.ds4_up = True
+                for _ in range(300):
+                    await asyncio.sleep(0.01)
+                    if server._resolve_model("glm-5.2"):
+                        return
+
+        monkeypatch.setitem(sys.modules, "uvicorn", MagicMock(
+            Server=_UvicornServer, Config=MagicMock()))
+        monkeypatch.setitem(sys.modules, "starlette.routing", MagicMock())
+        server.main()
+        assert "glm-5.2" not in startup_table
+        assert server._resolve_model("glm-5.2") == ("glm-5.2", "ds4")
+
+    def test_refresh_survives_a_failed_discovery(self, monkeypatch):
+        """One exception must not end refreshing for the server's lifetime,
+        which would silently bring back the startup-only behavior."""
+        attempts = []
+
+        async def flaky_discovery():
+            attempts.append(1)
+            if len(attempts) == 1:
+                raise RuntimeError("discovery blew up")
+            return {"glm-5.2": {"backend": "ds4"}}
+
+        monkeypatch.setattr(server, "discover_models", flaky_discovery)
+        monkeypatch.setattr(server, "_models", {})
+
+        async def run_until_refreshed():
+            refresher = asyncio.create_task(
+                server._refresh_models_forever(interval_s=0.01))
+            for _ in range(300):
+                await asyncio.sleep(0.01)
+                if server._resolve_model("glm-5.2"):
+                    break
+            refresher.cancel()
+
+        asyncio.run(run_until_refreshed())
+        assert server._resolve_model("glm-5.2") == ("glm-5.2", "ds4")
+
+    def test_unchanged_ollama_tags_are_not_shown_again(self, fake_backends):
+        """Ollama logs every /api/show. Re-showing every installed tag on
+        each refresh would add one log line per tag every 30s."""
+        fake_backends.ollama_tags = [("qwen3:8b", "sha-a"), ("gemma4:31b", "sha-b")]
+        asyncio.run(server.discover_models())
+        asyncio.run(server.discover_models())
+        assert sorted(fake_backends.show_calls) == ["gemma4:31b", "qwen3:8b"]
+
+        fake_backends.ollama_tags = [("qwen3:8b", "sha-c"), ("gemma4:31b", "sha-b")]
+        models = asyncio.run(server.discover_models())
+        assert fake_backends.show_calls.count("qwen3:8b") == 2
+        assert models["qwen3:8b"]["context"] == 8192
+
+    def test_failed_show_is_retried_not_cached(self, fake_backends):
+        """A show that failed leaves a degraded entry (no context, no
+        vision). Caching it would keep the model degraded until restart."""
+        fake_backends.ollama_tags = [("qwen3:8b", "sha-a")]
+        fake_backends.show_fails = {"qwen3:8b"}
+        assert asyncio.run(server.discover_models())["qwen3:8b"]["context"] == 0
+
+        fake_backends.show_fails = set()
+        assert asyncio.run(server.discover_models())["qwen3:8b"]["context"] == 8192
+
+    def test_non_200_show_is_not_cached(self, fake_backends):
+        """A 404/500 from /api/show is as degraded as a timeout."""
+        fake_backends.ollama_tags = [("qwen3:8b", "sha-a")]
+        fake_backends.show_status = {"qwen3:8b": 500}
+        assert asyncio.run(server.discover_models())["qwen3:8b"]["context"] == 0
+
+        fake_backends.show_status = {}
+        assert asyncio.run(server.discover_models())["qwen3:8b"]["context"] == 8192
+
+    def test_ollama_upgrade_shows_every_tag_again(self, fake_backends):
+        """What /api/show reports (projector_info, which decides vision)
+        depends on the Ollama version, and the fleet is being pushed to
+        upgrade. Cached facts from the old server must not outlive it."""
+        fake_backends.ollama_tags = [("qwen3:8b", "sha-a")]
+        asyncio.run(server.discover_models())
+        fake_backends.ollama_version = "0.40.22"
+        asyncio.run(server.discover_models())
+        assert fake_backends.show_calls == ["qwen3:8b", "qwen3:8b"]
+
+    def test_unreachable_backend_is_logged_once_not_every_refresh(
+            self, fake_backends, caplog):
+        """Machines without ds4 (every tier below 512gb) would otherwise log
+        'ds4 discovery skipped' every 30s, forever."""
+        import logging as _logging
+        with caplog.at_level(_logging.INFO):
+            for _ in range(3):
+                asyncio.run(server.discover_models())
+            fake_backends.ds4_up = True
+            asyncio.run(server.discover_models())
+        ds4_lines = [r.getMessage() for r in caplog.records
+                     if r.getMessage().startswith("ds4 ")]
+        assert len(ds4_lines) == 2, ds4_lines
+        assert "unreachable" in ds4_lines[0]
+        assert "reachable again" in ds4_lines[1]
+
+
+class TestVanishedBackendGrace:
+    """A backend missing from one whole refresh is usually restarting (Ollama
+    Restart, an app self-update). Dropping its models at once made requests
+    silently reroute (code -> an unrelated MLX model) for up to 30s."""
+
+    OLD = {"qwen3:8b": {"backend": "ollama"}, "glm-5.2": {"backend": "ds4"}}
+
+    def test_backend_missing_once_keeps_its_models(self):
+        table, kept = server._keep_vanished_backends_one_refresh(
+            self.OLD, {"glm-5.2": {"backend": "ds4"}}, set())
+        assert "qwen3:8b" in table
+        assert kept == {"ollama"}
+
+    def test_backend_missing_twice_drops_its_models(self):
+        table, kept = server._keep_vanished_backends_one_refresh(
+            self.OLD, {"glm-5.2": {"backend": "ds4"}}, {"ollama"})
+        assert "qwen3:8b" not in table
+        assert kept == set()
+
+    def test_model_a_responding_backend_stopped_listing_is_dropped(self):
+        old = {**self.OLD, "gemma4:31b": {"backend": "ollama"}}
+        table, kept = server._keep_vanished_backends_one_refresh(
+            old, dict(self.OLD), set())
+        assert "gemma4:31b" not in table
+        assert kept == set()
+
+
+def test_unchanged_npz_weights_are_not_reread(tmp_path):
+    """The model refresh rescans the HF cache every 30s, and counting a
+    whisper .npz reads all 3GB of it. An unchanged file must be counted
+    once; a changed one must be counted again."""
+    np = pytest.importorskip("numpy")
+    import os
+    from lib.hf_scanner import _count_npz_params
+    weights = tmp_path / "weights.npz"
+    np.savez(weights, a=np.zeros(10), b=np.zeros((3, 4)))
+    assert _count_npz_params(tmp_path)[0] == 22
+
+    os.chmod(weights, 0)
+    try:
+        assert _count_npz_params(tmp_path)[0] == 22
+    finally:
+        os.chmod(weights, 0o644)
+
+    np.savez(weights, a=np.zeros(100))
+    assert _count_npz_params(tmp_path)[0] == 100

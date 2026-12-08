@@ -187,6 +187,11 @@ def _count_safetensor_params(snap_dir: Path) -> tuple[int, set[str], int]:
     return total_params, dtypes, total_bytes
 
 
+# Counting an .npz loads every array in it (3GB for whisper-large-v3), and
+# the MCP server rescans the HF cache every 30s. Keyed by path, size, mtime.
+_npz_param_counts: dict[tuple[str, int, int], tuple[int, frozenset[str]]] = {}
+
+
 def _count_npz_params(snap_dir: Path) -> tuple[int, set[str], int]:
     """Count params from numpy .npz files (used by whisper-mlx etc)."""
     total_params = 0
@@ -206,14 +211,20 @@ def _count_npz_params(snap_dir: Path) -> tuple[int, set[str], int]:
         return total_params, dtypes, total_bytes
 
     for npz_file in npz_files:
-        total_bytes += npz_file.stat().st_size
-        try:
-            data = np.load(npz_file)
-            for arr in data.values():
-                total_params += arr.size
-                dtypes.add(str(arr.dtype))
-        except Exception:
-            continue
+        stat = npz_file.stat()
+        total_bytes += stat.st_size
+        key = (str(npz_file), stat.st_size, stat.st_mtime_ns)
+        if key not in _npz_param_counts:
+            try:
+                data = np.load(npz_file)
+                arrays = list(data.values())
+            except Exception:
+                continue
+            _npz_param_counts[key] = (sum(arr.size for arr in arrays),
+                                      frozenset(str(arr.dtype) for arr in arrays))
+        params, file_dtypes = _npz_param_counts[key]
+        total_params += params
+        dtypes |= file_dtypes
 
     return total_params, dtypes, total_bytes
 

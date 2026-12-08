@@ -27,7 +27,7 @@ The central coordinator. Launches via a native macOS app bundle (`SuperPuppy.app
 
 ### MCP server (`mcp/local-models-server.py`)
 
-Persistent streamable-HTTP service on port 8100. Discovers models from Ollama, MLX, ds4, and laya at startup. Exposes 18 tools (generation, vision, image, audio, video, embeddings, typed decisions via `local_decide`, etc.) as MCP resources. Requires bearer token auth — fails closed without a token. Session IDs are tracked per-connection.
+Persistent streamable-HTTP service on port 8100. Discovers models from Ollama, MLX, ds4, and laya at startup and every 30s after, so late-starting backends and newly pulled models appear without a restart. Exposes 18 tools (generation, vision, image, audio, video, embeddings, typed decisions via `local_decide`, etc.) as MCP resources. Requires bearer token auth — fails closed without a token. Session IDs are tracked per-connection.
 
 ### Profile server (`app/profile-server.py`)
 
