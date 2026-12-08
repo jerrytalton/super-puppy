@@ -3316,6 +3316,8 @@ def api_activity():
 
 
 _FLEET_FIELD_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+# Versions also allow '+': a checkout past its last tag reports "v1.11.0+9".
+_FLEET_VERSION_RE = re.compile(r"^[A-Za-z0-9._+-]{1,64}$")
 _FLEET_DAY_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 _FLEET_MIN_INTERVAL = 300  # one accepted report per machine per 5 min
 _FLEET_RATE_MAX_ENTRIES = 1000
@@ -3350,7 +3352,7 @@ def api_fleet_report():
     machine = str(body.get("machine", ""))
     version = str(body.get("version", ""))
     mode = str(body.get("mode", ""))
-    if not (_FLEET_FIELD_RE.match(machine) and _FLEET_FIELD_RE.match(version)
+    if not (_FLEET_FIELD_RE.match(machine) and _FLEET_VERSION_RE.match(version)
             and _FLEET_FIELD_RE.match(mode)):
         return jsonify({"error": "invalid machine/version/mode"}), 400
     if not _valid_usage(body.get("usage", [])):

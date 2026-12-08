@@ -1730,6 +1730,20 @@ class TestFleetReport:
         got = client.get("/api/fleet").get_json()
         assert got["machines"][0]["machine"] == "report-valid"
 
+    def test_report_accepts_untagged_dev_version(self, client):
+        """A checkout past its last tag reports e.g. v1.11.0+9; rejecting
+        the '+' silently dropped every report from such a machine."""
+        p = self._payload(machine="dev-box")
+        p["version"] = "v1.11.0+9"
+        assert client.post("/api/fleet/report", json=p).status_code == 200
+        machines = client.get("/api/fleet").get_json()["machines"]
+        assert [m["version"] for m in machines if m["machine"] == "dev-box"] == ["v1.11.0+9"]
+
+    def test_report_still_rejects_markup_in_version(self, client):
+        p = self._payload(machine="dev-box")
+        p["version"] = "v1.11.0+<img>"
+        assert client.post("/api/fleet/report", json=p).status_code == 400
+
     def test_report_rejects_bad_machine(self, client):
         p = self._payload(machine="<script>")
         r = client.post("/api/fleet/report", json=p)
