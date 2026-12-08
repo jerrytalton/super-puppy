@@ -23,6 +23,7 @@ fi
 MLX_CONFIG_DIR="$HOME/.config/mlx-server"
 NETWORK_CONF="$HOME/.config/local-models/network.conf"
 OLLAMA_PID_FILE="/tmp/ollama-serve.pid"
+OLLAMA_APP="/Applications/Ollama.app"
 
 # Load network config
 OLLAMA_PORT=11434
@@ -218,6 +219,30 @@ fi
 
 if pgrep -x ollama > /dev/null; then
     echo "Ollama already running."
+elif [ -x "$OLLAMA_APP/Contents/MacOS/Ollama" ]; then
+    # The app owns the server when installed: it updates itself and passes
+    # its settings (context length) to the server it starts; `ollama serve`
+    # from PATH would be whichever copy comes first, often an older Homebrew
+    # one. Relaunch it: if the app is up but its server died, `open` alone
+    # would only focus it. `hidden` is what the app's login item passes.
+    echo "Starting Ollama via $OLLAMA_APP..."
+    pkill -f "$OLLAMA_APP/Contents/MacOS/" 2>/dev/null || true
+    for _ in $(seq 1 20); do
+        pgrep -f "$OLLAMA_APP/Contents/MacOS/" > /dev/null || break
+        sleep 0.5
+    done
+    if pgrep -f "$OLLAMA_APP/Contents/MacOS/" > /dev/null; then
+        echo "  ERROR: Ollama.app did not quit within 10s; can't relaunch it." >&2
+        exit 1
+    fi
+    if ! open -g -j -a "$OLLAMA_APP" --args hidden; then
+        echo "  ERROR: could not launch $OLLAMA_APP (no GUI session?)." >&2
+        exit 1
+    fi
+    if ! wait_for_service "http://localhost:${OLLAMA_PORT}/api/version" "Ollama" 15; then
+        echo "  ERROR: Ollama.app started no server." >&2
+        exit 1
+    fi
 else
     echo "Starting Ollama..."
     ollama serve > /dev/null 2>&1 &

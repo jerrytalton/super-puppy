@@ -7,6 +7,7 @@ import socket
 import subprocess
 import threading
 import time
+import types
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -844,6 +845,7 @@ def _version_check_app(port, active_tasks):
     app._autopull_current = None
     app._autopull_lock = threading.Lock()
     app._autopull_thread = None
+    app._ollama_takeover_notified = set()
     app.conf = {}
     app._profiles = {"active": "p", "profiles": {"p": {"tasks": active_tasks}}}
     return app
@@ -855,10 +857,184 @@ def _no_hf_or_mlx_pulls():
                          return_value=set()))
 
 
+CELLAR_OLLAMA = "/opt/homebrew/Cellar/ollama/0.40.20/libexec/ollama"
+
+
+@pytest.fixture()
+def ollama_app(tmp_path):
+    """A stand-in Ollama.app with an executable, patched in as OLLAMA_APP."""
+    app_dir = tmp_path / "Ollama.app"
+    exe = app_dir / "Contents/MacOS/Ollama"
+    exe.parent.mkdir(parents=True)
+    exe.write_text("#!/bin/sh\n")
+    exe.chmod(0o755)
+    with patch.object(menubar, "OLLAMA_APP", str(app_dir)):
+        yield str(app_dir)
+
+
+class TestOllamaAppOwnsServer:
+    """With Ollama.app installed, the app owns the server: it updates itself
+    and passes its settings (context length) to the server it starts.
+    Running PATH's `ollama serve` instead swapped in a stale Homebrew binary
+    without those settings (seen live: 0.40.20 under a 0.40.21 app). A
+    loaded Homebrew service (sh.brew.ollama, KeepAlive) can hold the port
+    instead, and launchd respawns it the instant it's killed."""
+
+    def test_app_counts_as_installed_only_with_its_executable(self, tmp_path):
+        """A damaged or half-updated bundle must not take the app path:
+        `open` on it fails and Ollama stays down."""
+        bundle = tmp_path / "Ollama.app"
+        bundle.mkdir()
+        with patch.object(menubar, "OLLAMA_APP", str(bundle)), \
+             patch.object(menubar.shutil, "which",
+                          return_value="/opt/homebrew/bin/ollama"):
+            assert not menubar.ollama_app_installed()
+            assert menubar.ollama_restart_target() == "/opt/homebrew/bin/ollama"
+
+    def test_restart_target_is_the_app_when_installed(self, ollama_app):
+        assert menubar.ollama_app_installed()
+        assert menubar.ollama_restart_target() == ollama_app
+
+    def test_listener_binary_names_the_process_holding_the_port(self):
+        """Advice has to follow what actually serves, not what Restart meant
+        to launch."""
+        with socket.socket() as s:
+            s.bind(("127.0.0.1", 0))
+            s.listen()
+            binary = menubar.ollama_listener_binary(s.getsockname()[1])
+        assert "python" in binary.lower(), binary
+        assert menubar.ollama_listener_binary(1) == ""
+
+    def test_takeover_warning_when_homebrew_service_holds_the_port(self, ollama_app):
+        """launchd respawns the service the moment Restart kills it, so
+        only stopping the service gets the app back."""
+        warning = menubar.ollama_takeover_warning(CELLAR_OLLAMA, brew_service=True)
+        assert "brew services stop ollama" in warning
+
+    def test_takeover_warning_for_a_stray_server_says_restart(self, ollama_app):
+        warning = menubar.ollama_takeover_warning(CELLAR_OLLAMA, brew_service=False)
+        assert "Restart Ollama" in warning and "brew services" not in warning
+
+    def test_no_takeover_when_the_app_serves_or_is_absent(self, ollama_app, tmp_path):
+        app_server = f"{ollama_app}/Contents/Resources/ollama"
+        assert menubar.ollama_takeover_warning(app_server, brew_service=True) is None
+        assert menubar.ollama_takeover_warning("", brew_service=True) is None
+        with patch.object(menubar, "OLLAMA_APP", str(tmp_path / "absent.app")):
+            assert menubar.ollama_takeover_warning(
+                CELLAR_OLLAMA, brew_service=True) is None
+
+    def test_update_advice_follows_the_serving_binary(self, ollama_app, tmp_path):
+        """Advising "update the app" while Homebrew's service serves sent
+        the user around a loop: the app was already current."""
+        app_server = f"{ollama_app}/Contents/Resources/ollama"
+        assert "Ollama app" in menubar.ollama_update_advice(
+            app_server, brew_service=False)
+        advice = menubar.ollama_update_advice(CELLAR_OLLAMA, brew_service=True)
+        assert "brew services stop ollama" in advice
+        assert "Check for Updates" not in advice
+        with patch.object(menubar, "OLLAMA_APP", str(tmp_path / "absent.app")):
+            assert "brew upgrade ollama" in menubar.ollama_update_advice(
+                CELLAR_OLLAMA, brew_service=False)
+            assert "brew services restart ollama" in menubar.ollama_update_advice(
+                CELLAR_OLLAMA, brew_service=True)
+            assert menubar.ollama_update_advice("", brew_service=False)
+
+    def test_ownership_check_warns_once_per_serving_binary(self, ollama_app):
+        """Periodic checks stay quiet after one warning; right after a
+        Restart that didn't take, the user is told again."""
+        app = object.__new__(menubar.LocalModelsApp)
+        app.ollama_port = 11434
+        app._ollama_takeover_notified = set()
+        with patch.object(menubar, "ollama_listener_binary",
+                          return_value=CELLAR_OLLAMA), \
+             patch.object(menubar, "brew_ollama_service_loaded",
+                          return_value=True), \
+             patch.object(menubar.rumps, "notification") as notify:
+            app._check_ollama_ownership()
+            app._check_ollama_ownership()
+            assert notify.call_count == 1
+            app._check_ollama_ownership(always=True)
+            assert notify.call_count == 2
+        assert "brew services stop ollama" in notify.call_args.args[2]
+
+
+def _restart_app():
+    app = object.__new__(menubar.LocalModelsApp)
+    app.ollama_port = 11434
+    app._last_restart_attempt = 0
+    app._update_menu = lambda: None
+    app.refresh = lambda _: None
+    app._check_ollama_ownership = lambda always=False: None
+    app._check_ollama_requirements = lambda: None
+    return app
+
+
+def _run_restart(app, script_returncode=0, script_output=""):
+    """Run Restart Ollama synchronously, recording the commands it would run
+    (running them for real would kill the developer's own Ollama)."""
+    commands = []
+
+    def fake_run(cmd, **kw):
+        commands.append(cmd)
+        rc = script_returncode if cmd[0].endswith("start-local-models") else 1
+        return subprocess.CompletedProcess(cmd, rc, stdout=script_output, stderr="")
+
+    with patch.object(menubar.subprocess, "run", fake_run), \
+         patch.object(menubar.subprocess, "Popen") as popen, \
+         patch.object(menubar, "process_is_running", return_value=False), \
+         patch.object(menubar.time, "sleep"), \
+         patch.object(menubar.threading, "Thread",
+                      lambda target, daemon: types.SimpleNamespace(start=target)), \
+         patch.object(menubar.rumps, "notification") as notify:
+        app._restart_ollama(None)
+    return commands, popen, notify
+
+
+class TestRestartOllama:
+    def test_restart_starts_ollama_the_way_startup_does(self, ollama_app):
+        """One launch path: Restart stops Ollama and runs start-local-models,
+        so it can't drift back to PATH's `ollama serve` with the app installed."""
+        commands, popen, _ = _run_restart(_restart_app())
+        assert any(c[0].endswith("start-local-models") for c in commands)
+        popen.assert_not_called()
+        assert not any(c[:2] == ["ollama", "serve"] or c[0] == "open"
+                       for c in commands)
+
+    def test_restart_kills_only_the_app_process(self, ollama_app):
+        """`pkill -f Ollama.app` matched any command line that mentions the
+        bundle: shells, editors, other agents working in this repo."""
+        commands, _, _ = _run_restart(_restart_app())
+        patterns = [c[2] for c in commands if c[:2] == ["pkill", "-f"]]
+        assert patterns
+        assert all(p.startswith(f"{ollama_app}/Contents/MacOS/") for p in patterns)
+
+    def test_restart_holds_off_the_auto_restart(self, ollama_app):
+        """A refresh tick inside the down window would otherwise run
+        start-local-models concurrently and kill the app Restart launched."""
+        app = _restart_app()
+        _run_restart(app)
+        assert time.time() - app._last_restart_attempt < 5
+
+    def test_restart_failure_is_reported(self, ollama_app):
+        _, _, notify = _run_restart(
+            _restart_app(), script_returncode=1,
+            script_output="  ERROR: could not launch Ollama.app (no GUI session?).\n")
+        assert notify.call_args.args[1] == "Ollama restart failed"
+        assert "could not launch" in notify.call_args.args[2]
+
+
 class TestOllamaVersionCheck:
     """A profile pick can need a newer Ollama than the machine runs (Qwen4
     needs 0.40.21). Without this check the fleet sees only "Model download
-    failed", or chat errors after Restart Ollama swaps in an older binary."""
+    failed", or chat errors when an older binary ends up serving."""
+
+    @pytest.fixture(autouse=True)
+    def _no_host_lookups(self):
+        """Advice reads the host's listener and launchd; pin both."""
+        with patch.object(menubar, "ollama_listener_binary", return_value=""), \
+             patch.object(menubar, "brew_ollama_service_loaded",
+                          return_value=False):
+            yield
 
     def test_shortfalls_compare_versions_numerically(self):
         """"0.40.9" sorts after "0.40.21" as a string; comparing that way
@@ -880,23 +1056,6 @@ class TestOllamaVersionCheck:
         for unknown in ("0.0.0", "dev", ""):
             assert menubar.ollama_requirement_shortfalls(
                 unknown, {"a:1": "0.40.21"}) == {}, unknown
-
-    def test_update_advice_follows_the_binary_restart_launches(self, tmp_path):
-        """With both installed, Restart Ollama launches Homebrew's. Telling
-        that user to update the app sends them around the same loop."""
-        cellar = tmp_path / "Cellar/ollama/0.40.20/bin/ollama"
-        app_bin = tmp_path / "Applications/Ollama.app/Contents/Resources/ollama"
-        for target in (cellar, app_bin):
-            target.parent.mkdir(parents=True)
-            target.write_text("")
-        brew_link = tmp_path / "brew-ollama"
-        brew_link.symlink_to(cellar)
-        app_link = tmp_path / "usr-local-ollama"
-        app_link.symlink_to(app_bin)
-        assert "brew upgrade ollama" in menubar.ollama_update_advice(str(brew_link))
-        assert "Ollama app" in menubar.ollama_update_advice(str(app_link))
-        assert "Ollama app" not in menubar.ollama_update_advice(str(brew_link))
-        assert menubar.ollama_update_advice(None)
 
     def test_autopull_stream_raises_on_ollama_too_old(self):
         """Ollama's 412 refusal is not a transient failure: the user has to
@@ -1063,18 +1222,19 @@ class TestOllamaVersionCheck:
         assert app._ollama_outdated == {}
         assert app._autopull_failed_at == {}
 
-    def test_notification_names_the_binary_restart_launches(self, fake_ollama):
+    def test_notification_advice_follows_the_serving_binary(self, fake_ollama, tmp_path):
         fake_ollama.version = "0.40.20"
         fake_ollama.tags = ["qwen4:35b-a3b-nvfp4"]
         fake_ollama.requires = {"qwen4:35b-a3b-nvfp4": "0.40.21"}
         app = _version_check_app(fake_ollama.port, {
             "long_context": "qwen4:35b-a3b-nvfp4"})
         with patch.object(menubar, "load_profiles", return_value=app._profiles), \
-             patch.object(menubar.shutil, "which",
-                          return_value="/opt/homebrew/bin/ollama"), \
+             patch.object(menubar, "OLLAMA_APP", str(tmp_path / "absent.app")), \
+             patch.object(menubar, "ollama_listener_binary",
+                          return_value=CELLAR_OLLAMA), \
              patch.object(menubar.rumps, "notification") as notify:
             app._check_ollama_requirements()
-        assert "/opt/homebrew/bin/ollama" in notify.call_args.args[2]
+        assert "brew upgrade ollama" in notify.call_args.args[2]
 
     def test_upgrade_repulls_refused_model_in_the_same_tick(self, fake_ollama):
         """The check must run before the puller on a tick, or the upgrade's

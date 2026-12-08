@@ -137,13 +137,25 @@ install (what `install.sh` uses), or Ollama app → Check for Updates, then wait
 for the next warm tick (the menu bar retries as soon as it sees the new
 version) or run `ollama pull qwen4:35b-a3b-nvfp4`.
 
-If both the app and Homebrew's `ollama` are installed, update both. The app
-updates itself, but the menu's **Restart Ollama** and `start-local-models`
-launch whichever `ollama` comes first on PATH, which is Homebrew's. A stale
-Homebrew copy then replaces the current server, and Qwen4 requests fail with
-`unsupported architecture: Qwen4MoeForConditionalGeneration`. The menu bar
-flags this right after the restart; Copy Diagnostics names the binary
-Restart Ollama launches.
+With Ollama.app installed, **Restart Ollama**, startup, and auto-restart
+relaunch the app (`open -g -j -a /Applications/Ollama.app --args hidden`), so
+the server is always the app's own self-updating copy, started with the app's
+settings. Without the app they run `ollama serve` from PATH.
+
+A stale Homebrew copy can still take over through a Homebrew service
+(`brew services start ollama`, launchd label `sh.brew.ollama`) loaded
+alongside the app. launchd retries it about every 10 seconds, so its log
+(`/opt/homebrew/var/log/ollama.log`) fills with `bind: address already in
+use` while the app holds port 11434. If it ever wins the port (the app's
+server was down, or the service started first at login), it keeps it:
+launchd respawns it the instant it's killed, so Restart Ollama can't get the
+app back. The menu bar detects this from the binary actually listening on
+11434 and sends "Ollama isn't running from the app". The fix is
+`brew services stop ollama`, then Restart Ollama. Check with
+`launchctl list | grep sh.brew.ollama`; Copy Diagnostics shows the serving
+binary and whether the service is loaded. While a stale server serves, Qwen4
+requests fail with
+`unsupported architecture: Qwen4MoeForConditionalGeneration`.
 
 Long prompts also need Ollama's context length set high enough (Ollama app
 Settings → Context length, or `OLLAMA_CONTEXT_LENGTH`); the stack doesn't
