@@ -29,6 +29,7 @@ from mcp.server.fastmcp import FastMCP
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from lib import activity
+from lib.image_prompts import needs_prompt_upsampling, upsampled_prompt, upsampler_request
 from lib.stt import transcribe_in_process
 from lib.tts import synthesize_speech
 from lib.hf_scanner import (
@@ -1285,11 +1286,31 @@ async def local_computer_use(
     return f"{warning}{meta}\n\n{result}"
 
 
+async def _upsample_image_prompt(image_model: str, prompt: str,
+                                 image_b64: str | None = None) -> tuple[str, str]:
+    """(caption, upsampler): `prompt` expanded by the vision model into the
+    caption `image_model` was trained on. An edit passes its source image."""
+    upsampler, backend = pick_model("vision")
+    request = upsampler_request(image_model, prompt, backend, upsampler, image_b64)
+    base_url = OLLAMA_URL if backend == "ollama" else MLX_URL
+    with _gpu_request(backend, f"upsample:{upsampler}"):
+        try:
+            async with httpx.AsyncClient(timeout=300) as client:
+                resp = await client.post(f"{base_url}{request.path}", json=request.body)
+                resp.raise_for_status()
+        except httpx.HTTPStatusError as e:
+            raise RuntimeError(_http_error_detail(e, f"prompt upsampler ({upsampler})")) from e
+        except httpx.HTTPError as e:
+            raise RuntimeError(f"prompt upsampler ({upsampler}): {e!r}") from e
+    return upsampled_prompt(backend, resp.json()), upsampler
+
+
 @mcp.tool()
 async def local_image(
     prompt: str,
     output_path: str | None = None,
     model: str | None = None,
+    expand_prompt: bool = True,
 ) -> str:
     """Generate an image using a local model (Flux, Z-Image, etc).
 
@@ -1300,6 +1321,10 @@ async def local_image(
         prompt: Description of the image to generate.
         output_path: Where to save the image. Defaults to /tmp/local_image_<timestamp>.png.
         model: Optional model override. Defaults to best available image model.
+        expand_prompt: First expand the prompt, with the vision model, into the
+            detailed caption the image model was trained on. FLUX 3 Klein
+            requires it; models that don't ignore it. Pass False when the
+            prompt is already such a caption.
     """
     try:
         selected, backend = pick_model("image_gen", model)
@@ -1314,6 +1339,15 @@ async def local_image(
         return f"Error: {err}"
 
     logging.info("generate image %s (%s): %s", selected, backend, prompt[:50])
+
+    caption_note = ""
+    if expand_prompt and needs_prompt_upsampling(selected):
+        try:
+            prompt, upsampler = await _upsample_image_prompt(selected, prompt)
+        except (ValueError, RuntimeError) as e:
+            return (f"Error: {selected} draws from a detailed caption, and expanding the "
+                    f"prompt into one failed: {e}. Pass expand_prompt=False to send the prompt as written.")
+        caption_note = f"Prompt expanded by {upsampler}:\n{prompt}\n\n"
 
     if backend == "mflux":
         with _gpu_request("mlx", f"image:{selected}"):
@@ -1337,7 +1371,7 @@ async def local_image(
         if not Path(output_path).exists():
             return f"Error: output image was not created at {output_path}"
         size = Path(output_path).stat().st_size
-        return f"{warning}[{selected} via mflux]\n\nImage saved to {output_path} ({size} bytes)"
+        return f"{warning}[{selected} via mflux]\n\n{caption_note}Image saved to {output_path} ({size} bytes)"
 
     # Ollama backend
     try:
@@ -1378,6 +1412,7 @@ async def local_image_edit(
     steps: int | None = None,
     seed: int | None = None,
     model: str | None = None,
+    expand_prompt: bool = True,
 ) -> str:
     """Edit an image using a text prompt (local, on Apple Silicon).
 
@@ -1393,6 +1428,10 @@ async def local_image_edit(
             (16 for FLUX 3 Klein, 4 for FLUX.2 klein).
         seed: Optional random seed for reproducibility.
         model: Optional model override. Defaults to best available image edit model.
+        expand_prompt: First expand the request, with the vision model looking at
+            the image, into the detailed instruction the edit model was trained
+            on. FLUX 3 Klein requires it; models that don't ignore it. Pass False
+            when the prompt is already such an instruction.
     """
     try:
         selected, backend = pick_model("image_edit", model)
@@ -1411,6 +1450,16 @@ async def local_image_edit(
         return f"Error: {err}"
 
     logging.info("edit image %s: %s", selected, prompt[:60])
+
+    caption_note = ""
+    if expand_prompt and needs_prompt_upsampling(selected):
+        image_b64 = base64.b64encode(Path(image_path).read_bytes()).decode()
+        try:
+            prompt, upsampler = await _upsample_image_prompt(selected, prompt, image_b64)
+        except (ValueError, RuntimeError) as e:
+            return (f"Error: {selected} edits from a detailed instruction, and expanding the "
+                    f"request into one failed: {e}. Pass expand_prompt=False to send the request as written.")
+        caption_note = f"Request expanded by {upsampler}:\n{prompt}\n\n"
 
     with _gpu_request(backend, f"image_edit:{selected}"):
         warning = _gpu_contention_warning(backend)
@@ -1443,7 +1492,7 @@ async def local_image_edit(
         return f"Error: output image was not created at {output_path}"
 
     size = Path(output_path).stat().st_size
-    return f"{warning}[{selected} via {backend}]\n\nEdited image saved to {output_path} ({size} bytes)"
+    return f"{warning}[{selected} via {backend}]\n\n{caption_note}Edited image saved to {output_path} ({size} bytes)"
 
 
 @mcp.tool()

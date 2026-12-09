@@ -970,10 +970,11 @@ class TestImageSteps:
                 src = tmp_path / "in.png"
                 src.write_bytes(b"PNG")
                 result = asyncio.run(server.local_image_edit(
-                    image_path=str(src), prompt="make it red", output_path=str(out), **kwargs))
+                    image_path=str(src), prompt="make it red", output_path=str(out),
+                    expand_prompt=False, **kwargs))
             else:
                 result = asyncio.run(server.local_image(
-                    prompt="a fox", output_path=str(out), **kwargs))
+                    prompt="a fox", output_path=str(out), expand_prompt=False, **kwargs))
         assert not result.startswith("Error"), result
         cmd = commands[-1]
         return int(cmd[cmd.index("--steps") + 1])
@@ -998,6 +999,84 @@ class TestImageSteps:
              patch.object(server.subprocess, "run", return_value=failed):
             result = asyncio.run(server.local_image_edit(image_path=str(src), prompt="make it red"))
         assert result.startswith("Error: mflux-generate-flux2-edit failed")
+
+
+class TestImagePromptUpsampling:
+    """FLUX 3 Klein was trained on long captions; its card says to always
+    expand the request with a prompt upsampler first."""
+
+    FLUX3 = "black-forest-labs/flux-3-image-klein"
+    KLEIN = "black-forest-labs/FLUX.2-klein-4B"
+    VISION = "qwen3.8:27b"
+
+    def _run(self, tool, model, tmp_path, monkeypatch, caption="A detailed caption.", **kwargs):
+        monkeypatch.setattr(server, "_ALLOWED_ROOTS", (*server._ALLOWED_ROOTS, tmp_path.resolve()))
+        posted, commands = [], []
+
+        class FakeUpsampler:
+            def __init__(self, *args, **kw):
+                pass
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *exc):
+                return False
+
+            async def post(self, url, json):
+                posted.append((url, json))
+                return MagicMock(status_code=200, json=lambda: {"message": {"content": caption}})
+
+        def fake_mflux(cmd, **kw):
+            commands.append(cmd)
+            Path(cmd[cmd.index("--output") + 1]).write_bytes(b"PNG")
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+        def fake_pick(task, override=None):
+            return (self.VISION, "ollama") if task == "vision" else (model, "mflux")
+
+        out = tmp_path / "out.png"
+        with patch.object(server, "pick_model", side_effect=fake_pick), \
+             patch.object(server.subprocess, "run", fake_mflux), \
+             patch.object(server.httpx, "AsyncClient", FakeUpsampler):
+            if tool == "edit":
+                src = tmp_path / "in.png"
+                src.write_bytes(b"source pixels")
+                result = asyncio.run(server.local_image_edit(
+                    image_path=str(src), prompt="make it blue", output_path=str(out), **kwargs))
+            else:
+                result = asyncio.run(server.local_image(
+                    prompt="a fox", output_path=str(out), **kwargs))
+        sent_prompts = [cmd[cmd.index("--prompt") + 1] for cmd in commands]
+        return result, posted, sent_prompts
+
+    def test_flux3_generates_from_the_upsamplers_caption(self, tmp_path, monkeypatch):
+        result, posted, sent = self._run("gen", self.FLUX3, tmp_path, monkeypatch)
+        assert sent == ["A detailed caption."]
+        url, body = posted[0]
+        assert url.endswith("/api/chat") and body["model"] == self.VISION
+        assert "A detailed caption." in result
+
+    def test_flux3_edit_upsampler_sees_the_source_image(self, tmp_path, monkeypatch):
+        import base64
+        result, posted, sent = self._run("edit", self.FLUX3, tmp_path, monkeypatch)
+        assert sent == ["A detailed caption."]
+        assert posted[0][1]["messages"][1]["images"] == [base64.b64encode(b"source pixels").decode()]
+
+    def test_expand_prompt_false_sends_the_prompt_as_written(self, tmp_path, monkeypatch):
+        _, posted, sent = self._run("gen", self.FLUX3, tmp_path, monkeypatch, expand_prompt=False)
+        assert sent == ["a fox"] and posted == []
+
+    def test_models_without_an_upsampler_get_the_prompt_as_written(self, tmp_path, monkeypatch):
+        _, posted, sent = self._run("gen", self.KLEIN, tmp_path, monkeypatch)
+        assert sent == ["a fox"] and posted == []
+
+    def test_failed_upsampling_is_an_error_and_generates_nothing(self, tmp_path, monkeypatch):
+        """Falling back to the bare prompt would quietly underuse the model."""
+        for tool in ("gen", "edit"):
+            result, _, sent = self._run(tool, self.FLUX3, tmp_path, monkeypatch, caption="  ")
+            assert result.startswith("Error") and "expand_prompt=False" in result
+            assert sent == []
 
 
 class TestTranscribeRouting:

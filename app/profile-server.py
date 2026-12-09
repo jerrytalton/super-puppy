@@ -35,6 +35,7 @@ from flask import (Flask, Response, after_this_request, jsonify, request,
 
 from lib import activity
 from lib import audit
+from lib.image_prompts import needs_prompt_upsampling, upsampled_prompt, upsampler_request
 from lib.stt import transcribe_in_process
 from lib.tts import synthesize_speech
 from lib.hf_scanner import (
@@ -2720,12 +2721,31 @@ def _handle_test_computer_use(body, pick):
     return jsonify({"result": result, "model": model})
 
 
+def _upsample_image_prompt(image_model, prompt, image_b64=None):
+    """`prompt` expanded by the vision model into the caption `image_model`
+    was trained on. Picked here rather than through the playground's pick(),
+    whose model override names the image model, never its upsampler."""
+    upsampler, backend, _ = _pick_model_for_task("vision")
+    if not upsampler:
+        raise ValueError("no vision model is available to expand the prompt")
+    request = upsampler_request(image_model, prompt, backend, upsampler, image_b64)
+    base_url = OLLAMA_URL if backend == "ollama" else MLX_URL
+    resp = requests.post(f"{base_url}{request.path}", json=request.body, timeout=300)
+    resp.raise_for_status()
+    return upsampled_prompt(backend, resp.json())
+
+
 def _handle_test_image_edit(body, pick):
     model, backend = pick("image_edit")
     image_path = body.get("image_path", "")
     if not _is_safe_test_path(image_path):
         return jsonify({"error": _PLAYGROUND_PATH_ERROR}), 403
     prompt = body.get("prompt", "")
+    if needs_prompt_upsampling(model):
+        try:
+            prompt = _upsample_image_prompt(model, prompt, _read_image_b64(image_path))
+        except (ValueError, requests.RequestException) as e:
+            return jsonify({"error": _friendly_error(e, "image_edit: expanding the request")})
     out_path = f"/tmp/playground_edit_{int(time.time())}.png"
     edit = _mflux_edit_command(model)
     cmd = [edit.binary, *edit.extra_args,
@@ -2757,6 +2777,12 @@ def _handle_test_image_gen(body, pick):
     import base64
     model, backend = pick("image_gen")
     out = f"/tmp/test_image_{int(time.time())}.png"
+    prompt = body["prompt"]
+    if needs_prompt_upsampling(model):
+        try:
+            prompt = _upsample_image_prompt(model, prompt)
+        except (ValueError, requests.RequestException) as e:
+            return jsonify({"error": _friendly_error(e, "image_gen: expanding the prompt")})
 
     if backend == "mflux":
         with _track_playground("image_gen", model, backend):
@@ -2766,7 +2792,7 @@ def _handle_test_image_gen(body, pick):
             try:
                 result = subprocess.run(
                     [binary, *extra_args,
-                     "--prompt", body["prompt"],
+                     "--prompt", prompt,
                      "--output", out, "--steps", steps],
                     capture_output=True, text=True, timeout=600,
                     env=_subprocess_env(),
@@ -2782,7 +2808,7 @@ def _handle_test_image_gen(body, pick):
     with _track_playground("image_gen", model, backend):
         try:
             resp = requests.post(f"{OLLAMA_URL}/api/generate", json={
-                "model": model, "prompt": body["prompt"], "stream": False,
+                "model": model, "prompt": prompt, "stream": False,
                 "keep_alive": keep_alive_for(model),
             }, timeout=300)
             resp.raise_for_status()

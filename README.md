@@ -113,8 +113,8 @@ If you use Claude Code, Super Puppy exposes all of its capabilities as MCP tools
 | `local_review` | Second opinion on code from a different model architecture |
 | `local_vision` | Analyze images on disk with a local vision model |
 | `local_computer_use` | Plan GUI actions from a screenshot (observe only, no execution) |
-| `local_image` | Generate images locally with a diffusion model |
-| `local_image_edit` | Edit an existing image with a text prompt |
+| `local_image` | Generate images locally with a diffusion model. Models trained on long captions (FLUX 3 Klein) get the prompt expanded by the vision model first; `expand_prompt=False` sends it as written |
+| `local_image_edit` | Edit an existing image with a text prompt, expanded the same way (the vision model sees the image) |
 | `local_video` | Generate video locally (Wan2.2 / LTX-2), optionally with synced audio |
 | `local_transcribe` | Audio to text (Cohere Transcribe 2.0 for 14 named languages, Whisper otherwise)§ |
 | `local_speak` | Text to speech with voice presets or voice cloning |

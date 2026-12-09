@@ -1179,9 +1179,9 @@ class TestRoutes:
         finally:
             audio_path.unlink()
 
-    def _image_steps(self, client, tmp_path, tool, model):
-        models = {**FAKE_MODELS, model: {**FAKE_MODELS["black-forest-labs/FLUX.2-klein-4B"],
-                                         "name": model}}
+    def _run_image_tool(self, client, tmp_path, tool, image_model, caption="A detailed caption.", **body):
+        models = {**FAKE_MODELS, image_model: {**FAKE_MODELS["black-forest-labs/FLUX.2-klein-4B"],
+                                               "name": image_model}}
         commands = []
 
         def fake_mflux(cmd, **kw):
@@ -1190,14 +1190,21 @@ class TestRoutes:
             return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
 
         src = tmp_path / "in.png"
-        src.write_bytes(b"PNG")
+        src.write_bytes(b"source pixels")
         with patch.object(ps, "get_all_models", return_value=models), \
-             patch.object(ps, "load_default_prefs", return_value={tool: [model]}), \
+             patch.object(ps, "load_default_prefs",
+                          return_value={tool: [image_model], "vision": ["qwen3-vl:32b"]}), \
              patch.object(ps, "_is_safe_test_path", return_value=True), \
-             patch.object(ps.subprocess, "run", fake_mflux):
+             patch.object(ps.subprocess, "run", fake_mflux), \
+             patch("requests.post") as upsampler:
+            upsampler.return_value.json.return_value = {"message": {"content": caption}}
             resp = client.post("/api/test", json={"tool": tool, "prompt": "a fox",
-                                                  "image_path": str(src)})
-        assert "error" not in resp.get_json(), resp.get_json()
+                                                  "image_path": str(src), **body})
+        return resp.get_json(), commands, upsampler
+
+    def _image_steps(self, client, tmp_path, tool, model):
+        data, commands, _ = self._run_image_tool(client, tmp_path, tool, model)
+        assert "error" not in data, data
         cmd = commands[-1]
         return int(cmd[cmd.index("--steps") + 1])
 
@@ -1208,6 +1215,31 @@ class TestRoutes:
     def test_api_test_image_edit_uses_flux3s_16_step_schedule(self, client, tmp_path):
         assert self._image_steps(client, tmp_path, "image_edit", "black-forest-labs/flux-3-image-klein") == 16
         assert self._image_steps(client, tmp_path, "image_edit", "black-forest-labs/FLUX.2-klein-4B") == 8
+
+    def test_api_test_flux3_draws_the_upsamplers_caption(self, client, tmp_path):
+        """FLUX 3 Klein's card: always expand the request first."""
+        import base64
+        for tool in ("image_gen", "image_edit"):
+            data, commands, upsampler = self._run_image_tool(
+                client, tmp_path, tool, "black-forest-labs/flux-3-image-klein")
+            assert "error" not in data, data
+            assert commands[-1][commands[-1].index("--prompt") + 1] == "A detailed caption."
+            sent = upsampler.call_args.kwargs["json"]
+            assert sent["model"] == "qwen3-vl:32b"
+        assert sent["messages"][1]["images"] == [base64.b64encode(b"source pixels").decode()]
+
+    def test_api_test_model_override_does_not_become_the_upsampler(self, client, tmp_path):
+        """The playground's override applies to the image task, never to the
+        vision model expanding its prompt."""
+        flux3 = "black-forest-labs/flux-3-image-klein"
+        data, commands, upsampler = self._run_image_tool(client, tmp_path, "image_gen", flux3, model=flux3)
+        assert "error" not in data, data
+        assert upsampler.call_args.kwargs["json"]["model"] == "qwen3-vl:32b"
+
+    def test_api_test_failed_upsampling_draws_nothing(self, client, tmp_path):
+        data, commands, _ = self._run_image_tool(
+            client, tmp_path, "image_gen", "black-forest-labs/flux-3-image-klein", caption="")
+        assert "error" in data and commands == []
 
     def _transcribe_with(self, client, tmp_path, **body):
         cohere = "mlx-community/cohere-transcribe-2.0-8bit"
