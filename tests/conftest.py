@@ -1,12 +1,29 @@
 """Ensure the repo root is on sys.path so `import app.menubar` works."""
 
+import atexit
 import importlib
+import os
+import shutil
 import sys
+import tempfile
 from pathlib import Path
 
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+# Set before any test module imports lib.models (which resolves its config
+# paths at import): profile-server's load_profiles() rewrites profiles.json
+# and mcp_preferences.json whenever PROFILES_VERSION differs, so a branch
+# that bumps it would otherwise migrate the developer's live config. The
+# real files are copied in so tests still resolve the same model picks.
+_REAL_CONFIG_DIR = Path("~/.config/local-models").expanduser()
+_TEST_CONFIG_DIR = Path(tempfile.mkdtemp(prefix="sp-test-config-"))
+for _name in ("profiles.json", "mcp_preferences.json", "model_preferences.json", "network.conf"):
+    if (_REAL_CONFIG_DIR / _name).exists():
+        shutil.copy2(_REAL_CONFIG_DIR / _name, _TEST_CONFIG_DIR / _name)
+os.environ["SP_CONFIG_DIR"] = str(_TEST_CONFIG_DIR)
+atexit.register(shutil.rmtree, _TEST_CONFIG_DIR, ignore_errors=True)
 
 
 @pytest.fixture(autouse=True)

@@ -91,6 +91,7 @@ The menu bar app POSTs each machine's 7-day usage summary (`local_usage_summary`
 
 | What | Where |
 |------|-------|
+| Config dir | `~/.config/local-models/` (`SP_CONFIG_DIR` overrides it for `lib/models.py` paths; `tests/conftest.py` points it at a temp copy so the suite never migrates the live profiles) |
 | Profiles | `~/.config/local-models/profiles.json` |
 | MCP preferences | `~/.config/local-models/mcp_preferences.json` |
 | Network config | `~/.config/local-models/network.conf` |

@@ -715,6 +715,14 @@ class TestProfilesCRUD:
 
 # ── Flask routes ────────────────────────────────────────────────────
 
+def test_profile_server_writes_profiles_outside_the_real_config_dir():
+    """See TestSuiteConfigIsolation in test_core: the profile server binds
+    PROFILES_FILE at import, so check the module's own copy."""
+    real = Path("~/.config/local-models").expanduser()
+    assert real not in ps.PROFILES_FILE.parents
+    assert real not in ps.MCP_PREFS_FILE.parents
+
+
 class TestRoutes:
     def test_api_system(self, client):
         with patch.object(ps, "get_system_info",

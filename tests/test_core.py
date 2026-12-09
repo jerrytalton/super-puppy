@@ -1490,6 +1490,20 @@ class TestVideoTask:
         assert classify(config, "mlx-community/fish-audio-drama-3-4bit") == "tts"
 
 
+class TestSuiteConfigIsolation:
+    """profile-server's load_profiles() migrates and rewrites profiles.json
+    and mcp_preferences.json whenever PROFILES_VERSION changes. Run against
+    the real config dir, a branch that bumps the version rewrites the
+    developer's live profiles (it happened, 2026-12-08)."""
+
+    def test_lib_config_paths_point_away_from_the_real_config_dir(self):
+        import lib.models
+        real = Path("~/.config/local-models").expanduser()
+        for path in (lib.models.PROFILES_FILE, lib.models.MCP_PREFS_FILE,
+                     lib.models.NETWORK_CONF, lib.models.MODEL_PREFS_FILE):
+            assert real not in path.parents, path
+
+
 class TestTtsReferenceVoices:
     """Fish Audio Drama 3 has no built-in voices: without a reference clip
     it invents a new voice on every call (measured: clips from separate

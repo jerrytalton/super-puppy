@@ -16,7 +16,7 @@ from typing import Any, NamedTuple
 
 # ── Config file paths ─────────────────────────────────────────────────
 
-CONFIG_DIR = Path("~/.config/local-models").expanduser()
+CONFIG_DIR = Path(os.environ.get("SP_CONFIG_DIR") or "~/.config/local-models").expanduser()
 PROFILES_FILE = CONFIG_DIR / "profiles.json"
 MCP_PREFS_FILE = CONFIG_DIR / "mcp_preferences.json"
 MODEL_PREFS_FILE = CONFIG_DIR / "model_preferences.json"
