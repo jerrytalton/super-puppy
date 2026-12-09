@@ -280,9 +280,22 @@ default-on, and Super Puppy's dispatchers (MCP `chat_ds4`, profile server
 and omit the key entirely otherwise. If you're calling `:8002` directly,
 do the same — don't reach for `chat_template_kwargs`.
 
-Budget tokens accordingly when thinking is left on (it can burn a small
-`max_tokens` entirely on thinking; dispatchers fall back to surfacing
-`reasoning_content`).
+Budget tokens accordingly when thinking is left on: it can burn a small
+`max_tokens` entirely on thinking. Cut off mid-thought, ds4 returns the
+reasoning in `content` with `finish_reason: "length"` and no
+`reasoning_content`. The MCP reports that as an error ("used all N tokens
+thinking and never answered"); the Playground's `_chat` still shows the
+reasoning instead.
+
+### A local tool says "used all N tokens thinking and never answered"
+
+The model spent the whole `max_tokens` budget reasoning and never wrote an
+answer. Every chat backend reports it this way (Ollama: empty `content`
+with `done_reason: "length"`; MLX: no `</think>` with the token count at
+the cap, since mlx-openai-server reports `finish_reason: "stop"` even
+then; ds4: as above). Raise `max_tokens`, or turn thinking off for that
+task in Model Profiles. A reply with no answer for any other reason is
+also an error ("returned no answer"), never an empty string.
 
 ### glm-5.2 is missing from model lists
 

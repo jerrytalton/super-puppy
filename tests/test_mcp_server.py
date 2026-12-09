@@ -316,6 +316,79 @@ def _fake_async_client(response_text, captured):
     return _FakeAsyncClient
 
 
+def _reply(chat_fn, model, body, **kwargs):
+    # httpx is a MagicMock here; an error raised inside the request block
+    # passes the except clauses, which need real exception classes.
+    real_errors = {name: type(name, (Exception,), {})
+                   for name in ("HTTPError", "HTTPStatusError", "ConnectError", "TimeoutException")}
+    with patch.multiple(server.httpx, AsyncClient=_fake_async_client(json.dumps(body), {}), **real_errors):
+        return asyncio.run(chat_fn(model, [{"role": "user", "content": "What is 17*23?"}], **kwargs))
+
+
+class TestNoAnswerIsAnError:
+    """A model that spends its whole token budget thinking returns no
+    answer. Returning "" (Ollama, MLX), the raw reasoning (MLX without a
+    reasoning parser) or reasoning_content (ds4) hands the caller a wrong
+    answer that looks like a right one."""
+
+    def test_ollama_out_of_budget_while_thinking(self):
+        body = {"message": {"content": "", "thinking": "Let me work through this"},
+                "done_reason": "length", "eval_count": 4096}
+        with pytest.raises(RuntimeError, match="all 4096 tokens thinking"):
+            _reply(server.chat_ollama, "qwen3.8:27b", body)
+
+    def test_ollama_empty_answer(self):
+        body = {"message": {"content": "", "thinking": "hmm"}, "done_reason": "stop"}
+        with pytest.raises(RuntimeError, match="no answer"):
+            _reply(server.chat_ollama, "qwen3.8:27b", body)
+
+    def test_mlx_answer_follows_leaked_reasoning(self):
+        """mlx-openai-server without a reasoning parser returns Qwen's
+        reasoning in content; the template opened <think> in the prompt."""
+        body = {"choices": [{"message": {"content": "17*23 = 340 + 51 = 391\n</think>\n\n391"},
+                             "finish_reason": "stop"}],
+                "usage": {"completion_tokens": 62}}
+        assert _reply(server.chat_mlx, "qwen3.8-uncensored-8bit", body) == "391"
+
+    def test_mlx_out_of_budget_while_thinking(self):
+        """finish_reason says "stop" even at the cap, so the token count
+        is the only signal."""
+        body = {"choices": [{"message": {"content": "Thinking Process:\n\n1. Analyze"},
+                             "finish_reason": "stop"}],
+                "usage": {"completion_tokens": 4096}}
+        with pytest.raises(RuntimeError, match="all 4096 tokens thinking"):
+            _reply(server.chat_mlx, "qwen3.5-small", body)
+
+    def test_mlx_truncated_answer_from_a_model_that_does_not_think(self):
+        body = {"choices": [{"message": {"content": "Once upon a time"}, "finish_reason": "stop"}],
+                "usage": {"completion_tokens": 4096}}
+        assert _reply(server.chat_mlx, "llama-3b", body) == "Once upon a time"
+
+    def test_mlx_without_thinking(self):
+        body = {"choices": [{"message": {"content": "391"}, "finish_reason": "stop"}],
+                "usage": {"completion_tokens": 2}}
+        assert _reply(server.chat_mlx, "qwen3.5-small", body, think=False) == "391"
+
+    def test_ds4_out_of_budget_while_thinking(self):
+        """Cut off mid-thought, ds4 puts the reasoning in content and
+        leaves reasoning_content empty (glm-5.2, verified live)."""
+        body = {"choices": [{"message": {"content": "1.  **Identify the core question:**"},
+                             "finish_reason": "length"}]}
+        with pytest.raises(RuntimeError, match="all 4096 tokens thinking"):
+            _reply(server.chat_ds4, "glm-5.2", body)
+
+    def test_ds4_reasoning_without_an_answer(self):
+        body = {"choices": [{"message": {"content": "", "reasoning_content": "the answer is 42"},
+                             "finish_reason": "stop"}]}
+        with pytest.raises(RuntimeError, match="no answer"):
+            _reply(server.chat_ds4, "glm-5.2", body)
+
+    def test_ds4_answer_cut_short_after_thinking_is_returned(self):
+        body = {"choices": [{"message": {"content": "The first part of", "reasoning_content": "plan"},
+                             "finish_reason": "length"}]}
+        assert _reply(server.chat_ds4, "glm-5.2", body) == "The first part of"
+
+
 class TestChatDs4:
     def test_chat_routes_ds4_and_parses_unescaped_control_chars(self):
         """The real 2026-07-22 failure: ds4's encoder emits raw control
@@ -382,18 +455,6 @@ class TestChatDs4:
             asyncio.run(server.chat_ds4(
                 "glm-5.2", [{"role": "user", "content": "hi"}], think=True))
         assert "thinking" not in captured["body"]
-
-    def test_chat_ds4_falls_back_to_reasoning_content(self):
-        """glm-5.2 on ds4 always thinks and can burn its whole token budget
-        thinking — content comes back empty. Surface reasoning_content
-        instead of returning an empty string."""
-        raw = ('{"choices":[{"message":{"content":"",'
-               '"reasoning_content":"the answer is 42"}}]}')
-        with patch.object(server.httpx, "AsyncClient",
-                          _fake_async_client(raw, {})):
-            result = asyncio.run(server.chat_ds4(
-                "glm-5.2", [{"role": "user", "content": "hi"}]))
-        assert result == "the answer is 42"
 
     def test_gpu_tracking_accepts_ds4_key(self):
         """_gpu_active is a defaultdict for exactly this reason (a plain
