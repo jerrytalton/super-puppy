@@ -6,7 +6,7 @@ Design record: `docs/superpowers/specs/2026-07-10-usage-telemetry-fleet-audit-de
 
 ## What's logged, and where
 
-Every MCP and Playground request is written to a local SQLite DB at `~/.config/local-models/activity.db` (override the path with `SP_ACTIVITY_DB`, mainly for tests). Each row records tool, model, backend, status, duration, and the machine that made the request. The `backend` column is free text; values today are `ollama`, `mlx`, `ds4` (glm-5.2 on the 512GB tier), and the subprocess backends (`mflux`, `mlx-audio`, `mlx-video`) — no schema change is needed for new backends.
+Every MCP and Playground request is written to a local SQLite DB at `~/.config/local-models/activity.db` (override the path with `SP_ACTIVITY_DB`, mainly for tests). Each row records tool, model, backend, status, duration, and the machine that made the request. Status is `ok`, `error`, or `cancelled`: a streamed Playground chat the browser stopped (Stop, closed tab), shown on the Activity page as a grey dash and not counted as an error. Streamed chats are logged when the stream ends, through the same `_track_playground` as every other Playground call. The `backend` column is free text; values today are `ollama`, `mlx`, `ds4` (glm-5.2 on the 512GB tier), and the subprocess backends (`mflux`, `mlx-audio`, `mlx-video`) — no schema change is needed for new backends.
 
 **This data never leaves your own fleet.** It flows from a client machine to *your own* fleet server, over your tailnet, using the same bearer token you already configured. There is no external telemetry endpoint — a solo install with no fleet server simply never sends anything over the network for this feature.
 
@@ -35,7 +35,7 @@ The menu bar app pushes a heartbeat every 15 minutes (and once ~30 seconds after
 - **Where it goes**: `POST /api/fleet/report` on the fleet server's profile server — `http://127.0.0.1:8101` if this machine *is* the server, otherwise `https://{desktop_fqdn}:8101` over Tailscale. Always HTTPS + bearer auth off-box; `tailscale serve` rejects plain HTTP.
 - **Payload**: `{machine, version, mode, sent_at, audit: [check results], usage: [{day, tool, source, count, errors, avg_ms}, ...]}` — the `usage` array is the last 7 days from the local activity DB (`local_usage_summary`), and `audit` is a fresh `sp-doctor`-equivalent check run (cheap local file reads).
 - **Fire-and-forget**: an unreachable server, timeout, or any exception is swallowed and logged at debug — a heartbeat failure never affects app stability or blocks a tool call.
-- **Server-side validation**: `machine`/`version`/`mode` and each usage item's `tool`/`source`/`day` must match `^[A-Za-z0-9._-]{1,64}$` (day: `YYYY-MM-DD`); `count`/`errors`/`avg_ms` must be integers. Malformed or non-dict bodies get a 400.
+- **Server-side validation**: `machine`/`mode` and each usage item's `tool`/`source`/`day` must match `^[A-Za-z0-9._-]{1,64}$` (day: `YYYY-MM-DD`); `version` may also contain `+`, since a checkout past its last tag reports e.g. `v1.11.0+9`; `count`/`errors`/`avg_ms` must be integers. Malformed or non-dict bodies get a 400.
 - **Rate limit**: one accepted report per machine per 5 minutes; excess reports get 429.
 - **`last_seen` is stamped server-side** on receipt — never trusted from the client.
 - Upserts are idempotent (`fleet_usage` keyed on `machine, day, tool, source`; `fleet_machines` keyed on `machine`), so retries and overlapping 7-day windows are harmless. Both tables are pruned to 30 days.

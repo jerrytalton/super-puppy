@@ -1730,6 +1730,20 @@ class TestFleetReport:
         got = client.get("/api/fleet").get_json()
         assert got["machines"][0]["machine"] == "report-valid"
 
+    def test_report_accepts_untagged_dev_version(self, client):
+        """A checkout past its last tag reports e.g. v1.11.0+9; rejecting
+        the '+' silently dropped every report from such a machine."""
+        p = self._payload(machine="dev-box")
+        p["version"] = "v1.11.0+9"
+        assert client.post("/api/fleet/report", json=p).status_code == 200
+        machines = client.get("/api/fleet").get_json()["machines"]
+        assert [m["version"] for m in machines if m["machine"] == "dev-box"] == ["v1.11.0+9"]
+
+    def test_report_still_rejects_markup_in_version(self, client):
+        p = self._payload(machine="dev-box")
+        p["version"] = "v1.11.0+<img>"
+        assert client.post("/api/fleet/report", json=p).status_code == 400
+
     def test_report_rejects_bad_machine(self, client):
         p = self._payload(machine="<script>")
         r = client.post("/api/fleet/report", json=p)
@@ -1878,3 +1892,61 @@ class TestDiagnosticsDs4:
              patch.object(ps, "get_all_models", return_value={}):
             d = client.get("/api/diagnostics").get_json()
         assert d["services"]["ds4"] is None
+
+
+class TestStreamedChatLogging:
+    """Interactive Playground chat streams through _chat_stream, which kept
+    its own copy of the in-flight bookkeeping and never wrote to the
+    activity log: every streamed chat was invisible on the Activity page
+    and in fleet usage."""
+
+    MESSAGES = [{"role": "user", "content": "hi"}]
+
+    @pytest.fixture(autouse=True)
+    def _activity_table(self):
+        """The profile server creates the table at startup; log_request
+        drops writes silently without it."""
+        ps.activity.init_db()
+
+    @staticmethod
+    def _ds4_resp(lines):
+        resp = MagicMock()
+        resp.raise_for_status = MagicMock()
+        resp.iter_lines.return_value = iter(lines)
+        return resp
+
+    @staticmethod
+    def _logged():
+        return ps.activity.query_activity(3600)["history"]
+
+    def test_completed_stream_is_logged(self):
+        lines = [b'data: {"choices":[{"delta":{"content":"hello"}}]}',
+                 b"data: [DONE]"]
+        with patch.object(ps.requests, "post", return_value=self._ds4_resp(lines)):
+            list(ps._chat_stream("glm-5.2", "ds4", self.MESSAGES, tool="general"))
+        rows = self._logged()
+        assert [(r["tool"], r["model"], r["backend"], r["source"], r["status"])
+                for r in rows] == [("general", "glm-5.2", "ds4", "playground", "ok")]
+
+    def test_failed_stream_is_logged_as_error(self):
+        with patch.object(ps.requests, "post",
+                          side_effect=ps.requests.ConnectionError("ds4 down")):
+            with pytest.raises(RuntimeError):
+                list(ps._chat_stream("glm-5.2", "ds4", self.MESSAGES))
+        rows = self._logged()
+        assert [(r["status"], "ds4 down" in (r["error_msg"] or "")) for r in rows] \
+            == [("error", True)]
+
+    def test_stream_the_browser_stops_is_logged_as_cancelled(self):
+        """Stop or a closed tab makes Flask close the generator mid-stream.
+        That's neither a success nor a backend error."""
+        lines = [b'data: {"choices":[{"delta":{"content":"hel"}}]}',
+                 b'data: {"choices":[{"delta":{"content":"lo"}}]}',
+                 b"data: [DONE]"]
+        with patch.object(ps.requests, "post", return_value=self._ds4_resp(lines)):
+            stream = ps._chat_stream("glm-5.2", "ds4", self.MESSAGES)
+            next(stream)
+            stream.close()
+        rows = self._logged()
+        assert [r["status"] for r in rows] == ["cancelled"]
+        assert ps.activity.query_activity(3600)["errors"] == 0
