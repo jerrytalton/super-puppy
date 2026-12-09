@@ -459,9 +459,11 @@ def resolve_pref_candidate(
     #     the HF backend.
     # Miss either and the caller is handed an Ollama tag to feed to mflux,
     # which dies with HFValidationError instead of falling through to a pref
-    # that works.
+    # that works. A gated repo isn't downloadable on demand either: unless
+    # this machine's HF login accepted its license, it 401s.
     if (allow_hf_on_demand and task in HF_TASK_BACKENDS
             and candidate not in models
+            and candidate not in HF_GATED_REPOS
             and "/" in candidate and ":" not in candidate
             and _ok(candidate, HF_TASK_BACKENDS[task])):
         return candidate, HF_TASK_BACKENDS[task]

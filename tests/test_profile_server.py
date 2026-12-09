@@ -647,6 +647,29 @@ class TestPickModelForTask:
         assert name == "black-forest-labs/FLUX.2-klein-4B"
         assert backend == "mflux"
 
+    def test_gated_image_pick_needs_its_weights_on_disk(self):
+        """Download-on-demand can't fetch a gated repo whose license this
+        machine's HF login hasn't accepted: mflux 401s after the upsampler
+        has already run. Until the weights are on disk (the puller fetches
+        them once the license is accepted), the pick is its fallback."""
+        for task in ("image_gen", "image_edit"):
+            with patch.object(ps, "load_default_prefs",
+                              return_value={task: [
+                                  "black-forest-labs/flux-3-image-klein",
+                                  "black-forest-labs/FLUX.2-klein-4B"]}), \
+                 patch.object(ps, "get_all_models", return_value=FAKE_MODELS):
+                name, backend, warning = ps._pick_model_for_task(task)
+            assert name == "black-forest-labs/FLUX.2-klein-4B", task
+
+    def test_ungated_image_pick_still_downloads_on_demand(self):
+        with patch.object(ps, "load_default_prefs",
+                          return_value={"image_gen": [
+                              "inclusionAI/Ming-Image-0.2-Design",
+                              "black-forest-labs/FLUX.2-klein-4B"]}), \
+             patch.object(ps, "get_all_models", return_value=FAKE_MODELS):
+            name, backend, warning = ps._pick_model_for_task("image_gen")
+        assert name == "inclusionAI/Ming-Image-0.2-Design"
+
     def test_image_gen_ollama_only_pref_returns_none(self):
         """With nothing but an Ollama image tag, report no model rather
         than dispatching into a backend that 400s."""

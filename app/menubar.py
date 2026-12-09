@@ -633,7 +633,7 @@ from lib.models import (
     MLX_SUBFOLDER_REPOS, SP_MODELS_DIR, mlx_subfolder_present,
     profile_mlx_subfolder_models,
     set_network_conf_value,
-    MFLUX_VERSION, mflux_installed_version, hf_download_args,
+    MFLUX_VERSION, mflux_installed_version, hf_download_args, HF_GATED_REPOS,
 )
 MCP_PREFS_FILE = str(_MCP_PREFS_PATH)
 
@@ -2065,11 +2065,18 @@ class LocalModelsApp(rumps.App):
                                ", ".join(pulled))
         new_failures = [m for m in failed
                         if m not in self._autopull_fail_notified]
-        if new_failures:
-            self._autopull_fail_notified.update(new_failures)
+        self._autopull_fail_notified.update(new_failures)
+        for repo in (m for m in new_failures if m in HF_GATED_REPOS):
+            rumps.notification(
+                "Super Puppy", "Accept a model license",
+                f"{repo} is gated. Accept its license at "
+                f"https://huggingface.co/{repo} with this Mac's HuggingFace "
+                "login; until then its fallback model is used.")
+        other_failures = [m for m in new_failures if m not in HF_GATED_REPOS]
+        if other_failures:
             rumps.notification(
                 "Super Puppy", "Model download failed",
-                f"{', '.join(new_failures)} — retrying hourly; "
+                f"{', '.join(other_failures)} — retrying hourly; "
                 "see Copy Diagnostics for details.")
 
     def _check_ollama_requirements(self):

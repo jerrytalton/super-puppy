@@ -2118,3 +2118,21 @@ def test_autopull_downloads_flux3_scoped():
         app._autopull_worker()
     assert pulls == [("black-forest-labs/flux-3-image-klein",
                       ["--include", "text_encoder/*", "--include", "transformer/*", "--include", "vae/*"])]
+
+
+def test_a_failed_gated_download_says_where_to_accept_the_license():
+    """A 401 on FLUX 3 isn't fixed by retrying hourly: the machine's HF
+    login has to accept the license. A generic "download failed" leaves the
+    tier on its fallback indefinitely with nobody told why."""
+    flux3 = "black-forest-labs/flux-3-image-klein"
+    app = _version_check_app(0, {"image_gen": flux3, "image_edit": "black-forest-labs/FLUX.2-klein-4B"})
+    with patch.object(menubar, "load_profiles", return_value=app._profiles), \
+         patch.object(menubar, "get_ollama_models", return_value=[]), \
+         patch.object(menubar, "profile_mlx_subfolder_models", return_value=set()), \
+         patch.object(menubar, "hf_repo_cached", side_effect=lambda repo: repo != flux3), \
+         patch.object(menubar.LocalModelsApp, "_autopull_hf",
+                      lambda self, repo, extra_args=(), verify=None: False), \
+         patch.object(menubar.rumps, "notification") as notify:
+        app._autopull_worker()
+    messages = [c.args[2] for c in notify.call_args_list]
+    assert any(f"https://huggingface.co/{flux3}" in m for m in messages), messages

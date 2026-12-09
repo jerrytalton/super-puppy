@@ -1062,7 +1062,9 @@ for nm in sorted(m for m in profile.get('tasks', {}).values()
                 pulled=$((pulled + 1))
             else
                 hf_failed=$((hf_failed + 1))
-                echo "  WARNING: download failed for $model — re-run install.sh to retry."
+                echo "  WARNING: download failed for $model — re-run install.sh to retry. If the"
+                echo "           repo is gated (FLUX 3 Klein is), accept its license first at"
+                echo "           https://huggingface.co/$model with this machine's HF login."
             fi
         done
         echo "  HuggingFace: $pulled downloaded, $hf_failed failed, $((total - pulled - hf_failed)) already present."
