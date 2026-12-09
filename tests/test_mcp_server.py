@@ -325,6 +325,21 @@ def _reply(chat_fn, model, body, **kwargs):
         return asyncio.run(chat_fn(model, [{"role": "user", "content": "What is 17*23?"}], **kwargs))
 
 
+class TestGenerateBudget:
+    def test_generate_leaves_room_to_think_and_time_to_finish(self):
+        """At 4096 tokens Qwen3.8-27B with thinking on ran out mid-thought on
+        medium LiveCodeBench problems; 8192 solved 5 more of 40. Its slowest
+        8K reply took 170s on an M3 Ultra, so a 300s timeout cuts slower
+        Macs off before the budget does."""
+        captured = {}
+        body = {"message": {"content": "def f(): pass"}, "done_reason": "stop"}
+        with patch.object(server, "pick_model", lambda task, override=None: ("qwen3.8:27b-mlx", "ollama")), \
+             patch.object(server.httpx, "AsyncClient", _fake_async_client(json.dumps(body), captured)):
+            asyncio.run(server.local_generate("write a function that parses dates"))
+        assert captured["body"]["options"]["num_predict"] == 8192
+        assert captured["client_kwargs"]["timeout"] == 600
+
+
 class TestNoAnswerIsAnError:
     """A model that spends its whole token budget thinking returns no
     answer. Returning "" (Ollama, MLX), the raw reasoning (MLX without a

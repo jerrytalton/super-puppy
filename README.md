@@ -284,7 +284,7 @@ Whisper, because Cohere turns speech in a language it doesn't know into
 confident text in the wrong script.
 
 † Qwen4-35B-A3B (3B active) prefills 4–6× faster than the dense 27B, so
-long prompts finish inside the 300s request timeout; it runs those tasks
+long prompts finish inside the 600s request timeout; it runs those tasks
 with thinking off. Requires Ollama ≥ 0.40.21.
 
 #### Warm vs on-demand

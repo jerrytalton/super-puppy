@@ -815,6 +815,10 @@ def _http_error_detail(e: httpx.HTTPStatusError, action: str) -> str:
     return f"{action}: HTTP {e.response.status_code} from {e.request.url} — {body}"
 
 
+# An 8K-token reply took up to 170s on an M3 Ultra; slower Macs need the headroom.
+CHAT_TIMEOUT_S = 600
+
+
 def _no_answer(model: str, max_tokens: int, out_of_budget: bool) -> RuntimeError:
     if out_of_budget:
         return RuntimeError(f"{model} used all {max_tokens} tokens thinking and never answered. "
@@ -834,7 +838,7 @@ async def chat_ollama(model: str, messages: list[dict],
     if not think:
         body["think"] = False
     try:
-        async with httpx.AsyncClient(timeout=300) as client:
+        async with httpx.AsyncClient(timeout=CHAT_TIMEOUT_S) as client:
             resp = await client.post(f"{OLLAMA_URL}/api/chat", json=body)
             resp.raise_for_status()
             data = resp.json()
@@ -847,7 +851,7 @@ async def chat_ollama(model: str, messages: list[dict],
     except httpx.ConnectError:
         raise RuntimeError(f"Ollama chat ({model}): cannot connect to {OLLAMA_URL} — is Ollama running?")
     except httpx.TimeoutException:
-        raise RuntimeError(f"Ollama chat ({model}): request timed out after 300s")
+        raise RuntimeError(f"Ollama chat ({model}): request timed out after {CHAT_TIMEOUT_S}s")
 
 
 async def chat_mlx(model: str, messages: list[dict],
@@ -860,7 +864,7 @@ async def chat_mlx(model: str, messages: list[dict],
         # tokenizer. Non-Qwen MLX models silently ignore this field.
         body["chat_template_kwargs"] = {"enable_thinking": False}
     try:
-        async with httpx.AsyncClient(timeout=300) as client:
+        async with httpx.AsyncClient(timeout=CHAT_TIMEOUT_S) as client:
             resp = await client.post(f"{MLX_URL}/v1/chat/completions", json=body)
             resp.raise_for_status()
             data = resp.json()
@@ -882,7 +886,7 @@ async def chat_mlx(model: str, messages: list[dict],
     except httpx.ConnectError:
         raise RuntimeError(f"MLX chat ({model}): cannot connect to {MLX_URL} — is mlx-openai-server running?")
     except httpx.TimeoutException:
-        raise RuntimeError(f"MLX chat ({model}): request timed out after 300s")
+        raise RuntimeError(f"MLX chat ({model}): request timed out after {CHAT_TIMEOUT_S}s")
 
 
 async def chat_ds4(model: str, messages: list[dict],
@@ -986,7 +990,7 @@ async def local_generate(
     context_files: list[str] | None = None,
     model: str | None = None,
     system_prompt: str | None = None,
-    max_tokens: int = 4096,
+    max_tokens: int = 8192,
 ) -> str:
     """Generate code or text using a local model.
 
@@ -998,7 +1002,7 @@ async def local_generate(
         context_files: Optional list of absolute file paths to include as context.
         model: Optional model name override. Use local_models_status to see available models.
         system_prompt: Optional system prompt.
-        max_tokens: Maximum tokens to generate (default 4096).
+        max_tokens: Maximum tokens to generate, thinking included (default 8192).
     """
     is_code = any(w in prompt.lower() for w in [
         "code", "function", "class", "implement", "refactor", "convert",
