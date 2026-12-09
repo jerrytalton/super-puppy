@@ -2167,3 +2167,17 @@ def test_a_failed_gated_download_says_where_to_accept_the_license():
         app._autopull_worker()
     messages = [c.args[2] for c in notify.call_args_list]
     assert any(f"https://huggingface.co/{flux3}" in m for m in messages), messages
+
+
+def test_32gb_text_tasks_run_qwen35_small_without_thinking():
+    """Through the MCP's 4096-token cap, qwen3.5-small with thinking on
+    ran out of budget on 95 of 135 bake-off prompts and returned only its
+    reasoning (no answer); off, it scored higher on every task (math 49 vs
+    41/50, code 38 vs 11/40) at a twelfth of the latency. Thinking defaults
+    on for every task, so the preset has to turn it off."""
+    from lib.models import DEFAULT_PROFILES, merge_profile_picks
+    preset = DEFAULT_PROFILES["profiles"]["32gb"]
+    prefs = merge_profile_picks({"thinking": {"general": True}}, preset)
+    small_tasks = [t for t, m in preset["tasks"].items() if m == "qwen3.5-small"]
+    assert small_tasks
+    assert {t: prefs["thinking"].get(t, True) for t in small_tasks} == {t: False for t in small_tasks}

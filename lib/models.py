@@ -742,6 +742,11 @@ DEFAULT_PROFILES = {
             "fallbacks": {"transcription": ["whisper-v3-turbo"],
                           # Until the machine's HF login accepts FLUX 3's license.
                           "image_gen": [FLUX2_KLEIN_4B_REPO]},
+            # Thinking, qwen3.5-small spent the whole 4096-token budget on
+            # 70% of bake-off prompts and returned no answer; without it,
+            # it scored higher on every task at a twelfth of the latency.
+            "thinking": {"code": False, "general": False, "reasoning": False,
+                         "long_context": False, "translation": False},
             "tasks": {
                 "code": "qwen3.5-small",
                 "general": "qwen3.5-small",
