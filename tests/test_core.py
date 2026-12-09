@@ -2095,6 +2095,37 @@ class TestMfluxUpgrade:
             installs, _ = self._run(self._app(), installed)
             assert installs == [], installed
 
+    def test_an_unreadable_tool_list_does_not_stop_the_downloads(self):
+        """The check runs first in the download worker: if `uv tool list`
+        hangs or uv is missing, raising would kill every download, every
+        tick."""
+        for error in (FileNotFoundError(2, "No such file", "uv"),
+                      subprocess.TimeoutExpired(["uv", "tool", "list"], 30)):
+            app = self._app()
+            with patch.object(menubar.subprocess, "run", side_effect=error):
+                app._ensure_mflux_version()
+            assert app._mflux_upgrade_failed_at is not None
+
+    def test_an_unreadable_tool_list_after_the_install_counts_as_a_failure(self):
+        """The recheck after the install used to run outside any guard: a
+        hang there raised out of the download worker and killed the batch."""
+        app = self._app()
+        calls = []
+
+        def fake_run(cmd, **kw):
+            calls.append(cmd)
+            if cmd[:3] == ["uv", "tool", "list"]:
+                if len(calls) > 1:
+                    raise subprocess.TimeoutExpired(cmd, 30)
+                return subprocess.CompletedProcess(cmd, 0, stdout="mflux v0.18.1\n", stderr="")
+            return subprocess.CompletedProcess(cmd, 0)
+
+        with patch.object(menubar.subprocess, "run", fake_run), \
+             patch.object(menubar.rumps, "notification") as notify:
+            app._ensure_mflux_version()
+        assert app._mflux_upgrade_failed_at is not None
+        assert notify.call_count == 1
+
     def test_failed_upgrade_notifies_once_then_waits_an_hour(self):
         app = self._app()
         installs, notify = self._run(app, "0.18.1", install_rc=1,

@@ -111,7 +111,8 @@ def test_ming_rewriter_describes_the_canvas_it_will_draw():
     assert body["messages"][1]["content"] == "a fox\n\nCanvas aspect_ratio: 1:1"
     assert body["format"] == "json"
     assert body["keep_alive"] == 0
-    assert body["options"] == {"temperature": 0, "num_predict": 4096}
+    # A Modelfile-baked presence penalty of 1.5 truncates JSON.
+    assert body["options"] == {"temperature": 0, "presence_penalty": 0, "num_predict": 4096}
 
 
 def test_ming_does_not_edit():

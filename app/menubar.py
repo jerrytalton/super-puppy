@@ -2129,8 +2129,14 @@ class LocalModelsApp(rumps.App):
         failed_at = self._mflux_upgrade_failed_at
         if failed_at is not None and time.time() - failed_at < AUTOPULL_RETRY_S:
             return
-        listing = subprocess.run(["uv", "tool", "list"], capture_output=True,
-                                 text=True, timeout=30).stdout
+        try:
+            listing = subprocess.run(["uv", "tool", "list"], capture_output=True,
+                                     text=True, timeout=30).stdout
+        except (OSError, subprocess.TimeoutExpired) as e:
+            # The downloads queued behind this check still run.
+            logging.warning("mflux version check: uv tool list failed: %s", e)
+            self._mflux_upgrade_failed_at = time.time()
+            return
         installed = mflux_installed_version(listing)
         if installed is None or installed == MFLUX_VERSION:
             return
@@ -2145,9 +2151,12 @@ class LocalModelsApp(rumps.App):
                     stdout=log, stderr=log, timeout=1800).returncode
         except subprocess.TimeoutExpired:
             returncode = "timeout"
-        listing = subprocess.run(["uv", "tool", "list"], capture_output=True,
-                                 text=True, timeout=30).stdout
-        now_installed = mflux_installed_version(listing)
+        try:
+            listing = subprocess.run(["uv", "tool", "list"], capture_output=True,
+                                     text=True, timeout=30).stdout
+            now_installed = mflux_installed_version(listing)
+        except (OSError, subprocess.TimeoutExpired) as e:
+            now_installed = f"unknown: uv tool list failed: {e}"
         if returncode == 0 and now_installed == MFLUX_VERSION:
             logging.info("mflux upgraded to %s", MFLUX_VERSION)
             return

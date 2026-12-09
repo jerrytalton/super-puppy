@@ -1292,6 +1292,7 @@ class MfluxEditCommand(NamedTuple):
 _MFLUX_EDIT_DISPATCH: tuple[tuple[str, str, str, str, bool], ...] = (
     # (substring match on lowercased id, binary, --base-model, image flag, strength)
     ("kontext",          "mflux-generate-kontext",    "",               "--image-path",  True),
+    ("flux-3-image-klein-base", "mflux-generate-flux3-edit", "flux3-image-klein-base", "--image-paths", False),
     ("flux-3-image-klein", "mflux-generate-flux3-edit", "flux3-image-klein", "--image-paths", False),
     ("flux.2-klein-4b",  "mflux-generate-flux2-edit", "flux2-klein-4b", "--image-paths", False),
     ("flux2-klein-4b",   "mflux-generate-flux2-edit", "flux2-klein-4b", "--image-paths", False),

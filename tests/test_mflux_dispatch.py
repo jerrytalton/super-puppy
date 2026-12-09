@@ -84,6 +84,7 @@ def test_mflux_dispatch_binaries_installed():
 EDIT_CASES = [
     # (input,                                binary,                      base-model,       image flag,      strength)
     ("black-forest-labs/FLUX.1-Kontext-dev", "mflux-generate-kontext",    "",               "--image-path",  True),
+    ("black-forest-labs/flux-3-image-klein-base", "mflux-generate-flux3-edit", "flux3-image-klein-base", "--image-paths", False),
     ("black-forest-labs/flux-3-image-klein", "mflux-generate-flux3-edit", "flux3-image-klein", "--image-paths", False),
     ("black-forest-labs/FLUX.2-klein-9B",    "mflux-generate-flux2-edit", "flux2-klein-9b", "--image-paths", False),
     ("black-forest-labs/FLUX.2-klein-4B",    "mflux-generate-flux2-edit", "flux2-klein-4b", "--image-paths", False),

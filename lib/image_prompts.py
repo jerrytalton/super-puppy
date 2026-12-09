@@ -74,7 +74,8 @@ def upsampler_request(image_model_id: str, prompt: str, backend: str,
             raise ValueError(f"{image_model_id} doesn't edit images")
         system_prompt = _ming_rewriter_prompt()
         text = f"{prompt}\n\nCanvas aspect_ratio: 1:1"
-        sampling = {"temperature": 0}
+        # A Modelfile-baked presence penalty truncates JSON output.
+        sampling = {"temperature": 0, "presence_penalty": 0}
         max_tokens = MING_REWRITER_MAX_TOKENS
         wants_json = True
     else:

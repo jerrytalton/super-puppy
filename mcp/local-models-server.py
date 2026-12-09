@@ -1445,7 +1445,7 @@ async def local_image_edit(
     try:
         selected, backend = pick_model("image_edit", model)
     except ValueError:
-        return "Error: no image editing model available. Need mflux-generate-kontext installed."
+        return "Error: no image editing model available."
 
     err = _validate_path(image_path, allowed_exts=_IMAGE_EXTS)
     if err:
