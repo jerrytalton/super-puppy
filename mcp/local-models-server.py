@@ -364,7 +364,33 @@ def _gpu_contention_warning(backend: str) -> str:
 
 # ── Model Discovery ─────────────────────────────────────────────────
 
-_models: dict = {}  # populated at startup
+_models: dict = {}  # populated at startup, then every MODEL_REFRESH_INTERVAL_S
+
+MODEL_REFRESH_INTERVAL_S = 30
+
+# A tag's /api/show facts are fixed for a given manifest digest and Ollama
+# version (projector_info, which decides vision, varies by version), so
+# they're fetched once per (name, digest, version). Ollama logs every
+# /api/show; without this, each refresh would log one line per tag.
+_ollama_show_cache: dict[tuple[str, str, str], dict] = {}
+
+_backend_reachable: dict[str, bool] = {}
+
+
+def _note_backend_reachability(backend: str, reachable: bool,
+                               problem: object = "",
+                               level: int = logging.WARNING) -> None:
+    """Log a backend's reachability only when it changes. Discovery reruns
+    every 30s, and a backend that isn't installed on this machine (ds4
+    below the 512gb tier) would otherwise be logged on every run."""
+    previous = _backend_reachable.get(backend)
+    _backend_reachable[backend] = reachable
+    if previous == reachable:
+        return
+    if not reachable:
+        logging.log(level, "%s discovery: unreachable (%s)", backend, problem)
+    elif previous is False:
+        logging.info("%s discovery: reachable again", backend)
 
 # Background job store for async dispatch/collect pattern
 _jobs: dict[str, dict] = {}  # job_id -> {task, status, result, model, created}
@@ -383,11 +409,21 @@ async def discover_models():
     async with httpx.AsyncClient(timeout=60) as client:
         # Ollama
         try:
+            ollama_version = ""
+            try:
+                ollama_version = (await client.get(
+                    f"{OLLAMA_URL}/api/version", timeout=5)).json().get("version", "")
+            except Exception:
+                pass  # Without a version nothing is cached; see below.
             resp = await client.get(f"{OLLAMA_URL}/api/tags")
             tag_models = resp.json().get("models", [])
+            _note_backend_reachability("ollama", True)
 
             async def _show_model(m):
                 name = m["name"]
+                cache_key = (name, m.get("digest", ""), ollama_version)
+                if cache_key in _ollama_show_cache:
+                    return name, dict(_ollama_show_cache[cache_key])
                 details = m.get("details", {})
                 total_b = 0.0
                 try:
@@ -399,6 +435,7 @@ async def discover_models():
                 expert_count, expert_used = None, None
                 family = ""
                 expert_ffn, embed_len, block_count = 0, 0, 0
+                shown = False
                 try:
                     show = await client.post(
                         f"{OLLAMA_URL}/api/show",
@@ -422,6 +459,7 @@ async def discover_models():
                             embed_len = int(v)
                         elif k.endswith(".block_count") and ".vision." not in k:
                             block_count = int(v)
+                    shown = show.status_code == 200
                 except Exception:
                     pass
 
@@ -430,13 +468,18 @@ async def discover_models():
                     expert_count, expert_used,
                     expert_ffn, embed_len, block_count,
                 )
-                return name, {
+                info = {
                     "backend": "ollama",
                     "total_params_b": round(total_b),
                     "active_params_b": round(ab),
                     "context": ctx,
                     "vision": has_vision,
                 }
+                # A failed show leaves the entry degraded (no context, no
+                # vision); caching it would keep it degraded until restart.
+                if shown and cache_key[1] and cache_key[2]:
+                    _ollama_show_cache[cache_key] = dict(info)
+                return name, info
 
             results = await asyncio.gather(
                 *[_show_model(m) for m in tag_models],
@@ -450,7 +493,7 @@ async def discover_models():
                 if base not in models or info["total_params_b"] > models[base]["total_params_b"]:
                     models[base] = info
         except Exception as e:
-            logging.warning("Ollama discovery failed: %s", e)
+            _note_backend_reachability("ollama", False, e)
 
         # MLX
         # Load MLX server config to map served names → HuggingFace paths
@@ -480,8 +523,9 @@ async def discover_models():
                         model_path,
                         hf_config=read_newest_hf_config(model_path)),
                 }
+            _note_backend_reachability("mlx", True)
         except Exception as e:
-            logging.warning("MLX discovery failed: %s", e)
+            _note_backend_reachability("mlx", False, e)
 
         # Register on-demand MLX models from config that aren't loaded yet
         for sn, mp in _mlx_cfg_map.items():
@@ -523,8 +567,12 @@ async def discover_models():
                     "context": ds4_live_context(resp.json()),
                     "vision": False,
                 }
+                _note_backend_reachability("ds4", True)
+            else:
+                _note_backend_reachability(
+                    "ds4", False, f"HTTP {resp.status_code}", logging.INFO)
         except Exception as e:
-            logging.info("ds4 discovery skipped: %s", e)
+            _note_backend_reachability("ds4", False, e, logging.INFO)
 
         # laya (typed-decision backend). Its /v1/models lists only models
         # that are loaded and ready, so a cold/loading laya simply shows no
@@ -547,12 +595,19 @@ async def discover_models():
                         "context": LAYA_CONTEXT,
                         "vision": False,
                     }
+                _note_backend_reachability("laya", True)
+            else:
+                _note_backend_reachability(
+                    "laya", False, f"HTTP {resp.status_code}", logging.INFO)
         except Exception as e:
-            logging.info("laya discovery skipped: %s", e)
+            _note_backend_reachability("laya", False, e, logging.INFO)
 
         # HuggingFace cache: TTS, transcription, image_edit, image_gen
         from lib.hf_scanner import scan_hf_cache
-        for hf_model in scan_hf_cache(HF_TASK_BACKENDS.keys()):
+        # The scan reads weight files from disk; in a thread it can't stall
+        # requests on the serving loop.
+        hf_models = await asyncio.to_thread(scan_hf_cache, HF_TASK_BACKENDS.keys())
+        for hf_model in hf_models:
             name = hf_model["name"]
             if name not in models:
                 models[name] = {
@@ -2109,6 +2164,67 @@ async def _startup():
                  ollama_count, mlx_count, ds4_count)
 
 
+def _keep_vanished_backends_one_refresh(
+        old: dict, fresh: dict, kept_last_time: set[str]) -> tuple[dict, set[str]]:
+    """Carry a backend's last-known models through one refresh it's absent from.
+
+    A backend missing from a whole refresh is usually restarting (Ollama
+    Restart, an app self-update). Dropping its models at once makes requests
+    silently reroute to unrelated models until the next refresh; kept, they
+    fail loudly for the length of the blip. A backend still missing the next
+    time is dropped. A model a responding backend no longer lists goes at once.
+    Returns the table and the backends kept this time.
+    """
+    vanished = ({info["backend"] for info in old.values()}
+                - {info["backend"] for info in fresh.values()})
+    keep = vanished - kept_last_time
+    table = dict(fresh)
+    for name, info in old.items():
+        if info["backend"] in keep:
+            table.setdefault(name, info)
+    return table, keep
+
+
+async def _refresh_models_forever(interval_s: float):
+    """Rediscover models every interval_s seconds for the server's lifetime.
+
+    Startup discovery alone leaves out any backend that comes up later (at
+    boot ds4 starts ~25s after this server) and any model pulled since, until
+    something calls local_models_status.
+    """
+    global _models
+    kept: set[str] = set()
+    while True:
+        await asyncio.sleep(interval_s)
+        try:
+            fresh = await discover_models()
+        except Exception:
+            # Retry next interval rather than let one failure end refreshing,
+            # which would silently bring back the startup-only behavior.
+            logging.exception("Model refresh failed; retrying in %ss", interval_s)
+            continue
+        fresh, kept = _keep_vanished_backends_one_refresh(_models, fresh, kept)
+        if kept:
+            logging.warning("No models from %s this refresh; keeping its last-known "
+                            "models for one more", sorted(kept))
+        added = sorted(fresh.keys() - _models.keys())
+        removed = sorted(_models.keys() - fresh.keys())
+        if added or removed:
+            logging.info("Model table refreshed: added %s, removed %s",
+                         added, removed)
+        _models = fresh
+
+
+async def _serve_with_model_refresh(config):
+    import uvicorn
+    refresher = asyncio.create_task(
+        _refresh_models_forever(MODEL_REFRESH_INTERVAL_S))
+    try:
+        await uvicorn.Server(config).serve()
+    finally:
+        refresher.cancel()
+
+
 async def _gpu_status(request):
     """Lightweight endpoint for Playground to poll GPU activity."""
     now = time.time()
@@ -2211,7 +2327,6 @@ def _build_uvicorn_config(app, host, port, log_level):
 def main():
     asyncio.run(_startup())
     if MCP_AUTH_TOKEN:
-        import uvicorn
         from starlette.routing import Route
         app = mcp.streamable_http_app()
         app.add_middleware(BearerAuthMiddleware)
@@ -2222,7 +2337,7 @@ def main():
         config = _build_uvicorn_config(
             app, mcp.settings.host, mcp.settings.port,
             mcp.settings.log_level.lower())
-        anyio.run(uvicorn.Server(config).serve)
+        anyio.run(_serve_with_model_refresh, config)
     else:
         mcp.run(transport="streamable-http")
 

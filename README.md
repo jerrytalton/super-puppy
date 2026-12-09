@@ -126,7 +126,7 @@ If you use Claude Code, Super Puppy exposes all of its capabilities as MCP tools
 | `local_dispatch` / `local_collect` | Run a model in the background, collect results later |
 | `local_models_status` | List available models and their capabilities |
 
-You control which model backs each task from the menu bar app. Pull a new model and it's immediately available.
+You control which model backs each task from the menu bar app. Pull a new model and it's available within 30 seconds.
 
 ## Server and Client
 
