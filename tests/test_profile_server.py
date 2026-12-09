@@ -1229,15 +1229,14 @@ class TestRoutes:
         data, commands, _ = self._run_image_tool(client, tmp_path, tool, model)
         assert "error" not in data, data
         cmd = commands[-1]
-        return int(cmd[cmd.index("--steps") + 1])
+        return int(cmd[cmd.index("--steps") + 1]) if "--steps" in cmd else None
 
-    def test_api_test_image_gen_uses_flux3s_16_step_schedule(self, client, tmp_path):
-        assert self._image_steps(client, tmp_path, "image_gen", "black-forest-labs/flux-3-image-klein") == 16
-        assert self._image_steps(client, tmp_path, "image_gen", "black-forest-labs/FLUX.2-klein-4B") == 20
-
-    def test_api_test_image_edit_uses_flux3s_16_step_schedule(self, client, tmp_path):
-        assert self._image_steps(client, tmp_path, "image_edit", "black-forest-labs/flux-3-image-klein") == 16
-        assert self._image_steps(client, tmp_path, "image_edit", "black-forest-labs/FLUX.2-klein-4B") == 8
+    def test_api_test_image_tools_leave_steps_to_mflux(self, client, tmp_path):
+        """mflux runs each model at its own schedule (klein 4, FLUX 3 16);
+        the playground's fixed 20 and 8 overrode it."""
+        for tool in ("image_gen", "image_edit"):
+            for model in ("black-forest-labs/flux-3-image-klein", "black-forest-labs/FLUX.2-klein-4B"):
+                assert self._image_steps(client, tmp_path, tool, model) is None, (tool, model)
 
     def test_api_test_flux3_draws_the_upsamplers_caption(self, client, tmp_path):
         """FLUX 3 Klein's card: always expand the request first."""

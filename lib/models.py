@@ -1254,20 +1254,6 @@ def _mflux_family_args(normalized_id: str) -> list[str]:
     return []
 
 
-def mflux_native_steps(model_id: str) -> int | None:
-    """The step count a model was trained for, or None when the caller's own
-    default applies. FLUX 3 Klein's schedule is fixed at 16 (its Base
-    checkpoint runs 50 with guidance); Ming-Image's is 12."""
-    m = model_id.lower().replace("_", "-")
-    if "flux-3-image-klein-base" in m:
-        return 50
-    if "flux-3-image-klein" in m:
-        return 16
-    if "ming-image" in m:
-        return 12
-    return None
-
-
 def mflux_command(model_id: str) -> tuple[str, list[str]]:
     """Return (binary, extra_args) for an image-gen model identifier.
 
@@ -1341,9 +1327,3 @@ def mflux_edit_command(model_id: str) -> MfluxEditCommand:
     return MfluxEditCommand(
         "mflux-generate-kontext", ["--model", model_id, *_MFLUX_CACHE_ARGS],
         "--image-path", True)
-
-
-def mflux_is_turbo(model_id: str) -> bool:
-    """Few-step turbo/schnell variants. Used to pick a sane `--steps` default."""
-    m = model_id.lower()
-    return any(k in m for k in ("schnell", "turbo"))

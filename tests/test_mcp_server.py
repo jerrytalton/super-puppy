@@ -948,8 +948,9 @@ class TestSpeakOutputFile:
 
 
 class TestImageSteps:
-    """FLUX 3 Klein is distilled to 16 steps; the old fixed defaults (20 to
-    generate, 4 to edit) under- or over-run it."""
+    """mflux 0.24 runs each model at its own schedule when --steps is
+    absent (klein 4, FLUX 3 16, Ming 12). A fixed default overrode it:
+    klein generated at 20 steps, five times its distilled schedule."""
 
     FLUX3 = "black-forest-labs/flux-3-image-klein"
     KLEIN = "black-forest-labs/FLUX.2-klein-4B"
@@ -977,18 +978,31 @@ class TestImageSteps:
                     prompt="a fox", output_path=str(out), expand_prompt=False, **kwargs))
         assert not result.startswith("Error"), result
         cmd = commands[-1]
-        return int(cmd[cmd.index("--steps") + 1])
+        return int(cmd[cmd.index("--steps") + 1]) if "--steps" in cmd else None
 
-    def test_generation_uses_the_models_own_schedule(self, tmp_path, monkeypatch):
-        assert self._run("gen", self.FLUX3, tmp_path, monkeypatch) == 16
-        assert self._run("gen", self.KLEIN, tmp_path, monkeypatch) == 20
+    def test_generation_leaves_steps_to_mflux(self, tmp_path, monkeypatch):
+        assert self._run("gen", self.FLUX3, tmp_path, monkeypatch) is None
+        assert self._run("gen", self.KLEIN, tmp_path, monkeypatch) is None
 
-    def test_edit_defaults_to_the_models_own_schedule(self, tmp_path, monkeypatch):
-        assert self._run("edit", self.FLUX3, tmp_path, monkeypatch) == 16
-        assert self._run("edit", self.KLEIN, tmp_path, monkeypatch) == 4
-
-    def test_edit_honors_explicit_steps(self, tmp_path, monkeypatch):
+    def test_edit_leaves_steps_to_mflux_unless_asked(self, tmp_path, monkeypatch):
+        assert self._run("edit", self.FLUX3, tmp_path, monkeypatch) is None
+        assert self._run("edit", self.KLEIN, tmp_path, monkeypatch) is None
         assert self._run("edit", self.FLUX3, tmp_path, monkeypatch, steps=8) == 8
+
+    def test_a_missing_mflux_binary_says_how_to_install_it(self, tmp_path, monkeypatch):
+        """A machine whose mflux upgrade failed has FLUX 3 weights but no
+        mflux-generate-flux3; a bare errno tells the user nothing."""
+        monkeypatch.setattr(server, "_ALLOWED_ROOTS", (*server._ALLOWED_ROOTS, tmp_path.resolve()))
+        src = tmp_path / "in.png"
+        src.write_bytes(b"PNG")
+        missing = FileNotFoundError(2, "No such file or directory", "mflux-generate-flux3")
+        with patch.object(server, "pick_model", return_value=(self.FLUX3, "mflux")), \
+             patch.object(server.subprocess, "run", side_effect=missing):
+            results = [asyncio.run(server.local_image(prompt="a fox", expand_prompt=False)),
+                       asyncio.run(server.local_image_edit(image_path=str(src), prompt="red",
+                                                           expand_prompt=False))]
+        for result in results:
+            assert result.startswith("Error") and f"mflux=={server.MFLUX_VERSION}" in result, result
 
     def test_a_failed_edit_names_the_binary_that_failed(self, tmp_path, monkeypatch):
         monkeypatch.setattr(server, "_ALLOWED_ROOTS", (*server._ALLOWED_ROOTS, tmp_path.resolve()))
@@ -999,6 +1013,44 @@ class TestImageSteps:
              patch.object(server.subprocess, "run", return_value=failed):
             result = asyncio.run(server.local_image_edit(image_path=str(src), prompt="make it red"))
         assert result.startswith("Error: mflux-generate-flux2-edit failed")
+
+
+class TestImageCallsRunOneAtATime:
+    """On a 32GB Mac two FLUX 3 runs (9GB each) beside an 18GB upsampler
+    don't fit, and Claude fans out parallel calls."""
+
+    def test_parallel_image_calls_never_overlap(self, tmp_path, monkeypatch):
+        import threading
+        import time as _time
+        monkeypatch.setattr(server, "_ALLOWED_ROOTS", (*server._ALLOWED_ROOTS, tmp_path.resolve()))
+        running, most = [0], [0]
+        guard = threading.Lock()
+
+        def slow_mflux(cmd, **kw):
+            with guard:
+                running[0] += 1
+                most[0] = max(most[0], running[0])
+            _time.sleep(0.2)
+            Path(cmd[cmd.index("--output") + 1]).write_bytes(b"PNG")
+            with guard:
+                running[0] -= 1
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+        src = tmp_path / "in.png"
+        src.write_bytes(b"PNG")
+
+        async def both():
+            return await asyncio.gather(
+                server.local_image(prompt="a fox", output_path=str(tmp_path / "a.png"), expand_prompt=False),
+                server.local_image_edit(image_path=str(src), prompt="red",
+                                        output_path=str(tmp_path / "b.png"), expand_prompt=False),
+                server.local_image(prompt="a cat", output_path=str(tmp_path / "c.png"), expand_prompt=False))
+
+        with patch.object(server, "pick_model", return_value=("black-forest-labs/flux-3-image-klein", "mflux")), \
+             patch.object(server.subprocess, "run", slow_mflux):
+            results = asyncio.run(both())
+        assert all(not r.startswith("Error") for r in results), results
+        assert most[0] == 1
 
 
 class TestImagePromptUpsampling:

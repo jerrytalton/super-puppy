@@ -83,8 +83,6 @@ from lib.models import (
     mflux_edit_command as _mflux_edit_command,
     migrate_profiles,
     mflux_command,
-    mflux_is_turbo,
-    mflux_native_steps,
     model_has_vision as _model_has_vision,
     model_matches_filter as _model_matches_filter,
     pick_model_from_prefs as _pick_model_from_prefs,
@@ -2751,8 +2749,7 @@ def _handle_test_image_edit(body, pick):
     cmd = [edit.binary, *edit.extra_args,
            edit.image_flag, image_path,
            "--prompt", prompt,
-           "--output", out_path,
-           "--steps", str(mflux_native_steps(model) or 8)]
+           "--output", out_path]
     if edit.supports_strength:
         cmd += ["--image-strength", "0.75"]
     with _track_playground("image_edit", model, backend):
@@ -2787,13 +2784,11 @@ def _handle_test_image_gen(body, pick):
     if backend == "mflux":
         with _track_playground("image_gen", model, backend):
             binary, extra_args = mflux_command(model)
-            steps = str(mflux_native_steps(model)
-                        or (4 if mflux_is_turbo(model) else 20))
             try:
                 result = subprocess.run(
                     [binary, *extra_args,
                      "--prompt", prompt,
-                     "--output", out, "--steps", steps],
+                     "--output", out],
                     capture_output=True, text=True, timeout=600,
                     env=_subprocess_env(),
                 )

@@ -61,10 +61,9 @@ from lib.models import (
     hf_model_backend,
     image_backend_eligible,
     is_cohere_transcribe,
+    MFLUX_VERSION,
     mflux_command,
     mflux_edit_command,
-    mflux_is_turbo,
-    mflux_native_steps,
     model_has_vision,
     pick_model_from_prefs,
     transcription_model_handles,
@@ -1286,6 +1285,16 @@ async def local_computer_use(
     return f"{warning}{meta}\n\n{result}"
 
 
+# Upsampling and drawing hold the GPU together: on a 32GB Mac two FLUX 3
+# runs beside an 18GB upsampler don't fit, and callers fan out.
+_ONE_IMAGE_AT_A_TIME = asyncio.Lock()
+
+
+def _missing_mflux_error(binary: str) -> str:
+    return (f"Error: {binary} is not installed, or this mflux predates it. Install with: "
+            f"uv tool install --python 3.12 mflux=={MFLUX_VERSION}")
+
+
 async def _upsample_image_prompt(image_model: str, prompt: str,
                                  image_b64: str | None = None) -> tuple[str, str]:
     """(caption, upsampler): `prompt` expanded by the vision model into the
@@ -1340,67 +1349,67 @@ async def local_image(
 
     logging.info("generate image %s (%s): %s", selected, backend, prompt[:50])
 
-    caption_note = ""
-    if expand_prompt and needs_prompt_upsampling(selected):
-        try:
-            prompt, upsampler = await _upsample_image_prompt(selected, prompt)
-        except (ValueError, RuntimeError) as e:
-            return (f"Error: {selected} draws from a detailed caption, and expanding the "
-                    f"prompt into one failed: {e}. Pass expand_prompt=False to send the prompt as written.")
-        caption_note = f"Prompt expanded by {upsampler}:\n{prompt}\n\n"
-
-    if backend == "mflux":
-        with _gpu_request("mlx", f"image:{selected}"):
-            warning = _gpu_contention_warning("mlx")
-            loop = asyncio.get_event_loop()
-            binary, extra_args = mflux_command(selected)
-            steps = str(mflux_native_steps(selected)
-                        or (4 if mflux_is_turbo(selected) else 20))
+    async with _ONE_IMAGE_AT_A_TIME:
+        caption_note = ""
+        if expand_prompt and needs_prompt_upsampling(selected):
             try:
-                proc = await loop.run_in_executor(None, lambda: subprocess.run(
-                    [binary, *extra_args, "--prompt", prompt,
-                     "--output", output_path, "--steps", steps],
-                    capture_output=True, text=True, timeout=600,
-                    env={**os.environ, "PATH": f"/opt/homebrew/bin:{os.environ.get('PATH', '')}"},
-                ))
-                if proc.returncode != 0:
-                    return f"Error: {binary} failed:\n{proc.stderr[-500:]}"
-            except subprocess.TimeoutExpired:
-                return "Error: image generation timed out after 10 minutes."
+                prompt, upsampler = await _upsample_image_prompt(selected, prompt)
+            except (ValueError, RuntimeError) as e:
+                return (f"Error: {selected} draws from a detailed caption, and expanding the "
+                        f"prompt into one failed: {e}. Pass expand_prompt=False to send the prompt as written.")
+            caption_note = f"Prompt expanded by {upsampler}:\n{prompt}\n\n"
 
-        if not Path(output_path).exists():
-            return f"Error: output image was not created at {output_path}"
-        size = Path(output_path).stat().st_size
-        return f"{warning}[{selected} via mflux]\n\n{caption_note}Image saved to {output_path} ({size} bytes)"
+        if backend == "mflux":
+            with _gpu_request("mlx", f"image:{selected}"):
+                warning = _gpu_contention_warning("mlx")
+                loop = asyncio.get_event_loop()
+                binary, extra_args = mflux_command(selected)
+                try:
+                    proc = await loop.run_in_executor(None, lambda: subprocess.run(
+                        [binary, *extra_args, "--prompt", prompt, "--output", output_path],
+                        capture_output=True, text=True, timeout=600,
+                        env={**os.environ, "PATH": f"/opt/homebrew/bin:{os.environ.get('PATH', '')}"},
+                    ))
+                    if proc.returncode != 0:
+                        return f"Error: {binary} failed:\n{proc.stderr[-500:]}"
+                except FileNotFoundError:
+                    return _missing_mflux_error(binary)
+                except subprocess.TimeoutExpired:
+                    return "Error: image generation timed out after 10 minutes."
 
-    # Ollama backend
-    try:
-        with _gpu_request("ollama", f"image:{selected}"):
-            warning = _gpu_contention_warning("ollama")
-            async with httpx.AsyncClient(timeout=300) as client:
-                resp = await client.post(
-                    f"{OLLAMA_URL}/api/generate",
-                    json={"model": selected, "prompt": prompt, "stream": False},
-                )
-                resp.raise_for_status()
-                image_b64 = resp.json().get("image", "")
-    except httpx.HTTPStatusError as e:
-        return f"Error: {_http_error_detail(e, f'Image generation ({selected})')}"
-    except httpx.ConnectError:
-        return f"Error: Image generation ({selected}): cannot connect to {OLLAMA_URL} — is Ollama running?"
-    except httpx.TimeoutException:
-        return f"Error: Image generation ({selected}): request timed out after 300s"
+            if not Path(output_path).exists():
+                return f"Error: output image was not created at {output_path}"
+            size = Path(output_path).stat().st_size
+            return f"{warning}[{selected} via mflux]\n\n{caption_note}Image saved to {output_path} ({size} bytes)"
 
-    if not image_b64:
-        return f"Error: {selected} did not return an image."
+        # Ollama backend
+        try:
+            with _gpu_request("ollama", f"image:{selected}"):
+                warning = _gpu_contention_warning("ollama")
+                async with httpx.AsyncClient(timeout=300) as client:
+                    resp = await client.post(
+                        f"{OLLAMA_URL}/api/generate",
+                        json={"model": selected, "prompt": prompt, "stream": False},
+                    )
+                    resp.raise_for_status()
+                    image_b64 = resp.json().get("image", "")
+        except httpx.HTTPStatusError as e:
+            return f"Error: {_http_error_detail(e, f'Image generation ({selected})')}"
+        except httpx.ConnectError:
+            return f"Error: Image generation ({selected}): cannot connect to {OLLAMA_URL} — is Ollama running?"
+        except httpx.TimeoutException:
+            return f"Error: Image generation ({selected}): request timed out after 300s"
 
-    try:
-        image_data = base64.b64decode(image_b64)
-    except Exception as e:
-        return f"Error: Invalid image data from {selected}: {e}"
-    Path(output_path).write_bytes(image_data)
+        if not image_b64:
+            return f"Error: {selected} did not return an image."
 
-    return f"{warning}[{selected} via ollama]\n\nImage saved to {output_path} ({len(image_data)} bytes)"
+        try:
+            image_data = base64.b64decode(image_b64)
+        except Exception as e:
+            return f"Error: Invalid image data from {selected}: {e}"
+        Path(output_path).write_bytes(image_data)
+
+        return f"{warning}[{selected} via ollama]\n\nImage saved to {output_path} ({len(image_data)} bytes)"
 
 
 @mcp.tool()
@@ -1425,7 +1434,7 @@ async def local_image_edit(
         output_path: Where to save the result. Defaults to /tmp/local_edit_<timestamp>.png.
         strength: How much to change the image (0.0 = no change, 1.0 = ignore input). Default 0.8.
         steps: Number of diffusion steps. Default: the model's own schedule
-            (16 for FLUX 3 Klein, 4 for FLUX.2 klein).
+            (16 for FLUX 3 Klein, 4 for FLUX.2 klein), which mflux picks.
         seed: Optional random seed for reproducibility.
         model: Optional model override. Defaults to best available image edit model.
         expand_prompt: First expand the request, with the vision model looking at
@@ -1451,48 +1460,52 @@ async def local_image_edit(
 
     logging.info("edit image %s: %s", selected, prompt[:60])
 
-    caption_note = ""
-    if expand_prompt and needs_prompt_upsampling(selected):
-        image_b64 = base64.b64encode(Path(image_path).read_bytes()).decode()
-        try:
-            prompt, upsampler = await _upsample_image_prompt(selected, prompt, image_b64)
-        except (ValueError, RuntimeError) as e:
-            return (f"Error: {selected} edits from a detailed instruction, and expanding the "
-                    f"request into one failed: {e}. Pass expand_prompt=False to send the request as written.")
-        caption_note = f"Request expanded by {upsampler}:\n{prompt}\n\n"
+    async with _ONE_IMAGE_AT_A_TIME:
+        caption_note = ""
+        if expand_prompt and needs_prompt_upsampling(selected):
+            image_b64 = base64.b64encode(Path(image_path).read_bytes()).decode()
+            try:
+                prompt, upsampler = await _upsample_image_prompt(selected, prompt, image_b64)
+            except (ValueError, RuntimeError) as e:
+                return (f"Error: {selected} edits from a detailed instruction, and expanding the "
+                        f"request into one failed: {e}. Pass expand_prompt=False to send the request as written.")
+            caption_note = f"Request expanded by {upsampler}:\n{prompt}\n\n"
 
-    with _gpu_request(backend, f"image_edit:{selected}"):
-        warning = _gpu_contention_warning(backend)
+        with _gpu_request(backend, f"image_edit:{selected}"):
+            warning = _gpu_contention_warning(backend)
 
-        edit = mflux_edit_command(selected)
-        cmd = [
-            edit.binary, *edit.extra_args,
-            edit.image_flag, image_path,
-            "--prompt", prompt,
-            "--output", output_path,
-            "--steps", str(steps or mflux_native_steps(selected) or 4),
-        ]
-        if edit.supports_strength:
-            cmd += ["--image-strength", str(strength)]
-        if seed is not None:
-            cmd.extend(["--seed", str(seed)])
+            edit = mflux_edit_command(selected)
+            cmd = [
+                edit.binary, *edit.extra_args,
+                edit.image_flag, image_path,
+                "--prompt", prompt,
+                "--output", output_path,
+            ]
+            if steps:
+                cmd += ["--steps", str(steps)]
+            if edit.supports_strength:
+                cmd += ["--image-strength", str(strength)]
+            if seed is not None:
+                cmd.extend(["--seed", str(seed)])
 
-        loop = asyncio.get_event_loop()
-        try:
-            proc = await loop.run_in_executor(None, lambda: subprocess.run(
-                cmd, capture_output=True, text=True, timeout=600,
-                env={**os.environ, "PATH": f"/opt/homebrew/bin:{os.environ.get('PATH', '')}"},
-            ))
-            if proc.returncode != 0:
-                return f"Error: {edit.binary} failed:\n{proc.stderr[-500:]}"
-        except subprocess.TimeoutExpired:
-            return "Error: image editing timed out after 10 minutes."
+            loop = asyncio.get_event_loop()
+            try:
+                proc = await loop.run_in_executor(None, lambda: subprocess.run(
+                    cmd, capture_output=True, text=True, timeout=600,
+                    env={**os.environ, "PATH": f"/opt/homebrew/bin:{os.environ.get('PATH', '')}"},
+                ))
+                if proc.returncode != 0:
+                    return f"Error: {edit.binary} failed:\n{proc.stderr[-500:]}"
+            except FileNotFoundError:
+                return _missing_mflux_error(edit.binary)
+            except subprocess.TimeoutExpired:
+                return "Error: image editing timed out after 10 minutes."
 
-    if not Path(output_path).exists():
-        return f"Error: output image was not created at {output_path}"
+        if not Path(output_path).exists():
+            return f"Error: output image was not created at {output_path}"
 
-    size = Path(output_path).stat().st_size
-    return f"{warning}[{selected} via {backend}]\n\n{caption_note}Edited image saved to {output_path} ({size} bytes)"
+        size = Path(output_path).stat().st_size
+        return f"{warning}[{selected} via {backend}]\n\n{caption_note}Edited image saved to {output_path} ({size} bytes)"
 
 
 @mcp.tool()

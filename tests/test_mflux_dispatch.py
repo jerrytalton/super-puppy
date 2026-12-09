@@ -1,4 +1,4 @@
-"""Unit tests for `lib.models.mflux_command` + `mflux_is_turbo`.
+"""Unit tests for `lib.models.mflux_command` and `mflux_edit_command`.
 
 Pure dispatch table — no subprocess, no network. Catches dispatch bugs
 (e.g. "FLUX.2-klein routed to the FLUX.1 generator") at unit-test speed.
@@ -19,8 +19,6 @@ from lib.models import (
     mflux_command,
     mflux_edit_command,
     mflux_installed_version,
-    mflux_is_turbo,
-    mflux_native_steps,
 )
 
 
@@ -61,17 +59,6 @@ def test_mflux_command(model_id, binary, base, has_model):
         # Either --model carries the HF path (recognized family + path-ish id),
         # or --model carries the id verbatim (fallback path).
         assert "--model" in args, f"{model_id!r}: missing --model"
-
-
-@pytest.mark.parametrize("model_id,is_turbo", [
-    ("FLUX.1-schnell",       True),
-    ("z-image-turbo",        True),
-    ("FLUX.1-dev",           False),
-    ("FLUX.2-klein-9B",      False),    # "klein" is not turbo; German for "small"
-    ("nemotron-super",       False),
-])
-def test_mflux_is_turbo(model_id, is_turbo):
-    assert mflux_is_turbo(model_id) is is_turbo
 
 
 def test_mflux_dispatch_binaries_installed():
@@ -239,16 +226,3 @@ def test_older_families_are_not_quantized_on_load():
     for model_id in ("black-forest-labs/FLUX.2-klein-4B", "black-forest-labs/FLUX.2-klein-9B"):
         assert "-q" not in mflux_command(model_id)[1]
         assert "-q" not in mflux_edit_command(model_id).extra_args
-
-
-@pytest.mark.parametrize("model_id,steps", [
-    (FLUX3_KLEIN_REPO, 16),
-    ("black-forest-labs/flux-3-image-klein-base", 50),
-    ("inclusionAI/Ming-Image-0.2-Design", 12),
-    ("black-forest-labs/FLUX.2-klein-4B", None),
-    ("black-forest-labs/FLUX.1-schnell", None),
-])
-def test_mflux_native_steps(model_id, steps):
-    """FLUX 3 Klein is distilled to a fixed 16-step schedule (Base: 50 with
-    guidance); other models keep each caller's default."""
-    assert mflux_native_steps(model_id) == steps
