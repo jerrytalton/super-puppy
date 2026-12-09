@@ -27,7 +27,8 @@ GUIDANCE_TEXT = """\
 ## Local Models (super-puppy)
 
 Reach for the `local-models` MCP server whenever a task needs capabilities you \
-lack (vision, audio, image/video) or cheap parallel compute (bulk transforms, \
+lack (audio, image or video generation, or vision if your model can't read \
+images) or cheap parallel compute (bulk transforms, \
 second opinions, delegated reasoning while you keep working). Call \
 `local_models_status` for what's live.
 
@@ -37,7 +38,7 @@ makes sense.** While you work, the local GPUs should be busy too — fire off \
 
 | Need | Tool |
 |------|------|
-| Look at an image or screenshot | `local_vision` |
+| Describe images you can't view, or offload bulk image description | `local_vision` |
 | Plan a GUI interaction | `local_computer_use` |
 | Generate / edit an image | `local_image`, `local_image_edit` |
 | Generate video | `local_video` |
