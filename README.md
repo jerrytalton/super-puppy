@@ -116,7 +116,7 @@ If you use Claude Code, Super Puppy exposes all of its capabilities as MCP tools
 | `local_image` | Generate images locally with a diffusion model |
 | `local_image_edit` | Edit an existing image with a text prompt |
 | `local_video` | Generate video locally (Wan2.2 / LTX-2), optionally with synced audio |
-| `local_transcribe` | Audio to text |
+| `local_transcribe` | Audio to text (Cohere Transcribe 2.0 for 14 named languages, Whisper otherwise)§ |
 | `local_speak` | Text to speech with voice presets or voice cloning |
 | `local_translate` | Translate text or files |
 | `local_candidates` | Run the same prompt against multiple models in parallel |
@@ -255,6 +255,15 @@ names like `casual_female` map by gender); without one it would pick a new
 voice on every call. Its Fish Audio Community License is free for personal
 and non-commercial use, allows commercial use below a revenue threshold,
 and excludes hosted services. Voxtral is CC BY-NC 4.0.
+
+§ Every tier transcribes with Cohere Transcribe 2.0
+(`mlx-community/cohere-transcribe-2.0-8bit`, Apache 2.0, ~2.5GB) when the
+caller names one of its 14 languages (ar, de, el, en, es, fr, it, ja, ko,
+nl, pl, pt, vi, zh): on LibriSpeech, Multilingual LibriSpeech and FLEURS
+clips it made about half of Whisper v3 turbo's word errors in English,
+German, Italian and Japanese. Any other language, or none named, goes to
+Whisper, because Cohere turns speech in a language it doesn't know into
+confident text in the wrong script.
 
 † Qwen4-35B-A3B (3B active) prefills 4–6× faster than the dense 27B, so
 long prompts finish inside the 300s request timeout; it runs those tasks

@@ -17,6 +17,7 @@ _MODEL_TYPE_TASKS = {
     "chatterbox": "tts",
     "fish_drama3": "tts",
     "whisper": "transcription",
+    "cohere_asr_v2": "transcription",
 }
 
 # diffusers _class_name → task mapping (from transformer/config.json)

@@ -213,6 +213,32 @@ def ds4_installed() -> bool:
     return (ds4_dir() / "ds4-server").exists()
 
 
+# ── Transcription ────────────────────────────────────────────────────
+
+COHERE_TRANSCRIBE_REPO = "mlx-community/cohere-transcribe-2.0-8bit"
+# Cohere Transcribe 2.0's languages. Named any other, it raises; named none,
+# it guesses, and audio in a language outside this set comes back as
+# confident text in the wrong script (Hindi and Turkish as Japanese
+# katakana). It never reports what it heard, so it only serves calls that
+# name one of these; everything else goes to Whisper.
+COHERE_TRANSCRIBE_LANGUAGES = frozenset(
+    {"ar", "de", "el", "en", "es", "fr", "it", "ja", "ko", "nl", "pl", "pt", "vi", "zh"})
+
+
+def is_cohere_transcribe(model_id: str) -> bool:
+    return "cohere-transcribe" in model_id.lower()
+
+
+def cohere_language(language: str | None) -> str | None:
+    """The bare code Cohere Transcribe takes ("pt-BR" -> "pt"), or None if it doesn't know the language."""
+    code = (language or "").lower().replace("_", "-").split("-")[0]
+    return code if code in COHERE_TRANSCRIBE_LANGUAGES else None
+
+
+def transcription_model_handles(model_id: str, language: str | None) -> bool:
+    return not is_cohere_transcribe(model_id) or cohere_language(language) is not None
+
+
 # ── TTS reference voices ─────────────────────────────────────────────
 #
 # Fish Audio Drama 3 has no built-in voices: without a reference clip it
@@ -332,6 +358,13 @@ HF_TASK_BACKENDS: dict[str, str] = {
 }
 
 
+def hf_model_backend(task: str, model_type: str) -> str:
+    # mlx-openai-server only serves Whisper; Cohere Transcribe runs in-process.
+    if model_type == "cohere_asr_v2":
+        return "mlx-audio"
+    return HF_TASK_BACKENDS[task]
+
+
 def merge_profile_picks(prefs: dict, profile: dict) -> dict:
     """Promote a profile's task picks to the front of each preference list.
 
@@ -342,8 +375,9 @@ def merge_profile_picks(prefs: dict, profile: dict) -> dict:
     model is never even a candidate.
 
     Non-destructive: previously-configured models stay in the list behind the
-    profile's pick, so a machine keeps its fallbacks. Same operation the
-    Activate button performs, shared so the two can't drift.
+    profile's pick, so a machine keeps its fallbacks; the profile's own
+    `fallbacks` are appended where missing. Same operation the Activate
+    button performs, shared so the two can't drift.
     """
     merged = dict(prefs)
     for task, pick in (profile.get("tasks") or {}).items():
@@ -351,6 +385,8 @@ def merge_profile_picks(prefs: dict, profile: dict) -> dict:
         if isinstance(existing, str):
             existing = [existing]
         merged[task] = [pick] + [m for m in existing if m != pick]
+    for task, fallbacks in (profile.get("fallbacks") or {}).items():
+        merged[task] = merged.get(task, []) + [m for m in fallbacks if m not in merged.get(task, [])]
     if profile.get("thinking"):
         thinking = dict(merged.get("thinking") or {})
         thinking.update(profile["thinking"])
@@ -597,7 +633,7 @@ SPECIAL_TASKS: dict[str, dict[str, Any]] = {
     },
     "transcription": {
         "label": "Transcription",
-        "prefixes": ["whisper"],
+        "prefixes": ["whisper", "cohere-transcribe"],
     },
     "tts": {
         "label": "Text-to-Speech",
@@ -692,6 +728,8 @@ DEFAULT_PROFILES = {
             "description": "Base Apple Silicon (M-series Air/Pro) — small, fast models",
             "max_ram_gb": 32,
             "warm": ["general", "embedding"],
+            # Cohere only takes calls naming a language it knows; the rest need Whisper.
+            "fallbacks": {"transcription": ["whisper-v3-turbo"]},
             "tasks": {
                 "code": "qwen3.5-small",
                 "general": "qwen3.5-small",
@@ -705,7 +743,7 @@ DEFAULT_PROFILES = {
                 # separate projector blob (detected via /api/show
                 # projector_info). ~17GB, loaded on demand for vision.
                 "vision": "qwen3.8:27b",
-                "transcription": "whisper-v3-turbo",
+                "transcription": COHERE_TRANSCRIBE_REPO,
                 "decision": LAYA_MULTILINGUAL_REPO,
                 "tts": "mlx-community/Voxtral-4B-TTS-2603-mlx-4bit",
                 "embedding": "embeddinggemma:300m",
@@ -724,6 +762,8 @@ DEFAULT_PROFILES = {
             "description": "M-series Pro/Max — dense 27B workhorse",
             "max_ram_gb": 64,
             "warm": ["general", "embedding"],
+            # Cohere only takes calls naming a language it knows; the rest need Whisper.
+            "fallbacks": {"transcription": ["whisper-v3-turbo"]},
             "tasks": {
                 "code": "qwen3.6:27b-coding-mxfp8",
                 "general": "qwen3.8:27b-mlx",
@@ -738,7 +778,7 @@ DEFAULT_PROFILES = {
                 "long_context": "qwen4:35b-a3b-nvfp4",
                 "translation": "qwen4:35b-a3b-nvfp4",
                 "vision": "qwen3.8:27b",
-                "transcription": "whisper-v3-turbo",
+                "transcription": COHERE_TRANSCRIBE_REPO,
                 "decision": LAYA_MULTILINGUAL_REPO,
                 "tts": "mlx-community/Voxtral-4B-TTS-2603-mlx-4bit",
                 "embedding": "qwen3-embedding:8b",
@@ -762,6 +802,8 @@ DEFAULT_PROFILES = {
             "description": "M5 Max MacBook Pro (max RAM) — dense 27B + strong vision",
             "max_ram_gb": 128,
             "warm": ["general", "embedding"],
+            # Cohere only takes calls naming a language it knows; the rest need Whisper.
+            "fallbacks": {"transcription": ["whisper-v3-turbo"]},
             "tasks": {
                 "code": "qwen3-coder-next:latest",
                 # Text tasks share the ~18GB -mlx quant, not -mlx-bf16: the
@@ -775,7 +817,7 @@ DEFAULT_PROFILES = {
                 "long_context": "qwen4:35b-a3b-nvfp4",
                 "translation": "qwen4:35b-a3b-nvfp4",
                 "vision": "qwen3.8:27b",
-                "transcription": "whisper-v3-turbo",
+                "transcription": COHERE_TRANSCRIBE_REPO,
                 "decision": LAYA_MULTILINGUAL_REPO,
                 # Fish Audio Drama 3: top open TTS on Artificial Analysis
                 # (Elo 1279 vs Voxtral's 1096), 80+ languages, 28–35GB peak,
@@ -795,6 +837,8 @@ DEFAULT_PROFILES = {
             "description": "M3 Ultra Mac Studio class — frontier models",
             "max_ram_gb": 512,
             "warm": ["general", "embedding"],
+            # Cohere only takes calls naming a language it knows; the rest need Whisper.
+            "fallbacks": {"transcription": ["whisper-v3-turbo"]},
             "tasks": {
                 "code": "qwen3-coder-next:latest",
                 "general": "glm-5.2",
@@ -806,7 +850,7 @@ DEFAULT_PROFILES = {
                 # serves images end-to-end; the prior qwen3.5:122b pick
                 # wasn't even a served model.
                 "vision": "qwen3.8:27b",
-                "transcription": "whisper-v3-turbo",
+                "transcription": COHERE_TRANSCRIBE_REPO,
                 "decision": LAYA_MULTILINGUAL_REPO,
                 # Fish Audio Drama 3: top open TTS on Artificial Analysis
                 # (Elo 1279 vs Voxtral's 1096), 80+ languages, 28–35GB peak,

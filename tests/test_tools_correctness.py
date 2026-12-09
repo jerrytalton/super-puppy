@@ -105,8 +105,8 @@ def test_translation_actually_translates(client):
 
 
 def test_transcription_reads_speech(client, smoke_tmp):
-    """Whisper must transcribe spoken words, not return empty/garbage.
-    A backend that silently drops the audio fails this."""
+    """With no language named, transcription goes to Whisper, which must
+    return the spoken words. A backend that silently drops the audio fails this."""
     model = _model_for("transcription")
     wav = write_speech_wav(smoke_tmp / "speech.wav",
                            "The quick brown fox jumps over the lazy dog")
@@ -114,6 +114,20 @@ def test_transcription_reads_speech(client, smoke_tmp):
         client, tool="transcribe", model=model,
         expect_any=["quick brown fox", "brown fox", "lazy dog"],
         audio_path=str(wav),
+    )
+
+
+def test_transcription_in_a_named_language_reads_speech(client, smoke_tmp):
+    """Naming a language Cohere Transcribe knows routes to it, in-process
+    through mlx-audio rather than the MLX server; this gates that path."""
+    model, _backend, _warn = ps()._pick_model_for_task("transcription", "en")
+    assert model, "no transcription model for language 'en'"
+    wav = write_speech_wav(smoke_tmp / "speech.wav",
+                           "The quick brown fox jumps over the lazy dog")
+    assert_tool_output_contains(
+        client, tool="transcribe", model=model,
+        expect_any=["quick brown fox", "brown fox", "lazy dog"],
+        audio_path=str(wav), language="en",
     )
 
 

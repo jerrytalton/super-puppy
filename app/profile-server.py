@@ -35,6 +35,7 @@ from flask import (Flask, Response, after_this_request, jsonify, request,
 
 from lib import activity
 from lib import audit
+from lib.stt import transcribe_in_process
 from lib.tts import synthesize_speech
 from lib.hf_scanner import (
     check_wan_snapshot_ready,
@@ -44,6 +45,7 @@ from lib.hf_scanner import (
 )
 from lib.models import (
     ALWAYS_EXCLUDE,
+    COHERE_TRANSCRIBE_LANGUAGES,
     DEFAULT_PROFILES,
     DOWNLOAD_ON_DEMAND_TASKS,
     DS4_ACTIVE_PARAMS_B,
@@ -69,9 +71,12 @@ from lib.models import (
     THINK_CAPABLE_TASKS,
     WARM_BUDGET_FRACTION,
     active_params_b,
+    cohere_language,
     ds4_installed,
     ds4_live_context,
+    hf_model_backend,
     image_backend_eligible as _image_backend_eligible,
+    is_cohere_transcribe,
     merge_profile_picks as _merge_profile_picks,
     mflux_edit_command as _mflux_edit_command,
     migrate_profiles,
@@ -83,6 +88,7 @@ from lib.models import (
     validate_network_conf,
     warm_model_names,
     warm_task_keys,
+    transcription_model_handles,
     tts_needs_reference_voice,
     tts_reference_voice,
 )
@@ -1310,7 +1316,7 @@ def _fetch_hf_cache_models(existing):
             quant_str = hf_model["dtypes"][0].lower()
         models[name] = {
             "name": name,
-            "backend": _HF_TASK_BACKENDS[hf_model["task"]],
+            "backend": hf_model_backend(hf_model["task"], hf_model["model_type"]),
             "disk_bytes": hf_model["disk_bytes"],
             "vram_bytes": hf_model["vram_bytes"],
             "total_params_b": hf_model["total_params_b"],
@@ -2213,7 +2219,7 @@ def _track_playground(tool, model, backend):
         )
 
 
-def _pick_model_for_task(task):
+def _pick_model_for_task(task, language=None):
     """Resolve preferred model for a task. Returns (model_name, backend, warning).
 
     Wraps the shared `pick_model_from_prefs` with the profile-server-
@@ -2234,6 +2240,8 @@ def _pick_model_for_task(task):
         is_eligible = lambda name, _b: models.get(name, {}).get("has_vision", False)
     elif task in ("image_gen", "image_edit"):
         is_eligible = _image_backend_eligible
+    elif task == "transcription":
+        is_eligible = lambda name, _b: transcription_model_handles(name, language)
     result = _pick_model_from_prefs(
         task, models, prefs,
         allow_hf_on_demand=True,
@@ -2864,12 +2872,22 @@ def _handle_test_video(body, pick):
 
 
 def _handle_test_transcribe(body, pick):
-    model, backend = pick("transcription")
+    language = body.get("language") or None
+    model, backend = pick("transcription", language)
     if not model:
         model = "whisper-v3"
     if not _is_safe_test_path(body["audio_path"]):
         return jsonify({"error": _PLAYGROUND_PATH_ERROR}), 403
     audio_path = Path(body["audio_path"])
+    if is_cohere_transcribe(model):
+        code = cohere_language(language)
+        if code is None:
+            return jsonify({"error": f"transcribe: {model} only transcribes "
+                                     f"{', '.join(sorted(COHERE_TRANSCRIBE_LANGUAGES))}; "
+                                     f"got {language!r}"})
+        with _track_playground("transcribe", model, "mlx-audio"):
+            text = transcribe_in_process(model=model, audio_path=str(audio_path), language=code)
+        return jsonify({"result": text, "model": model})
     suffix = audio_path.suffix.lstrip(".")
 
     if suffix == "webm":
@@ -2890,7 +2908,8 @@ def _handle_test_transcribe(body, pick):
     with _track_playground("transcribe", model, backend):
         resp = requests.post(f"{url}/v1/audio/transcriptions",
                              files={"file": (audio_path.name, audio_path.read_bytes(), ct)},
-                             data={"model": model}, timeout=300)
+                             data={"model": model, **({"language": language} if language else {})},
+                             timeout=300)
         resp.raise_for_status()
     return jsonify({"result": resp.json().get("text", resp.text), "model": model})
 
@@ -3045,7 +3064,7 @@ def api_test():
     override = body.get("model")
     override_warning = []
 
-    def pick(task):
+    def pick(task, language=None):
         if override:
             models = get_all_models()
             if override in models:
@@ -3061,7 +3080,7 @@ def api_test():
                     and _hf_model_is_known(override)):
                 return override, _HF_TASK_BACKENDS[task]
             override_warning.append(f"Model '{override}' not found in available models — fell back to profile default for '{task}'")
-        model, backend, stale_warning = _pick_model_for_task(task)
+        model, backend, stale_warning = _pick_model_for_task(task, language)
         if stale_warning:
             override_warning.append(stale_warning)
         if not model:

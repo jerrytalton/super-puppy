@@ -946,6 +946,69 @@ class TestSpeakOutputFile:
         assert self._speak(out).startswith("Error")
 
 
+class TestTranscribeRouting:
+    """Cohere Transcribe only serves calls that name a language it knows;
+    audio in any other language comes back as text in the wrong script, so
+    everything else must reach Whisper, which detects the language itself."""
+
+    COHERE = "mlx-community/cohere-transcribe-2.0-8bit"
+    MODELS = {
+        COHERE: {"backend": "mlx-audio", "task": "transcription", "total_params_b": 2,
+                 "active_params_b": 2, "context": 0, "vision": False},
+        "whisper-v3-turbo": {"backend": "mlx", "task": "transcription", "total_params_b": 0.8,
+                             "active_params_b": 0.8, "context": 0, "vision": False},
+    }
+
+    def _transcribe(self, tmp_path, monkeypatch, **kwargs):
+        monkeypatch.setattr(server, "_ALLOWED_ROOTS", (*server._ALLOWED_ROOTS, tmp_path.resolve()))
+        audio = tmp_path / "clip.wav"
+        audio.write_bytes(b"RIFF")
+        sent_to_whisper = []
+
+        class FakeWhisperServer:
+            def __init__(self, *args, **kw):
+                pass
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *exc):
+                return False
+
+            async def post(self, url, files, data):
+                sent_to_whisper.append(data)
+                return MagicMock(status_code=200, json=lambda: {"text": "whisper heard it"})
+
+        with patch.object(server, "_models", self.MODELS), \
+             patch.object(server, "load_mcp_prefs",
+                          return_value={"transcription": [self.COHERE, "whisper-v3-turbo"]}), \
+             patch.object(server, "transcribe_in_process",
+                          side_effect=lambda **kw: f"cohere heard it in {kw['language']}"), \
+             patch.object(server.httpx, "AsyncClient", FakeWhisperServer):
+            result = asyncio.run(server.local_transcribe(audio_path=str(audio), **kwargs))
+        return result, sent_to_whisper
+
+    def test_a_named_language_cohere_knows_goes_to_cohere(self, tmp_path, monkeypatch):
+        result, _ = self._transcribe(tmp_path, monkeypatch, language="pt-BR")
+        assert "cohere heard it in pt" in result
+
+    def test_no_language_goes_to_whisper(self, tmp_path, monkeypatch):
+        result, sent = self._transcribe(tmp_path, monkeypatch)
+        assert "whisper heard it" in result
+        assert "language" not in sent[0]
+
+    def test_a_language_cohere_doesnt_know_goes_to_whisper(self, tmp_path, monkeypatch):
+        result, sent = self._transcribe(tmp_path, monkeypatch, language="hi")
+        assert "whisper heard it" in result
+        assert sent[0]["language"] == "hi"
+
+    def test_asking_cohere_for_a_language_it_doesnt_know_is_an_error(self, tmp_path, monkeypatch):
+        result, sent = self._transcribe(tmp_path, monkeypatch, language="hi", model=self.COHERE)
+        assert result.startswith("Error")
+        assert "hi" in result and "en" in result
+        assert sent == []
+
+
 class TestComputerUseScreenshotRequired:
     """local_computer_use must NOT auto-capture the screen. Auto-capture
     on the tailnet means one stolen token = silent screen harvesting."""

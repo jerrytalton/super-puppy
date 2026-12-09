@@ -554,7 +554,7 @@ class TestAutopull:
 
     def test_profile_hf_models_is_the_install_sh_hf_set(self):
         """HF repo picks (no ':', has '/') are what install.sh downloads
-        via `hf download` — image gen/edit, video, TTS. Ollama tags,
+        via `hf download` — image gen/edit, video, TTS, transcription. Ollama tags,
         namespaced Ollama tags, and bare MLX/ds4 names must not leak in:
         `hf download qwen3.8:27b` fails, and a namespaced Ollama tag
         looks deceptively like a repo id."""
@@ -565,6 +565,7 @@ class TestAutopull:
             "black-forest-labs/FLUX.2-klein-4B",
             "AITRADER/Wan2.2-T2V-A14B-mlx-bf16",
             "mlx-community/fish-audio-drama-3-4bit",
+            "mlx-community/cohere-transcribe-2.0-8bit",
             "convaiinnovations/laya-multilingual",
         }
         assert profile_hf_models({"tasks": {
@@ -1488,6 +1489,69 @@ class TestVideoTask:
         classify = self._real_classify_model()
         config = {"model_type": "fish_drama3", "architectures": ["FishOmniModel"]}
         assert classify(config, "mlx-community/fish-audio-drama-3-4bit") == "tts"
+
+
+    def test_hf_scanner_classifies_cohere_transcribe(self):
+        """Unclassified, the transcription pick never enters the pool and
+        every call falls through to Whisper."""
+        classify = self._real_classify_model()
+        config = {"model_type": "cohere_asr_v2", "architectures": ["CohereAsrV2ForConditionalGeneration"]}
+        assert classify(config, "mlx-community/cohere-transcribe-2.0-8bit") == "transcription"
+
+
+class TestTranscriptionRouting:
+    """Cohere Transcribe 2.0 makes about half Whisper's word errors in the
+    14 languages it knows, but audio in any other language comes back as
+    confident text in the wrong script (Hindi and Turkish as Japanese
+    katakana), and it never says which language it heard."""
+
+    def test_cohere_serves_only_named_languages_it_knows(self):
+        from lib.models import COHERE_TRANSCRIBE_REPO, transcription_model_handles
+        for language in ("en", "DE", "pt-BR", "zh"):
+            assert transcription_model_handles(COHERE_TRANSCRIBE_REPO, language), language
+        for language in (None, "", "hi", "ru", "English"):
+            assert not transcription_model_handles(COHERE_TRANSCRIBE_REPO, language), language
+
+    def test_whisper_serves_any_language_named_or_not(self):
+        from lib.models import transcription_model_handles
+        for language in (None, "en", "hi"):
+            assert transcription_model_handles("whisper-v3-turbo", language)
+
+    def test_cohere_gets_a_bare_language_code(self):
+        from lib.models import cohere_language
+        assert cohere_language("pt-BR") == "pt"
+        assert cohere_language("EN") == "en"
+        assert cohere_language("hi") is None
+
+    def test_a_fresh_install_still_transcribes_without_a_language(self):
+        """A fresh install's preferences are just the profile's picks. If
+        the transcription list held only Cohere, a call naming no language
+        would resolve to nothing."""
+        from lib.models import (DEFAULT_PROFILES, merge_profile_picks, pick_model_from_prefs,
+                                transcription_model_handles)
+        for tier, profile in DEFAULT_PROFILES["profiles"].items():
+            prefs = merge_profile_picks({}, profile)
+            models = {name: {"backend": "mlx", "task": "transcription"}
+                      for name in prefs["transcription"]}
+            picked = pick_model_from_prefs(
+                "transcription", models, prefs,
+                is_eligible=lambda name, _b: transcription_model_handles(name, None))
+            assert picked is not None and picked[0].startswith("whisper"), tier
+
+    def test_fallbacks_follow_the_pick_without_reordering_a_machines_list(self):
+        from lib.models import merge_profile_picks
+        profile = {"tasks": {"transcription": "cohere"},
+                   "fallbacks": {"transcription": ["whisper-v3-turbo"]}}
+        assert merge_profile_picks({}, profile)["transcription"] == ["cohere", "whisper-v3-turbo"]
+        existing = {"transcription": ["whisper-v3", "whisper-v3-turbo"]}
+        assert merge_profile_picks(existing, profile)["transcription"] == [
+            "cohere", "whisper-v3", "whisper-v3-turbo"]
+
+    def test_cohere_runs_in_process_not_on_the_mlx_server(self):
+        """mlx-openai-server only serves Whisper; sending Cohere there 404s."""
+        from lib.models import hf_model_backend
+        assert hf_model_backend("transcription", "cohere_asr_v2") == "mlx-audio"
+        assert hf_model_backend("transcription", "whisper") == "mlx"
 
 
 class TestSuiteConfigIsolation:

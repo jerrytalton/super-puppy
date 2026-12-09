@@ -1178,6 +1178,38 @@ class TestRoutes:
         finally:
             audio_path.unlink()
 
+    def _transcribe_with(self, client, tmp_path, **body):
+        cohere = "mlx-community/cohere-transcribe-2.0-8bit"
+        models = {**FAKE_MODELS, cohere: {**FAKE_MODELS["whisper-v3"], "name": cohere,
+                                          "backend": "mlx-audio"}}
+        audio = tmp_path / "clip.wav"
+        audio.write_bytes(b"RIFF")
+        with patch.object(ps, "get_all_models", return_value=models), \
+             patch.object(ps, "load_default_prefs", return_value={"transcription": [cohere, "whisper-v3"]}), \
+             patch.object(ps, "_is_safe_test_path", return_value=True), \
+             patch.object(ps, "transcribe_in_process",
+                          side_effect=lambda **kw: f"cohere heard it in {kw['language']}"), \
+             patch("requests.post") as post:
+            post.return_value.json.return_value = {"text": "whisper heard it"}
+            resp = client.post("/api/test", json={"tool": "transcribe", "audio_path": str(audio), **body})
+        return resp.get_json(), post
+
+    def test_api_test_transcribe_sends_a_language_cohere_knows_to_cohere(self, client, tmp_path):
+        body, _ = self._transcribe_with(client, tmp_path, language="de")
+        assert body["result"] == "cohere heard it in de"
+
+    def test_api_test_transcribe_sends_other_languages_to_whisper(self, client, tmp_path):
+        """Cohere turns audio in a language it doesn't know into text in
+        the wrong script, without saying so."""
+        body, post = self._transcribe_with(client, tmp_path, language="hi")
+        assert body["result"] == "whisper heard it"
+        assert post.call_args.kwargs["data"]["language"] == "hi"
+
+    def test_api_test_transcribe_without_a_language_goes_to_whisper(self, client, tmp_path):
+        body, post = self._transcribe_with(client, tmp_path, language="")
+        assert body["result"] == "whisper heard it"
+        assert "language" not in post.call_args.kwargs["data"]
+
     def test_tools_page(self, client):
         resp = client.get("/tools")
         assert resp.status_code == 200

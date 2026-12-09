@@ -29,6 +29,7 @@ from mcp.server.fastmcp import FastMCP
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from lib import activity
+from lib.stt import transcribe_in_process
 from lib.tts import synthesize_speech
 from lib.hf_scanner import (
     check_wan_snapshot_ready,
@@ -38,6 +39,7 @@ from lib.hf_scanner import (
 )
 from lib.models import (
     ALWAYS_EXCLUDE,
+    COHERE_TRANSCRIBE_LANGUAGES,
     DS4_ACTIVE_PARAMS_B,
     DS4_MODEL_NAME,
     DS4_TOTAL_PARAMS_B,
@@ -52,14 +54,18 @@ from lib.models import (
     MLX_SERVER_CONFIG,
     NETWORK_CONF,
     active_params_b,
+    cohere_language,
     ds4_installed,
     ds4_live_context,
+    hf_model_backend,
     image_backend_eligible,
+    is_cohere_transcribe,
     mflux_command,
     mflux_edit_command,
     mflux_is_turbo,
     model_has_vision,
     pick_model_from_prefs,
+    transcription_model_handles,
     tts_needs_reference_voice,
     tts_reference_voice,
 )
@@ -615,7 +621,7 @@ async def discover_models():
             name = hf_model["name"]
             if name not in models:
                 models[name] = {
-                    "backend": HF_TASK_BACKENDS[hf_model["task"]],
+                    "backend": hf_model_backend(hf_model["task"], hf_model["model_type"]),
                     "total_params_b": hf_model["total_params_b"],
                     "active_params_b": hf_model["total_params_b"],
                     "context": 0,
@@ -679,7 +685,8 @@ def _resolve_model(name: str) -> tuple[str, str] | None:
     return None
 
 
-def pick_model(task: str, override: str | None = None) -> tuple[str, str]:
+def pick_model(task: str, override: str | None = None,
+               language: str | None = None) -> tuple[str, str]:
     """Pick best model for a task. Returns (model_name, backend).
 
     Walks the shared picker (override → task prefs → general prefs)
@@ -699,6 +706,8 @@ def pick_model(task: str, override: str | None = None) -> tuple[str, str]:
         is_eligible = lambda name, _backend: _models.get(name, {}).get("vision", False)
     elif task in ("image_gen", "image_edit"):
         is_eligible = image_backend_eligible
+    elif task == "transcription":
+        is_eligible = lambda name, _backend: transcription_model_handles(name, language)
 
     result = pick_model_from_prefs(
         task, _models, prefs,
@@ -1572,21 +1581,44 @@ async def local_transcribe(
     language: str | None = None,
     model: str | None = None,
 ) -> str:
-    """Transcribe audio to text using local Whisper v3.
+    """Transcribe speech in an audio file to text.
+
+    Pass `language` whenever you know it. Named as one of the 14 languages
+    Cohere Transcribe 2.0 knows (ar, de, el, en, es, fr, it, ja, ko, nl,
+    pl, pt, vi, zh), the audio goes to Cohere, which makes about half of
+    Whisper's word errors. Any other language, or none, goes to Whisper
+    v3, which detects the language itself.
 
     Args:
         audio_path: Absolute path to an audio file (mp3, wav, m4a, etc).
-        language: Optional language hint (e.g. "en", "es", "ja").
-        model: Optional model name override. Must be a whisper model.
+        language: Language code of the speech (e.g. "en", "es", "ja").
+        model: Optional model override (a Whisper model or Cohere Transcribe).
     """
     try:
-        whisper_model, backend = pick_model("transcription", model)
+        selected, backend = pick_model("transcription", model, language=language)
     except ValueError:
         return "Error: no transcription model available."
 
     err = _validate_path(audio_path, allowed_exts=_AUDIO_EXTS)
     if err:
         return f"Error: {err}"
+
+    if is_cohere_transcribe(selected):
+        code = cohere_language(language)
+        if code is None:
+            return (f"Error: {selected} only transcribes speech whose `language` is one of "
+                    f"{', '.join(sorted(COHERE_TRANSCRIBE_LANGUAGES))} (got {language!r}). "
+                    f"Leave `model` unset and Whisper handles any language.")
+        with _gpu_request(backend, f"transcribe:{selected}"):
+            warning = _gpu_contention_warning(backend)
+            loop = asyncio.get_event_loop()
+            try:
+                result = await loop.run_in_executor(None, lambda: transcribe_in_process(
+                    model=selected, audio_path=audio_path, language=code))
+            except Exception as e:
+                return f"Error: Transcription ({selected}): {e}"
+        return f"{warning}[{selected} via {backend}]\n\n{result}"
+
     try:
         audio_data = Path(audio_path).read_bytes()
     except Exception as e:
@@ -1600,11 +1632,11 @@ async def local_transcribe(
 
     url = MLX_URL if backend == "mlx" else OLLAMA_URL
     try:
-        with _gpu_request(backend, f"transcribe:{whisper_model}"):
+        with _gpu_request(backend, f"transcribe:{selected}"):
             warning = _gpu_contention_warning(backend)
             async with httpx.AsyncClient(timeout=300) as client:
                 files = {"file": (Path(audio_path).name, audio_data, ct)}
-                data = {"model": whisper_model}
+                data = {"model": selected}
                 if language:
                     data["language"] = language
 
@@ -1615,13 +1647,13 @@ async def local_transcribe(
                 resp.raise_for_status()
                 result = resp.json().get("text", resp.text)
     except httpx.HTTPStatusError as e:
-        return f"Error: {_http_error_detail(e, f'Transcription ({whisper_model})')}"
+        return f"Error: {_http_error_detail(e, f'Transcription ({selected})')}"
     except httpx.ConnectError:
-        return f"Error: Transcription ({whisper_model}): cannot connect to {url} — is the backend running?"
+        return f"Error: Transcription ({selected}): cannot connect to {url} — is the backend running?"
     except httpx.TimeoutException:
-        return f"Error: Transcription ({whisper_model}): request timed out after 300s"
+        return f"Error: Transcription ({selected}): request timed out after 300s"
 
-    return f"{warning}[{whisper_model} via {backend}]\n\n{result}"
+    return f"{warning}[{selected} via {backend}]\n\n{result}"
 
 
 @mcp.tool()
