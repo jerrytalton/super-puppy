@@ -16,6 +16,7 @@ from lib.models import (
     _MFLUX_EDIT_DISPATCH,
     mflux_command,
     mflux_edit_command,
+    mflux_installed_version,
     mflux_is_turbo,
 )
 
@@ -164,3 +165,29 @@ def test_mflux_edit_binaries_installed():
     named = {b for _, b, _, _, _ in _MFLUX_EDIT_DISPATCH}
     missing = sorted(b for b in named if shutil.which(b) is None)
     assert not missing, f"mflux edit dispatch names binaries not on PATH: {missing}"
+
+
+# ── installed version (the menu bar upgrades a stale mflux) ──────────
+
+UV_TOOL_LIST = """\
+mflux v0.18.1
+- mflux-completions
+- mflux-generate
+mflux-extras v2.0.0
+- mflux-extras
+mlx-openai-server v1.7.0
+- mlx-openai-server
+"""
+
+
+@pytest.mark.parametrize("listing,version", [
+    (UV_TOOL_LIST, "0.18.1"),
+    (UV_TOOL_LIST.replace("mflux v0.18.1", "mflux v0.24.0"), "0.24.0"),
+    ("mflux-extras v2.0.0\n- mflux-extras\n", None),
+    ("mlx-openai-server v1.7.0\n- mlx-openai-server\n", None),
+    ("No tools installed\n", None),
+])
+def test_mflux_installed_version(listing, version):
+    """A misread listing either never upgrades a stale mflux (FLUX 3 and
+    Ming need 0.24) or reinstalls it on every 4-minute tick."""
+    assert mflux_installed_version(listing) == version

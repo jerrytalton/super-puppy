@@ -633,6 +633,7 @@ from lib.models import (
     MLX_SUBFOLDER_REPOS, SP_MODELS_DIR, mlx_subfolder_present,
     profile_mlx_subfolder_models,
     set_network_conf_value,
+    MFLUX_VERSION, mflux_installed_version,
 )
 MCP_PREFS_FILE = str(_MCP_PREFS_PATH)
 
@@ -1907,6 +1908,7 @@ class LocalModelsApp(rumps.App):
         # of a stuck pull (full disk) must not re-notify forever.
         self._autopull_start_notified = set()
         self._autopull_fail_notified = set()
+        self._mflux_upgrade_failed_at = None
         self.ollama_version = ""        # what the running server last reported
         # model -> Ollama version it needs ("" when a pull refusal didn't say)
         self._ollama_outdated = {}
@@ -1976,6 +1978,7 @@ class LocalModelsApp(rumps.App):
             self._autopull_thread.start()
 
     def _autopull_worker(self):
+        self._ensure_mflux_version()
         base = f"http://localhost:{self.ollama_port}"
         data = load_profiles()
         profile = (data.get("profiles") or {}).get(data.get("active"))
@@ -2106,6 +2109,48 @@ class LocalModelsApp(rumps.App):
             self._check_ollama_ownership()
         finally:
             self._maybe_autopull()
+
+    def _ensure_mflux_version(self):
+        """Reinstall an installed mflux that isn't the pinned version.
+
+        Auto-update swaps code but never tools, and the dispatch tables
+        name binaries only the pinned mflux ships (FLUX 3, Ming). The
+        puller's worker runs it first, so it never overlaps itself, honors
+        Auto-Download Models, and a new pick's weights land on an mflux
+        that can run them. A machine without mflux is left alone:
+        install.sh decides that. A failure waits AUTOPULL_RETRY_S."""
+        failed_at = self._mflux_upgrade_failed_at
+        if failed_at is not None and time.time() - failed_at < AUTOPULL_RETRY_S:
+            return
+        listing = subprocess.run(["uv", "tool", "list"], capture_output=True,
+                                 text=True, timeout=30).stdout
+        installed = mflux_installed_version(listing)
+        if installed is None or installed == MFLUX_VERSION:
+            return
+        logging.info("mflux %s installed, %s pinned: upgrading",
+                     installed, MFLUX_VERSION)
+        log_path = "/tmp/local-models-mflux-upgrade.log"
+        try:
+            with open(log_path, "ab") as log:
+                returncode = subprocess.run(
+                    ["uv", "tool", "install", "--python", "3.12",
+                     f"mflux=={MFLUX_VERSION}"],
+                    stdout=log, stderr=log, timeout=1800).returncode
+        except subprocess.TimeoutExpired:
+            returncode = "timeout"
+        listing = subprocess.run(["uv", "tool", "list"], capture_output=True,
+                                 text=True, timeout=30).stdout
+        now_installed = mflux_installed_version(listing)
+        if returncode == 0 and now_installed == MFLUX_VERSION:
+            logging.info("mflux upgraded to %s", MFLUX_VERSION)
+            return
+        self._mflux_upgrade_failed_at = time.time()
+        logging.warning("mflux upgrade to %s failed (rc=%s, still %s; see %s)",
+                        MFLUX_VERSION, returncode, now_installed, log_path)
+        rumps.notification(
+            "Super Puppy", "Image tools need an update",
+            f"Couldn't upgrade mflux {installed} to {MFLUX_VERSION}, so newer "
+            f"image models won't run. Details: {log_path}")
 
     def _check_ollama_ownership(self, always=False):
         """With the app installed, warn when another Ollama holds the port:

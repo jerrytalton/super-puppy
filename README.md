@@ -202,7 +202,7 @@ The installer handles core dependencies (uv, Ollama, MLX). These optional tools 
 
 | Dependency | For | Install |
 |-----------|-----|---------|
-| **mflux** | Image generation (`local_image`) and editing (`local_image_edit`) | `uv tool install --python 3.12 mflux` |
+| **mflux** | Image generation (`local_image`) and editing (`local_image_edit`) | `uv tool install --python 3.12 mflux==0.24.0` (pinned: `MFLUX_VERSION` in `lib/models.py`; the menu bar upgrades an installed mflux that differs) |
 | **ffmpeg** | Audio transcription of WebM, MP3, and other formats | `brew install ffmpeg` |
 
 The installer installs both automatically on machines with 32GB+ RAM and Homebrew available. If you skipped them or installed Super Puppy before this was added, install manually with the commands above.

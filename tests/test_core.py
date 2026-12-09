@@ -849,6 +849,9 @@ def _version_check_app(port, active_tasks):
     app._ollama_takeover_notified = set()
     app.conf = {}
     app._profiles = {"active": "p", "profiles": {"p": {"tasks": active_tasks}}}
+    # The real check runs `uv tool install mflux==<pin>` against the
+    # developer's own tools whenever their mflux differs from the pin.
+    app._ensure_mflux_version = lambda: None
     return app
 
 
@@ -2004,3 +2007,54 @@ class TestHeartbeatPayload:
         assert payload["usage"][0]["tool"] == "vision"
         assert payload["audit"][0]["status"] == "pass"
         assert "sent_at" in payload
+
+
+class TestMfluxUpgrade:
+    """The puller's worker reinstalls an installed mflux that isn't the pin
+    (auto-update never reinstalls tools). Commands are recorded, not run:
+    running them would reinstall the developer's own mflux."""
+
+    @staticmethod
+    def _app():
+        app = object.__new__(menubar.LocalModelsApp)
+        app._mflux_upgrade_failed_at = None
+        return app
+
+    @staticmethod
+    def _run(app, installed_before, install_rc=0, installed_after=None):
+        commands = []
+
+        def fake_run(cmd, **kw):
+            commands.append(cmd)
+            if cmd[:3] == ["uv", "tool", "list"]:
+                listed = installed_before if len(commands) == 1 else installed_after
+                out = f"mflux v{listed}\n- mflux-generate\n" if listed else ""
+                return subprocess.CompletedProcess(cmd, 0, stdout=out, stderr="")
+            return subprocess.CompletedProcess(cmd, install_rc)
+
+        with patch.object(menubar.subprocess, "run", fake_run), \
+             patch.object(menubar.rumps, "notification") as notify:
+            app._ensure_mflux_version()
+        installs = [c for c in commands if c[:3] == ["uv", "tool", "install"]]
+        return installs, notify
+
+    def test_stale_mflux_is_reinstalled_at_the_pin(self):
+        installs, notify = self._run(self._app(), "0.18.1",
+                                     installed_after=menubar.MFLUX_VERSION)
+        assert installs == [["uv", "tool", "install", "--python", "3.12",
+                             f"mflux=={menubar.MFLUX_VERSION}"]]
+        notify.assert_not_called()
+
+    def test_pinned_or_absent_mflux_is_left_alone(self):
+        for installed in (menubar.MFLUX_VERSION, None):
+            installs, _ = self._run(self._app(), installed)
+            assert installs == [], installed
+
+    def test_failed_upgrade_notifies_once_then_waits_an_hour(self):
+        app = self._app()
+        installs, notify = self._run(app, "0.18.1", install_rc=1,
+                                     installed_after="0.18.1")
+        assert len(installs) == 1
+        assert notify.call_count == 1
+        retry, _ = self._run(app, "0.18.1", install_rc=1, installed_after="0.18.1")
+        assert retry == [], "a failed upgrade retried before the cooldown"

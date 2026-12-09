@@ -635,11 +635,15 @@ if ! command -v mlx-openai-server > /dev/null; then
         || echo "  Warning: mlx-openai-server install failed (MLX models will be unavailable)"
 fi
 
-# mflux for image generation/editing (optional, needs 32GB+ RAM)
+# mflux for image generation/editing (optional, needs 32GB+ RAM). Pinned:
+# the dispatch tables in lib/models.py name binaries only that version
+# ships, so an mflux that's present but different is reinstalled too.
 RAM_CHECK=$(sysctl -n hw.memsize | awk '{printf "%d", $1 / 1073741824}')
-if [ "$RAM_CHECK" -ge 32 ] && ! command -v mflux-generate > /dev/null; then
-    echo "  Installing mflux (image generation)..."
-    uv tool install --python 3.12 mflux || echo "  Warning: mflux install failed (image gen/edit will be unavailable)"
+MFLUX_VERSION=$(python3 -c "import sys; sys.path.insert(0, sys.argv[1]); from lib.models import MFLUX_VERSION; print(MFLUX_VERSION)" "$REPO_DIR")
+MFLUX_INSTALLED=$(uv tool list 2>/dev/null | awk '$1 == "mflux" {sub(/^v/, "", $2); print $2}')
+if [ "$RAM_CHECK" -ge 32 ] && [ "$MFLUX_INSTALLED" != "$MFLUX_VERSION" ]; then
+    echo "  Installing mflux $MFLUX_VERSION (image generation)..."
+    uv tool install --python 3.12 "mflux==$MFLUX_VERSION" || echo "  Warning: mflux install failed (image gen/edit will be unavailable)"
 fi
 
 # mlx-vlm for computer_use / MLX vision grounding. Dispatched as a one-shot

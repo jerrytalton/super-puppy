@@ -58,6 +58,7 @@ from lib.models import (
     LAYA_CONTEXT,
     laya_params_b,
     LLM_BACKENDS,
+    MFLUX_VERSION,
     ollama_sampling,
     MCP_PREFS_FILE,
     MLX_SERVER_CONFIG,
@@ -2267,8 +2268,8 @@ def _chat_url(backend):
 
 
 _MISSING_TOOL_HELP = {
-    "mflux-generate": "mflux is not installed. Install with: uv tool install --python 3.12 mflux",
-    "mflux-generate-kontext": "mflux is not installed. Install with: uv tool install --python 3.12 mflux",
+    "mflux-generate": f"mflux {MFLUX_VERSION} is not installed (or an older mflux lacks this model's tool). Install with: uv tool install --python 3.12 mflux=={MFLUX_VERSION}",
+    "mflux-generate-kontext": f"mflux {MFLUX_VERSION} is not installed. Install with: uv tool install --python 3.12 mflux=={MFLUX_VERSION}",
     "ffmpeg": "ffmpeg is not installed. Install with: brew install ffmpeg",
 }
 

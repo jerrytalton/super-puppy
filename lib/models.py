@@ -1127,6 +1127,24 @@ def model_matches_filter(
     return True
 
 
+# ── mflux version ─────────────────────────────────────────────────────
+# FLUX 3 Klein and Ming-Image need 0.24's mflux-generate-flux3/-ming.
+# install.sh pins this on a fresh install; the menu bar upgrades a
+# machine that already has another version, since auto-update swaps
+# code but never reinstalls tools.
+
+MFLUX_VERSION = "0.24.0"
+
+
+def mflux_installed_version(uv_tool_list: str) -> str | None:
+    """The mflux version in `uv tool list` output, or None if absent."""
+    for line in uv_tool_list.splitlines():
+        name, _, version = line.partition(" ")
+        if name == "mflux" and version.startswith("v"):
+            return version[1:].strip()
+    return None
+
+
 # ── mflux dispatch ────────────────────────────────────────────────────
 #
 # mflux 0.17+ ships family-specific binaries and a `--base-model` enum.
