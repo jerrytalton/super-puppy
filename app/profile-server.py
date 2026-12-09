@@ -35,6 +35,7 @@ from flask import (Flask, Response, after_this_request, jsonify, request,
 
 from lib import activity
 from lib import audit
+from lib.tts import synthesize_speech
 from lib.hf_scanner import (
     check_wan_snapshot_ready,
     hf_newest_snapshot as _hf_newest_snapshot,
@@ -2900,7 +2901,7 @@ def _handle_test_speak(body, pick):
     # had `model = body.get("model") or model` after pick(), which silently
     # restored a model that pick() had already rejected.
     model, backend = pick("tts")
-    voice = body.get("voice", "casual_male")
+    voice = body.get("voice") or "casual_male"
     lang = body.get("language", "en")
     text = body.get("text", "")
     ref_audio = body.get("ref_audio")
@@ -2917,32 +2918,16 @@ def _handle_test_speak(body, pick):
         except ValueError as e:
             return jsonify({"error": f"speak: {e}"})
     out_path = f"/tmp/playground_tts_{int(time.time())}.wav"
-    out_dir = os.path.dirname(out_path)
-    prefix = Path(out_path).stem
     with _track_playground("speak", model, backend):
         try:
-            from mlx_audio.tts.generate import generate_audio
-            kwargs = dict(
-                text=text, model=model, voice=voice,
-                lang_code=lang, output_path=out_dir,
-                file_prefix=prefix, audio_format="wav",
-                verbose=False, play=False,
-            )
-            if ref_audio:
-                kwargs["ref_audio"] = ref_audio
-            if ref_text:
-                kwargs["ref_text"] = ref_text
-            generate_audio(**kwargs)
-            actual = os.path.join(out_dir, f"{prefix}_000.wav")
-            if not os.path.exists(actual):
-                return jsonify({"error": f"speak: {model} wrote no audio (see the profile server log)"})
-            os.rename(actual, out_path)
-            return jsonify({
-                "result": f"Audio saved to {out_path}",
-                "audio_path": out_path, "model": model.split("/")[-1],
-            })
+            synthesize_speech(text=text, model=model, voice=voice, language=lang,
+                              output_path=out_path, ref_audio=ref_audio, ref_text=ref_text)
         except Exception as e:
             return jsonify({"error": f"speak: {e}"})
+    return jsonify({
+        "result": f"Audio saved to {out_path}",
+        "audio_path": out_path, "model": model.split("/")[-1],
+    })
 
 
 def _handle_test_translate(body, pick):

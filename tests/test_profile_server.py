@@ -1098,7 +1098,8 @@ class TestRoutes:
         with patch.object(ps, "get_all_models", return_value=FAKE_MODELS), \
              patch.object(ps, "load_default_prefs", return_value=prefs), \
              patch.object(ps, "_is_safe_test_path", return_value=True), \
-             patch.dict(sys.modules, {"mlx_audio": MagicMock(),
+             patch.dict(sys.modules, {"mlx": MagicMock(), "mlx.core": MagicMock(),
+                                      "mlx_audio": MagicMock(),
                                       "mlx_audio.tts": MagicMock(),
                                       "mlx_audio.tts.generate": mock_module}):
             resp = client.post("/api/test", json={
@@ -1117,7 +1118,8 @@ class TestRoutes:
         fake_module = MagicMock(generate_audio=fake_generate_audio)
         with patch.object(ps, "get_all_models", return_value=models), \
              patch.object(ps, "load_default_prefs", return_value={"tts": [model_id]}), \
-             patch.dict(sys.modules, {"mlx_audio": MagicMock(),
+             patch.dict(sys.modules, {"mlx": MagicMock(), "mlx.core": MagicMock(),
+                                      "mlx_audio": MagicMock(),
                                       "mlx_audio.tts": MagicMock(),
                                       "mlx_audio.tts.generate": fake_module}):
             return client.post("/api/test", json={"tool": "speak", "text": "hello", **body})
@@ -1129,7 +1131,8 @@ class TestRoutes:
 
         def fake_generate_audio(**kwargs):
             calls.append(kwargs)
-            Path(kwargs["output_path"], f"{kwargs['file_prefix']}_000.wav").write_bytes(b"RIFF")
+            Path(kwargs["output_path"], f"{kwargs['file_prefix']}.wav").write_bytes(b"RIFF")
+            return True
 
         resp = self._speak_with(client, "mlx-community/fish-audio-drama-3-4bit",
                                 fake_generate_audio, voice="neutral_male")
@@ -1139,14 +1142,41 @@ class TestRoutes:
         assert calls[0]["ref_audio"] == clip
         assert calls[0]["ref_text"] == transcript
 
+    def test_api_test_speak_null_voice_uses_the_default(self, client):
+        calls = []
+
+        def fake_generate_audio(**kwargs):
+            calls.append(kwargs)
+            Path(kwargs["output_path"], f"{kwargs['file_prefix']}.wav").write_bytes(b"RIFF")
+            return True
+
+        resp = self._speak_with(client, "mlx-community/fish-audio-drama-3-4bit",
+                                fake_generate_audio, voice=None)
+        assert resp.status_code == 200
+        Path(resp.get_json()["audio_path"]).unlink()
+        assert calls[0]["voice"] == "casual_male"
+
     def test_api_test_speak_reports_missing_audio(self, client):
-        """mlx-audio's generate_audio logs some failures (e.g. a tokenizer
-        it can't read) and returns without writing a file. Reporting
-        'Audio saved' for a file that doesn't exist hides that."""
+        """mlx-audio's generate_audio catches its own errors (e.g. a
+        tokenizer it can't read), prints them and returns False."""
         resp = self._speak_with(client, "mlx-community/Voxtral-4B-TTS-2603-mlx-bf16",
-                                lambda **kwargs: None)
+                                lambda **kwargs: False)
         assert "error" in resp.get_json()
         assert "audio_path" not in resp.get_json()
+
+    def test_api_test_speak_keeps_every_chunk(self, client, stub_tts_model):
+        """Real generate_audio over conftest's stand-in model, which splits
+        the text into two one-second chunks the way Drama 3 does."""
+        import soundfile as sf
+        model_id = "mlx-community/Voxtral-4B-TTS-2603-mlx-bf16"
+        with patch.object(ps, "get_all_models", return_value=FAKE_MODELS), \
+             patch.object(ps, "load_default_prefs", return_value={"tts": [model_id]}):
+            resp = client.post("/api/test", json={"tool": "speak", "text": "hello"})
+        audio_path = Path(resp.get_json()["audio_path"])
+        try:
+            assert sf.info(audio_path).duration == pytest.approx(2.0)
+        finally:
+            audio_path.unlink()
 
     def test_tools_page(self, client):
         resp = client.get("/tools")

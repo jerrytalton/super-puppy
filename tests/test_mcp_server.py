@@ -881,14 +881,16 @@ class TestSpeakReferenceVoice:
 
         def fake_generate_audio(**gen_kwargs):
             calls.append(gen_kwargs)
-            out = Path(gen_kwargs["output_path"]) / f"{gen_kwargs['file_prefix']}_000.wav"
+            out = Path(gen_kwargs["output_path"]) / f"{gen_kwargs['file_prefix']}.wav"
             out.write_bytes(b"RIFF")
+            return True
 
         fake_module = MagicMock(generate_audio=fake_generate_audio)
         output_path = f"/tmp/sp_test_speak_{uuid.uuid4().hex}.wav"
         try:
             with patch.object(server, "pick_model", return_value=(self.DRAMA, "mlx-audio")), \
-                 patch.dict(sys.modules, {"mlx_audio": MagicMock(),
+                 patch.dict(sys.modules, {"mlx": MagicMock(), "mlx.core": MagicMock(),
+                                          "mlx_audio": MagicMock(),
                                           "mlx_audio.tts": MagicMock(),
                                           "mlx_audio.tts.generate": fake_module}):
                 result = asyncio.run(server.local_speak(
@@ -905,13 +907,11 @@ class TestSpeakReferenceVoice:
         assert calls[0]["ref_audio"] == clip
         assert calls[0]["ref_text"] == transcript
 
-    def test_caller_reference_clip_wins(self, tmp_path):
-        own_clip = Path.home() / f".sp_test_ref_{time.time_ns()}.wav"
+    def test_caller_reference_clip_wins(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(server, "_ALLOWED_ROOTS", (*server._ALLOWED_ROOTS, tmp_path.resolve()))
+        own_clip = tmp_path / "mine.wav"
         own_clip.write_bytes(b"RIFF")
-        try:
-            _, calls = self._speak(ref_audio=str(own_clip), ref_text="mine")
-        finally:
-            own_clip.unlink()
+        _, calls = self._speak(ref_audio=str(own_clip), ref_text="mine")
         assert calls[0]["ref_audio"] == str(own_clip)
         assert calls[0]["ref_text"] == "mine"
 
@@ -920,6 +920,30 @@ class TestSpeakReferenceVoice:
         assert result.startswith("Error")
         assert "alloy" in result
         assert calls == []
+
+
+class TestSpeakOutputFile:
+    """Real generate_audio over conftest's stand-in model."""
+
+    @pytest.fixture
+    def out(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(server, "_ALLOWED_ROOTS", (*server._ALLOWED_ROOTS, tmp_path.resolve()))
+        return tmp_path / "reply.wav"
+
+    def _speak(self, out):
+        with patch.object(server, "pick_model",
+                          return_value=("mlx-community/Voxtral-4B-TTS-2603-mlx-4bit", "mlx-audio")):
+            return asyncio.run(server.local_speak(text="hello", output_path=str(out)))
+
+    def test_long_text_keeps_every_chunk(self, stub_tts_model, out):
+        import soundfile as sf
+        assert "Audio saved" in self._speak(out)
+        assert sf.info(out).duration == pytest.approx(2.0)
+
+    def test_failure_is_an_error_not_the_previous_calls_audio(self, stub_tts_model, out):
+        out.write_bytes(b"audio from an earlier call")
+        stub_tts_model.error = RuntimeError("out of memory")
+        assert self._speak(out).startswith("Error")
 
 
 class TestComputerUseScreenshotRequired:

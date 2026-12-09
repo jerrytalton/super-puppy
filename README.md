@@ -248,7 +248,7 @@ GGUF — always resident, OpenAI-compatible on localhost:8002. See
 
 ‡ Fish Audio Drama 3 (`mlx-community/fish-audio-drama-3-4bit`) is the
 top open-weights TTS model on Artificial Analysis's blind-vote leaderboard
-(Elo 1279 vs Voxtral's 1096) and speaks 80+ languages, but peaks at ~28GB,
+(Elo 1279 vs Voxtral's 1096) and speaks 80+ languages, but peaks at 28–35GB,
 so smaller tiers keep Voxtral. It has no built-in voices, so SP passes a
 reference clip from `lib/tts_voices/` (`female` or `male`; Voxtral-style
 names like `casual_female` map by gender); without one it would pick a new

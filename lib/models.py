@@ -234,7 +234,7 @@ TTS_REFERENCE_VOICES: dict[str, str] = {
 
 
 def tts_needs_reference_voice(model_id: str) -> bool:
-    return "drama-3" in model_id.lower()
+    return re.search(r"drama-?3", model_id.lower()) is not None
 
 
 def tts_reference_voice(voice: str) -> tuple[str, str]:
@@ -778,7 +778,7 @@ DEFAULT_PROFILES = {
                 "transcription": "whisper-v3-turbo",
                 "decision": LAYA_MULTILINGUAL_REPO,
                 # Fish Audio Drama 3: top open TTS on Artificial Analysis
-                # (Elo 1279 vs Voxtral's 1096), 80+ languages, ~28GB peak,
+                # (Elo 1279 vs Voxtral's 1096), 80+ languages, 28–35GB peak,
                 # so only on tiers with the headroom. Needs a reference
                 # clip for a stable voice (tts_reference_voice).
                 "tts": DRAMA3_TTS_REPO,
@@ -809,7 +809,7 @@ DEFAULT_PROFILES = {
                 "transcription": "whisper-v3-turbo",
                 "decision": LAYA_MULTILINGUAL_REPO,
                 # Fish Audio Drama 3: top open TTS on Artificial Analysis
-                # (Elo 1279 vs Voxtral's 1096), 80+ languages, ~28GB peak,
+                # (Elo 1279 vs Voxtral's 1096), 80+ languages, 28–35GB peak,
                 # so only on tiers with the headroom. Needs a reference
                 # clip for a stable voice (tts_reference_voice).
                 "tts": DRAMA3_TTS_REPO,

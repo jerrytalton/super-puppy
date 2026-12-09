@@ -29,6 +29,7 @@ from mcp.server.fastmcp import FastMCP
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from lib import activity
+from lib.tts import synthesize_speech
 from lib.hf_scanner import (
     check_wan_snapshot_ready,
     hf_newest_snapshot,
@@ -1653,12 +1654,14 @@ async def local_speak(
                Use "mlx-community/chatterbox-fp16" for voice cloning.
         language: Language code (e.g. "en", "fr", "es", "de"). Default "en".
         ref_audio: Path to a reference clip to clone (Drama 3 or Chatterbox).
-        ref_text: Transcript of the reference clip (improves cloning).
+        ref_text: Transcript of the reference clip. Pass it with ref_audio:
+                  without it, Drama 3 first downloads Whisper and transcribes
+                  the clip itself.
     """
     try:
         model, backend = pick_model("tts", model)
     except ValueError:
-        return "Error: no TTS model available. Need Voxtral or Chatterbox downloaded."
+        return "Error: no TTS model available: download the profile's TTS pick first."
     if not output_path:
         import time as _time
         output_path = f"/tmp/local_tts_{int(_time.time())}.wav"
@@ -1675,56 +1678,20 @@ async def local_speak(
         except ValueError as e:
             return f"Error: {e}"
 
-    out_dir = os.path.dirname(output_path) or "/tmp"
-    prefix = Path(output_path).stem
-    fmt = Path(output_path).suffix.lstrip(".") or "wav"
-
     logging.info("TTS %s: %s", model.split("/")[-1], text[:60])
-
-    def _generate():
-        from mlx_audio.tts.generate import generate_audio
-        kwargs = dict(
-            text=text,
-            model=model,
-            voice=voice,
-            lang_code=language,
-            output_path=out_dir,
-            file_prefix=prefix,
-            audio_format=fmt,
-            verbose=False,
-            play=False,
-        )
-        if ref_audio:
-            kwargs["ref_audio"] = ref_audio
-        if ref_text:
-            kwargs["ref_text"] = ref_text
-        generate_audio(**kwargs)
 
     with _gpu_request(backend, f"tts:{model.split('/')[-1]}"):
         warning = _gpu_contention_warning(backend)
         loop = asyncio.get_event_loop()
         try:
-            await loop.run_in_executor(None, _generate)
+            await loop.run_in_executor(None, lambda: synthesize_speech(
+                text=text, model=model, voice=voice, language=language,
+                output_path=output_path, ref_audio=ref_audio, ref_text=ref_text))
         except Exception as e:
             return f"Error generating speech: {e}"
 
-    # generate_audio appends _000 to the prefix
-    actual_path = os.path.join(out_dir, f"{prefix}_000.{fmt}")
-    if os.path.exists(actual_path):
-        final_path = output_path
-        os.rename(actual_path, final_path)
-    elif os.path.exists(output_path):
-        final_path = output_path
-    else:
-        import glob
-        candidates = glob.glob(os.path.join(out_dir, f"{prefix}*"))
-        if candidates:
-            final_path = max(candidates, key=os.path.getmtime)
-        else:
-            return f"Error: audio file was not created at {output_path}"
-
-    size = Path(final_path).stat().st_size
-    return f"{warning}[{model.split('/')[-1]} via {backend}]\n\nAudio saved to {final_path} ({size} bytes)"
+    size = Path(output_path).stat().st_size
+    return f"{warning}[{model.split('/')[-1]} via {backend}]\n\nAudio saved to {output_path} ({size} bytes)"
 
 
 @mcp.tool()

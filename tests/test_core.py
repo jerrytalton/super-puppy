@@ -1513,6 +1513,7 @@ class TestTtsReferenceVoices:
     def test_only_drama_needs_a_reference_voice(self):
         from lib.models import tts_needs_reference_voice
         assert tts_needs_reference_voice("mlx-community/fish-audio-drama-3-4bit")
+        assert tts_needs_reference_voice("someone/fish-drama3-8bit")
         assert not tts_needs_reference_voice("mlx-community/Voxtral-4B-TTS-2603-mlx-4bit")
         assert not tts_needs_reference_voice("mlx-community/chatterbox-fp16")
 

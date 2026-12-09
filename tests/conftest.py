@@ -43,3 +43,52 @@ def _isolate_activity_db(tmp_path, monkeypatch):
     import lib.activity
     importlib.reload(lib.activity)
     yield db
+
+
+class StubTtsModel:
+    """Stands in for a TTS model under mlx-audio's real generate_audio.
+
+    Yields one second of audio per text chunk, as Drama 3 does for text past
+    ~300 bytes, and can raise, which generate_audio reports by returning
+    False instead of raising. While generating it allocates and frees a
+    large buffer, the way loading real weights leaves MLX's buffer cache
+    full after the call.
+    """
+
+    sample_rate = 24_000
+
+    def __init__(self):
+        self.chunks = 2
+        self.error: Exception | None = None
+        self.delay_s = 0.0
+        self.running = 0
+        self.max_running = 0
+
+    def generate(self, **kwargs):
+        import time as _time
+        import mlx.core as mx
+        from types import SimpleNamespace
+        self.running += 1
+        self.max_running = max(self.max_running, self.running)
+        try:
+            weights = mx.zeros((64 * 1024 * 1024 // 4,))
+            mx.eval(weights)
+            del weights
+            _time.sleep(self.delay_s)
+            if self.error:
+                raise self.error
+            for i in range(self.chunks):
+                yield SimpleNamespace(audio=mx.full((self.sample_rate,), 0.1), sample_rate=self.sample_rate,
+                                      segment_idx=i)
+        finally:
+            self.running -= 1
+
+
+@pytest.fixture
+def stub_tts_model(monkeypatch):
+    generate_module = pytest.importorskip("mlx_audio.tts.generate")
+    import mlx.core as mx
+    stub = StubTtsModel()
+    monkeypatch.setattr(generate_module, "load_model", lambda model_path: stub)
+    mx.clear_cache()
+    return stub
