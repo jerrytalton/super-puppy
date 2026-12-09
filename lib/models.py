@@ -213,6 +213,43 @@ def ds4_installed() -> bool:
     return (ds4_dir() / "ds4-server").exists()
 
 
+# ── TTS reference voices ─────────────────────────────────────────────
+#
+# Fish Audio Drama 3 has no built-in voices: without a reference clip it
+# picks a new voice on every call. SP ships one clip per voice, generated
+# by Ming-3.0-tts (MIT) from its built-in voices, 44.1 kHz because Drama
+# copies the reference's bandwidth. Voice names are matched by gender
+# suffix so local_speak's default and every Voxtral preset keep working.
+
+DRAMA3_TTS_REPO = "mlx-community/fish-audio-drama-3-4bit"
+TTS_REFERENCE_VOICE_DIR = Path(__file__).resolve().parent / "tts_voices"
+_TTS_REFERENCE_TRANSCRIPT = (
+    "Good evening. Here is a short sample of my natural speaking voice, "
+    "recorded as a reference for speech synthesis."
+)
+TTS_REFERENCE_VOICES: dict[str, str] = {
+    "female": "female.wav",  # Ming-3.0 US_Emma
+    "male": "male.wav",      # Ming-3.0 UK_George
+}
+
+
+def tts_needs_reference_voice(model_id: str) -> bool:
+    return "drama-3" in model_id.lower()
+
+
+def tts_reference_voice(voice: str) -> tuple[str, str]:
+    """Return (clip path, transcript) for a voice name: `female`/`male`
+    or any name ending in one of them (e.g. Voxtral's `casual_female`)."""
+    name = voice.lower()
+    gender = "female" if name.endswith("female") else "male" if name.endswith("male") else None
+    if gender is None:
+        raise ValueError(
+            f"Unknown voice {voice!r}: this model's voices are "
+            f"{', '.join(sorted(TTS_REFERENCE_VOICES))} (or any name ending in one of them)."
+        )
+    return str(TTS_REFERENCE_VOICE_DIR / TTS_REFERENCE_VOICES[gender]), _TTS_REFERENCE_TRANSCRIPT
+
+
 # ── Laya (typed-decision backend) ────────────────────────────────────
 # laya (convaiinnovations) is the open-weight implementation of the "Jev"
 # System-One typed-decision model class: state + typed questions ->
@@ -564,7 +601,7 @@ SPECIAL_TASKS: dict[str, dict[str, Any]] = {
     },
     "tts": {
         "label": "Text-to-Speech",
-        "prefixes": ["voxtral", "chatterbox"],
+        "prefixes": ["voxtral", "chatterbox", "fish-audio-drama"],
     },
     "image_edit": {
         "label": "Image Edit",
@@ -644,7 +681,7 @@ TASK_FILTERS: dict[str, dict[str, Any]] = {
 # max_ram_gb cap gates model-pull validation in install.sh and the profile
 # server. The active default is 64gb (fits M5 / mid GPU class).
 
-PROFILES_VERSION = 39  # bump to force-refresh preset profiles on all machines
+PROFILES_VERSION = 40  # bump to force-refresh preset profiles on all machines
 
 DEFAULT_PROFILES = {
     "version": PROFILES_VERSION,
@@ -740,7 +777,11 @@ DEFAULT_PROFILES = {
                 "vision": "qwen3.8:27b",
                 "transcription": "whisper-v3-turbo",
                 "decision": LAYA_MULTILINGUAL_REPO,
-                "tts": "mlx-community/Voxtral-4B-TTS-2603-mlx-4bit",
+                # Fish Audio Drama 3: top open TTS on Artificial Analysis
+                # (Elo 1279 vs Voxtral's 1096), 80+ languages, ~28GB peak,
+                # so only on tiers with the headroom. Needs a reference
+                # clip for a stable voice (tts_reference_voice).
+                "tts": DRAMA3_TTS_REPO,
                 "embedding": "qwen3-embedding:8b",
                 "unfiltered": "qwen3.8-uncensored-8bit",
                 "computer_use": "ui-venus",
@@ -767,7 +808,11 @@ DEFAULT_PROFILES = {
                 "vision": "qwen3.8:27b",
                 "transcription": "whisper-v3-turbo",
                 "decision": LAYA_MULTILINGUAL_REPO,
-                "tts": "mlx-community/Voxtral-4B-TTS-2603-mlx-4bit",
+                # Fish Audio Drama 3: top open TTS on Artificial Analysis
+                # (Elo 1279 vs Voxtral's 1096), 80+ languages, ~28GB peak,
+                # so only on tiers with the headroom. Needs a reference
+                # clip for a stable voice (tts_reference_voice).
+                "tts": DRAMA3_TTS_REPO,
                 "embedding": "qwen3-embedding:8b",
                 "unfiltered": "qwen3.8-uncensored-8bit",
                 "computer_use": "ui-venus",

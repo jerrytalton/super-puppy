@@ -82,6 +82,8 @@ from lib.models import (
     validate_network_conf,
     warm_model_names,
     warm_task_keys,
+    tts_needs_reference_voice,
+    tts_reference_voice,
 )
 
 logging.basicConfig(
@@ -2908,6 +2910,12 @@ def _handle_test_speak(body, pick):
         # ref_audio needs a voice-cloning TTS — Chatterbox is the
         # operator-blessed default when the caller didn't pick anything.
         model = "mlx-community/chatterbox-fp16"
+    ref_text = None
+    if not ref_audio and tts_needs_reference_voice(model):
+        try:
+            ref_audio, ref_text = tts_reference_voice(voice)
+        except ValueError as e:
+            return jsonify({"error": f"speak: {e}"})
     out_path = f"/tmp/playground_tts_{int(time.time())}.wav"
     out_dir = os.path.dirname(out_path)
     prefix = Path(out_path).stem
@@ -2922,10 +2930,13 @@ def _handle_test_speak(body, pick):
             )
             if ref_audio:
                 kwargs["ref_audio"] = ref_audio
+            if ref_text:
+                kwargs["ref_text"] = ref_text
             generate_audio(**kwargs)
             actual = os.path.join(out_dir, f"{prefix}_000.wav")
-            if os.path.exists(actual):
-                os.rename(actual, out_path)
+            if not os.path.exists(actual):
+                return jsonify({"error": f"speak: {model} wrote no audio (see the profile server log)"})
+            os.rename(actual, out_path)
             return jsonify({
                 "result": f"Audio saved to {out_path}",
                 "audio_path": out_path, "model": model.split("/")[-1],

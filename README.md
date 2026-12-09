@@ -236,8 +236,8 @@ Profiles are keyed to the machine class they target — the installer picks one 
 |------|-----------------------------------------------|------|--------|---------|
 | **32GB** | `qwen3.5-9b` (small, fast) | (reuse) | `qwen3.8:27b` | embeddinggemma, Voxtral TTS, light image gen |
 | **64GB** | `qwen3.8:27b-mlx` (dense, MLX); long-ctx/translate: `qwen4:35b-a3b-nvfp4`† | `qwen3.6:27b-coding-mxfp8` | `qwen3.8:27b` | + computer-use, Voxtral TTS |
-| **128GB** | `qwen3.8:27b-mlx` (dense, MLX); long-ctx/translate: `qwen4:35b-a3b-nvfp4`† | `qwen3-coder-next` | `qwen3.8:27b` | + image edit, video |
-| **512GB** | `glm-5.2` (frontier)\* | `qwen3-coder-next` | `qwen3.8:27b` | full multimedia stack |
+| **128GB** | `qwen3.8:27b-mlx` (dense, MLX); long-ctx/translate: `qwen4:35b-a3b-nvfp4`† | `qwen3-coder-next` | `qwen3.8:27b` | + image edit, video, Drama 3 TTS‡ |
+| **512GB** | `glm-5.2` (frontier)\* | `qwen3-coder-next` | `qwen3.8:27b` | full multimedia stack, Drama 3 TTS‡ |
 
 A 256GB machine runs the `128gb` tier; a 512GB machine runs `512gb`.
 
@@ -245,6 +245,16 @@ A 256GB machine runs the `128gb` tier; a 512GB machine runs `512gb`.
 build, provisioned by `install.sh` on 512GB machines) from a ~244GiB Q2K
 GGUF — always resident, OpenAI-compatible on localhost:8002. See
 [docs/troubleshooting.md](docs/troubleshooting.md) for build/run details.
+
+‡ Fish Audio Drama 3 (`mlx-community/fish-audio-drama-3-4bit`) is the
+top open-weights TTS model on Artificial Analysis's blind-vote leaderboard
+(Elo 1279 vs Voxtral's 1096) and speaks 80+ languages, but peaks at ~28GB,
+so smaller tiers keep Voxtral. It has no built-in voices, so SP passes a
+reference clip from `lib/tts_voices/` (`female` or `male`; Voxtral-style
+names like `casual_female` map by gender); without one it would pick a new
+voice on every call. Its Fish Audio Community License is free for personal
+and non-commercial use, allows commercial use below a revenue threshold,
+and excludes hosted services. Voxtral is CC BY-NC 4.0.
 
 † Qwen4-35B-A3B (3B active) prefills 4–6× faster than the dense 27B, so
 long prompts finish inside the 300s request timeout; it runs those tasks

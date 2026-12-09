@@ -564,7 +564,7 @@ class TestAutopull:
             "black-forest-labs/FLUX.2-klein-9B",
             "black-forest-labs/FLUX.2-klein-4B",
             "AITRADER/Wan2.2-T2V-A14B-mlx-bf16",
-            "mlx-community/Voxtral-4B-TTS-2603-mlx-4bit",
+            "mlx-community/fish-audio-drama-3-4bit",
             "convaiinnovations/laya-multilingual",
         }
         assert profile_hf_models({"tasks": {
@@ -1481,6 +1481,55 @@ class TestVideoTask:
         classify = self._real_classify_model()
         config = {}
         assert classify(config, "Wan2.1-T2V-1.3B") == "video"
+
+    def test_hf_scanner_classifies_drama3_tts(self):
+        """Unclassified, the 128/512gb TTS pick never enters the tts pool
+        and local_speak falls through to whatever else is cached."""
+        classify = self._real_classify_model()
+        config = {"model_type": "fish_drama3", "architectures": ["FishOmniModel"]}
+        assert classify(config, "mlx-community/fish-audio-drama-3-4bit") == "tts"
+
+
+class TestTtsReferenceVoices:
+    """Fish Audio Drama 3 has no built-in voices: without a reference clip
+    it invents a new voice on every call (measured: clips from separate
+    calls are as dissimilar as two different speakers). SP ships reference
+    clips so a voice preset sounds the same call after call."""
+
+    def test_only_drama_needs_a_reference_voice(self):
+        from lib.models import tts_needs_reference_voice
+        assert tts_needs_reference_voice("mlx-community/fish-audio-drama-3-4bit")
+        assert not tts_needs_reference_voice("mlx-community/Voxtral-4B-TTS-2603-mlx-4bit")
+        assert not tts_needs_reference_voice("mlx-community/chatterbox-fp16")
+
+    def test_voice_names_map_by_gender(self):
+        """local_speak's default voice and every Voxtral preset end in
+        _male/_female; those keep working when the profile switches model."""
+        from lib.models import tts_reference_voice
+        female_clip, _ = tts_reference_voice("female")
+        male_clip, _ = tts_reference_voice("male")
+        assert female_clip != male_clip
+        assert tts_reference_voice("casual_female")[0] == female_clip
+        assert tts_reference_voice("de_female")[0] == female_clip
+        assert tts_reference_voice("casual_male")[0] == male_clip
+        assert tts_reference_voice("FR_MALE")[0] == male_clip
+
+    def test_unknown_voice_fails_loud(self):
+        from lib.models import tts_reference_voice
+        with pytest.raises(ValueError, match="alloy"):
+            tts_reference_voice("alloy")
+
+    def test_reference_clips_ship_at_full_bandwidth(self):
+        """Drama copies the reference's bandwidth: a 16 kHz clip gives
+        dull speech, and a missing file fails every call."""
+        import wave
+        from lib.models import TTS_REFERENCE_VOICES, tts_reference_voice
+        for name in TTS_REFERENCE_VOICES:
+            clip, transcript = tts_reference_voice(name)
+            with wave.open(clip) as w:
+                assert w.getframerate() >= 44100, clip
+                assert 3 <= w.getnframes() / w.getframerate() <= 15, clip
+            assert transcript.strip()
 
 
 class TestDefaultProfilesSeeding:

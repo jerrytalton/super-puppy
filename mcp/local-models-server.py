@@ -59,6 +59,8 @@ from lib.models import (
     mflux_is_turbo,
     model_has_vision,
     pick_model_from_prefs,
+    tts_needs_reference_voice,
+    tts_reference_voice,
 )
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.responses import JSONResponse
@@ -1633,22 +1635,25 @@ async def local_speak(
 ) -> str:
     """Generate speech from text using a local TTS model.
 
-    Supports Voxtral (20 preset voices, 9 languages) and Chatterbox
-    (voice cloning, 23 languages). Audio is saved to disk.
+    The profile picks the model: Fish Audio Drama 3 (80+ languages, voice
+    cloning) on 128GB+ machines, Voxtral (9 languages, 20 preset voices)
+    below that. Chatterbox clones voices in 23 languages. Audio is saved
+    to disk.
 
     Args:
         text: Text to speak.
         output_path: Where to save audio. Defaults to /tmp/local_tts_<timestamp>.wav.
-        voice: Voice preset. Voxtral voices: casual_male, casual_female,
+        voice: Voice preset. Drama 3: female or male (any name ending in
+               _female/_male also works). Voxtral: casual_male, casual_female,
                cheerful_female, neutral_male, neutral_female, fr_male, fr_female,
                es_male, es_female, de_male, de_female, it_male, it_female,
                pt_male, pt_female, nl_male, nl_female, ar_male, hi_male, hi_female.
-               Ignored when ref_audio is provided (Chatterbox voice cloning).
+               Ignored when ref_audio is provided.
         model: Optional model override. Defaults to profile-selected TTS model.
                Use "mlx-community/chatterbox-fp16" for voice cloning.
         language: Language code (e.g. "en", "fr", "es", "de"). Default "en".
-        ref_audio: Path to a reference audio file for voice cloning (Chatterbox).
-        ref_text: Optional transcript of the reference audio (improves cloning).
+        ref_audio: Path to a reference clip to clone (Drama 3 or Chatterbox).
+        ref_text: Transcript of the reference clip (improves cloning).
     """
     try:
         model, backend = pick_model("tts", model)
@@ -1664,6 +1669,11 @@ async def local_speak(
         err = _validate_path(ref_audio, allowed_exts=_AUDIO_EXTS)
         if err:
             return f"Error: {err}"
+    elif tts_needs_reference_voice(model):
+        try:
+            ref_audio, ref_text = tts_reference_voice(voice)
+        except ValueError as e:
+            return f"Error: {e}"
 
     out_dir = os.path.dirname(output_path) or "/tmp"
     prefix = Path(output_path).stem

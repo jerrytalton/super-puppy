@@ -15,6 +15,7 @@ HF_CACHE = Path.home() / ".cache" / "huggingface" / "hub"
 _MODEL_TYPE_TASKS = {
     "voxtral_tts": "tts",
     "chatterbox": "tts",
+    "fish_drama3": "tts",
     "whisper": "transcription",
 }
 

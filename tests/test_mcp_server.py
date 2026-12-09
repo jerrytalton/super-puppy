@@ -869,6 +869,59 @@ class TestPathValidation:
                 Path(path).unlink()
 
 
+class TestSpeakReferenceVoice:
+    """Drama 3 picks a new random voice per call unless it gets a
+    reference clip, so local_speak supplies the preset's clip itself."""
+
+    DRAMA = "mlx-community/fish-audio-drama-3-4bit"
+
+    def _speak(self, **kwargs):
+        import uuid
+        calls = []
+
+        def fake_generate_audio(**gen_kwargs):
+            calls.append(gen_kwargs)
+            out = Path(gen_kwargs["output_path"]) / f"{gen_kwargs['file_prefix']}_000.wav"
+            out.write_bytes(b"RIFF")
+
+        fake_module = MagicMock(generate_audio=fake_generate_audio)
+        output_path = f"/tmp/sp_test_speak_{uuid.uuid4().hex}.wav"
+        try:
+            with patch.object(server, "pick_model", return_value=(self.DRAMA, "mlx-audio")), \
+                 patch.dict(sys.modules, {"mlx_audio": MagicMock(),
+                                          "mlx_audio.tts": MagicMock(),
+                                          "mlx_audio.tts.generate": fake_module}):
+                result = asyncio.run(server.local_speak(
+                    text="hello", output_path=output_path, **kwargs))
+        finally:
+            Path(output_path).unlink(missing_ok=True)
+        return result, calls
+
+    def test_drama_gets_the_preset_reference_clip(self):
+        from lib.models import tts_reference_voice
+        result, calls = self._speak(voice="casual_female")
+        clip, transcript = tts_reference_voice("female")
+        assert "Audio saved" in result
+        assert calls[0]["ref_audio"] == clip
+        assert calls[0]["ref_text"] == transcript
+
+    def test_caller_reference_clip_wins(self, tmp_path):
+        own_clip = Path.home() / f".sp_test_ref_{time.time_ns()}.wav"
+        own_clip.write_bytes(b"RIFF")
+        try:
+            _, calls = self._speak(ref_audio=str(own_clip), ref_text="mine")
+        finally:
+            own_clip.unlink()
+        assert calls[0]["ref_audio"] == str(own_clip)
+        assert calls[0]["ref_text"] == "mine"
+
+    def test_unknown_voice_is_an_error_not_a_random_voice(self):
+        result, calls = self._speak(voice="alloy")
+        assert result.startswith("Error")
+        assert "alloy" in result
+        assert calls == []
+
+
 class TestComputerUseScreenshotRequired:
     """local_computer_use must NOT auto-capture the screen. Auto-capture
     on the tailnet means one stolen token = silent screen harvesting."""

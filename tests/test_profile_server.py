@@ -1102,6 +1102,44 @@ class TestRoutes:
         assert "chatterbox" in kwargs.get("model", "")
         assert kwargs.get("ref_audio") == "/tmp/ref.wav"
 
+    def _speak_with(self, client, model_id, fake_generate_audio, **body):
+        import sys
+        models = {**FAKE_MODELS, model_id: {
+            **FAKE_MODELS["mlx-community/Voxtral-4B-TTS-2603-mlx-bf16"], "name": model_id}}
+        fake_module = MagicMock(generate_audio=fake_generate_audio)
+        with patch.object(ps, "get_all_models", return_value=models), \
+             patch.object(ps, "load_default_prefs", return_value={"tts": [model_id]}), \
+             patch.dict(sys.modules, {"mlx_audio": MagicMock(),
+                                      "mlx_audio.tts": MagicMock(),
+                                      "mlx_audio.tts.generate": fake_module}):
+            return client.post("/api/test", json={"tool": "speak", "text": "hello", **body})
+
+    def test_api_test_speak_drama_gets_reference_clip(self, client):
+        """Drama 3 invents a new voice per call without a reference clip."""
+        from lib.models import tts_reference_voice
+        calls = []
+
+        def fake_generate_audio(**kwargs):
+            calls.append(kwargs)
+            Path(kwargs["output_path"], f"{kwargs['file_prefix']}_000.wav").write_bytes(b"RIFF")
+
+        resp = self._speak_with(client, "mlx-community/fish-audio-drama-3-4bit",
+                                fake_generate_audio, voice="neutral_male")
+        assert "audio_path" in resp.get_json()
+        Path(resp.get_json()["audio_path"]).unlink()
+        clip, transcript = tts_reference_voice("male")
+        assert calls[0]["ref_audio"] == clip
+        assert calls[0]["ref_text"] == transcript
+
+    def test_api_test_speak_reports_missing_audio(self, client):
+        """mlx-audio's generate_audio logs some failures (e.g. a tokenizer
+        it can't read) and returns without writing a file. Reporting
+        'Audio saved' for a file that doesn't exist hides that."""
+        resp = self._speak_with(client, "mlx-community/Voxtral-4B-TTS-2603-mlx-bf16",
+                                lambda **kwargs: None)
+        assert "error" in resp.get_json()
+        assert "audio_path" not in resp.get_json()
+
     def test_tools_page(self, client):
         resp = client.get("/tools")
         assert resp.status_code == 200
