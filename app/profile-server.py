@@ -2732,7 +2732,7 @@ def _upsample_image_prompt(image_model, prompt, image_b64=None):
     base_url = OLLAMA_URL if backend == "ollama" else MLX_URL
     resp = requests.post(f"{base_url}{request.path}", json=request.body, timeout=300)
     resp.raise_for_status()
-    return upsampled_prompt(backend, resp.json())
+    return upsampled_prompt(image_model, backend, resp.json())
 
 
 def _handle_test_image_edit(body, pick):

@@ -1302,7 +1302,7 @@ async def _upsample_image_prompt(image_model: str, prompt: str,
             raise RuntimeError(_http_error_detail(e, f"prompt upsampler ({upsampler})")) from e
         except httpx.HTTPError as e:
             raise RuntimeError(f"prompt upsampler ({upsampler}): {e!r}") from e
-    return upsampled_prompt(backend, resp.json()), upsampler
+    return upsampled_prompt(image_model, backend, resp.json()), upsampler
 
 
 @mcp.tool()

@@ -1502,6 +1502,15 @@ class TestVideoTask:
         config = {"_class_name": "Flux3Transformer2DModel"}
         assert classify(config, "black-forest-labs/flux-3-image-klein") == "image_gen"
 
+    def test_hf_scanner_classifies_ming_image_by_name(self):
+        """Ming-Image's root config is a bailingmm LLM config, shared with
+        Ming's chat models, so the repo name is what marks it as an image
+        model."""
+        classify = self._real_classify_model()
+        config = {"model_type": "bailingmm_moe_v2_lite"}
+        assert classify(config, "inclusionAI/Ming-Image-0.2-Design") == "image_gen"
+        assert classify(config, "inclusionAI/Ming-flash-omni-2.0") != "image_gen"
+
     def test_hf_scanner_classifies_cohere_transcribe(self):
         """Unclassified, the transcription pick never enters the pool and
         every call falls through to Whisper."""

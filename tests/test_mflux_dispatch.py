@@ -27,6 +27,7 @@ from lib.models import (
 DISPATCH_CASES = [
     # (input,                                         binary,                          base-model,           has_model_flag)
     ("black-forest-labs/flux-3-image-klein",          "mflux-generate-flux3",          "flux3-image-klein",   True),
+    ("inclusionAI/Ming-Image-0.2-Design",             "mflux-generate-ming",           "ming-image-design",   True),
     ("black-forest-labs/flux-3-image-klein-base",     "mflux-generate-flux3",          "flux3-image-klein-base", True),
     ("black-forest-labs/FLUX.2-klein-9B",             "mflux-generate-flux2",          "flux2-klein-9b",      True),
     ("black-forest-labs/FLUX.2-klein-4B",             "mflux-generate-flux2",          "flux2-klein-4b",      True),
@@ -224,6 +225,15 @@ def test_flux3_runs_8bit_for_generation_and_editing():
         assert args[args.index("-q") + 1] == "8"
 
 
+def test_ming_runs_8bit_and_saves_flat_rgb():
+    """Ming's 34GB text encoder quantizes too (8-bit matched bf16 output).
+    Ming draws RGBA; without --flatten-alpha callers get a transparent PNG."""
+    args = mflux_command("inclusionAI/Ming-Image-0.2-Design")[1]
+    assert args[args.index("-q") + 1] == "8"
+    assert args[args.index("--text-encoder-quantize") + 1] == "8"
+    assert "--flatten-alpha" in args
+
+
 def test_older_families_are_not_quantized_on_load():
     for model_id in ("black-forest-labs/FLUX.2-klein-4B", "black-forest-labs/FLUX.2-klein-9B"):
         assert "-q" not in mflux_command(model_id)[1]
@@ -233,6 +243,7 @@ def test_older_families_are_not_quantized_on_load():
 @pytest.mark.parametrize("model_id,steps", [
     (FLUX3_KLEIN_REPO, 16),
     ("black-forest-labs/flux-3-image-klein-base", 50),
+    ("inclusionAI/Ming-Image-0.2-Design", 12),
     ("black-forest-labs/FLUX.2-klein-4B", None),
     ("black-forest-labs/FLUX.1-schnell", None),
 ])

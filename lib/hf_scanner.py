@@ -36,6 +36,8 @@ _NAME_TASK_OVERRIDES = {
     "ltx-video": "video",
     "ltx2": "video",
     "wan2": "video",
+    # Its root config is a bailingmm LLM config, shared with Ming's chat models.
+    "Ming-Image": "image_gen",
 }
 
 # Bytes per element for each dtype

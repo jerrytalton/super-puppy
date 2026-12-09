@@ -1063,6 +1063,14 @@ class TestImagePromptUpsampling:
         assert sent == ["A detailed caption."]
         assert posted[0][1]["messages"][1]["images"] == [base64.b64encode(b"source pixels").decode()]
 
+    def test_ming_generates_from_the_rewriters_json(self, tmp_path, monkeypatch):
+        caption = {"canvas_settings": {"aspect_ratio": "1:1", "ambient_lighting": "dawn",
+                                       "image_style": "photograph"}, "layers": []}
+        _, posted, sent = self._run("gen", "inclusionAI/Ming-Image-0.2-Design", tmp_path,
+                                    monkeypatch, caption=json.dumps(caption))
+        assert json.loads(sent[0]) == caption
+        assert posted[0][1]["format"] == "json"
+
     def test_expand_prompt_false_sends_the_prompt_as_written(self, tmp_path, monkeypatch):
         _, posted, sent = self._run("gen", self.FLUX3, tmp_path, monkeypatch, expand_prompt=False)
         assert sent == ["a fox"] and posted == []

@@ -4,6 +4,7 @@ FLUX 3 Klein's card says to always run a prompt upsampler and publishes the
 system prompts its own upsampler uses; a bare prompt underuses the model.
 """
 
+import json
 import sys
 from pathlib import Path
 
@@ -19,10 +20,16 @@ from lib.image_prompts import (  # noqa: E402
 
 FLUX3 = "black-forest-labs/flux-3-image-klein"
 KLEIN = "black-forest-labs/FLUX.2-klein-4B"
+MING = "inclusionAI/Ming-Image-0.2-Design"
+MING_CAPTION = {"canvas_settings": {"aspect_ratio": "1:1", "ambient_lighting": "dawn",
+                                    "image_style": "photograph"},
+                "layers": [{"description": "a red fox", "coordinates": "cx: 0.500, cy: 0.500, w: 0.400, h: 0.400",
+                            "hierarchy_and_relation": "foreground", "color_specs": ["#C0502A"]}]}
 
 
 def test_only_models_whose_card_requires_it_are_upsampled():
     assert needs_prompt_upsampling(FLUX3)
+    assert needs_prompt_upsampling(MING)
     assert not needs_prompt_upsampling(KLEIN)
     assert not needs_prompt_upsampling("x/z-image-turbo:bf16")
 
@@ -85,10 +92,46 @@ def test_models_without_an_upsampler_are_refused():
 
 def test_reply_text_is_the_caption_without_leaked_reasoning():
     reply = {"choices": [{"message": {"content": "<think>plan</think>\n  A red fox in snow.  "}}]}
-    assert upsampled_prompt("mlx", reply) == "A red fox in snow."
-    assert upsampled_prompt("ollama", {"message": {"content": "A red fox."}}) == "A red fox."
+    assert upsampled_prompt(FLUX3, "mlx", reply) == "A red fox in snow."
+    assert upsampled_prompt(FLUX3, "ollama", {"message": {"content": "A red fox."}}) == "A red fox."
 
 
 def test_an_empty_caption_is_an_error_not_an_empty_prompt():
     with pytest.raises(ValueError, match="empty"):
-        upsampled_prompt("ollama", {"message": {"content": "<think>hmm</think>  "}})
+        upsampled_prompt(FLUX3, "ollama", {"message": {"content": "<think>hmm</think>  "}})
+
+
+# ── Ming-Image ───────────────────────────────────────────────────────
+
+def test_ming_rewriter_describes_the_canvas_it_will_draw():
+    """Ming's README: set the rewriter's aspect_ratio to match the chosen
+    size. The servers draw at mflux's default 1024x1024."""
+    body = upsampler_request(MING, "a fox", "ollama", "qwen3.8:27b").body
+    assert body["messages"][0]["content"].startswith("You are a senior visual designer and image-prompt engineer.")
+    assert body["messages"][1]["content"] == "a fox\n\nCanvas aspect_ratio: 1:1"
+    assert body["format"] == "json"
+    assert body["keep_alive"] == 0
+    assert body["options"] == {"temperature": 0, "num_predict": 4096}
+
+
+def test_ming_does_not_edit():
+    with pytest.raises(ValueError, match="edit"):
+        upsampler_request(MING, "make it blue", "ollama", "qwen3.8:27b", image_b64="aW1n")
+
+
+def test_ming_draws_from_the_rewriters_json():
+    reply = {"message": {"content": "Here you go:\n" + json.dumps(MING_CAPTION, indent=2)}}
+    assert json.loads(upsampled_prompt(MING, "ollama", reply)) == MING_CAPTION
+
+
+@pytest.mark.parametrize("content", [
+    "A red fox in snow.",
+    json.dumps({"layers": []}),
+    json.dumps({**MING_CAPTION, "notes": "extra"}),
+    "{not json",
+])
+def test_ming_rejects_anything_but_the_two_key_caption(content):
+    """Ming was trained on this schema; free text or a partial object would
+    reach it as a malformed prompt."""
+    with pytest.raises(ValueError):
+        upsampled_prompt(MING, "ollama", {"message": {"content": content}})

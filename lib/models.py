@@ -629,7 +629,7 @@ SPECIAL_TASKS: dict[str, dict[str, Any]] = {
     },
     "image_gen": {
         "label": "Image Gen",
-        "prefixes": ["x/flux2", "x/z-image", "FLUX.1-dev", "FLUX.2", "flux-3-image-klein", "stable-diffusion"],
+        "prefixes": ["x/flux2", "x/z-image", "FLUX.1-dev", "FLUX.2", "flux-3-image-klein", "Ming-Image", "stable-diffusion"],
     },
     "transcription": {
         "label": "Transcription",
@@ -1164,6 +1164,7 @@ _MFLUX_DISPATCH: tuple[tuple[str, str, str], ...] = (
     # (substring match on lowercased id, binary, --base-model value)
     ("flux-3-image-klein-base", "mflux-generate-flux3",       "flux3-image-klein-base"),
     ("flux-3-image-klein",    "mflux-generate-flux3",         "flux3-image-klein"),
+    ("ming-image",            "mflux-generate-ming",          "ming-image-design"),
     ("flux2-klein-base-9b",   "mflux-generate-flux2",         "flux2-klein-base-9b"),
     ("flux2-klein-base-4b",   "mflux-generate-flux2",         "flux2-klein-base-4b"),
     ("flux.2-klein-base-9b",  "mflux-generate-flux2",         "flux2-klein-base-9b"),
@@ -1189,28 +1190,33 @@ _MFLUX_DISPATCH: tuple[tuple[str, str, str], ...] = (
 
 
 # Quantized on load: 8-bit matched bf16 output in the 2026-12 bake-off
-# at a lower peak (FLUX 3: 13GB vs 16GB before the cache cap).
-_MFLUX_QUANTIZE: tuple[tuple[str, tuple[str, ...]], ...] = (
+# at a lower peak (FLUX 3: 13GB vs 16GB before the cache cap; Ming's 34GB
+# text encoder too). Ming draws RGBA, so it is flattened onto white or
+# callers get a transparent PNG.
+_MFLUX_FAMILY_ARGS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("flux-3-image-klein", ("-q", "8")),
+    ("ming-image", ("-q", "8", "--text-encoder-quantize", "8", "--flatten-alpha")),
 )
 
 
-def _mflux_quantize_args(normalized_id: str) -> list[str]:
-    for needle, args in _MFLUX_QUANTIZE:
+def _mflux_family_args(normalized_id: str) -> list[str]:
+    for needle, args in _MFLUX_FAMILY_ARGS:
         if needle in normalized_id:
             return list(args)
     return []
 
 
 def mflux_native_steps(model_id: str) -> int | None:
-    """The step count a distilled model was trained for, or None when the
-    caller's own default applies. FLUX 3 Klein's schedule is fixed at 16
-    (its Base checkpoint runs 50 with guidance)."""
+    """The step count a model was trained for, or None when the caller's own
+    default applies. FLUX 3 Klein's schedule is fixed at 16 (its Base
+    checkpoint runs 50 with guidance); Ming-Image's is 12."""
     m = model_id.lower().replace("_", "-")
     if "flux-3-image-klein-base" in m:
         return 50
     if "flux-3-image-klein" in m:
         return 16
+    if "ming-image" in m:
+        return 12
     return None
 
 
@@ -1229,7 +1235,7 @@ def mflux_command(model_id: str) -> tuple[str, list[str]]:
             args = ["--base-model", base]
             if "/" in model_id:
                 args += ["--model", model_id]
-            return binary, args + _mflux_quantize_args(normalized) + _MFLUX_CACHE_ARGS
+            return binary, args + _mflux_family_args(normalized) + _MFLUX_CACHE_ARGS
     return "mflux-generate", ["--model", model_id, *_MFLUX_CACHE_ARGS]
 
 
@@ -1282,7 +1288,7 @@ def mflux_edit_command(model_id: str) -> MfluxEditCommand:
             if "/" in model_id:
                 args += ["--model", model_id]
             return MfluxEditCommand(
-                binary, args + _mflux_quantize_args(normalized) + _MFLUX_CACHE_ARGS,
+                binary, args + _mflux_family_args(normalized) + _MFLUX_CACHE_ARGS,
                 image_flag, strength)
     return MfluxEditCommand(
         "mflux-generate-kontext", ["--model", model_id, *_MFLUX_CACHE_ARGS],
