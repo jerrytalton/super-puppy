@@ -126,25 +126,26 @@ def test_mflux_edit_command(model_id, binary, base, image_flag, strength):
     assert "--model" in cmd.extra_args, "resolved model must reach the binary"
 
 
-def test_preset_image_edit_picks_route_to_flux2_edit_4b():
-    """The 2026-08-15 bake-off retired Kontext as the preset, and the
-    corrected rerun (the first round's klein-9B runs were silently the
-    4B — see the --base-model-without---model trap in the playbook)
-    settled on klein-4B: quality indistinguishable from true 9B across
-    recolor/remove/add-sign at half the time (56s vs 106s) and RAM
-    (13.6GB vs 24GB), sharing weights with the 64gb gen pick."""
+def test_preset_image_picks_and_fallbacks_hit_their_own_dispatch_rows():
+    """A mistyped repo id doesn't fail at config time: it falls through to
+    the generic FLUX.1 binary (generation) or Kontext (editing) and dies
+    loading weights of the wrong family."""
     from lib.models import DEFAULT_PROFILES
-    picks = {name: prof["tasks"]["image_edit"]
-             for name, prof in DEFAULT_PROFILES["profiles"].items()
-             if "image_edit" in prof.get("tasks", {})}
-    assert picks, "expected at least one tier with an image_edit preset"
-    for tier, pick in picks.items():
-        cmd = mflux_edit_command(pick)
-        assert cmd.binary == "mflux-generate-flux2-edit", \
-            f"{tier}: {pick!r} routes to {cmd.binary}"
-        assert "flux2-klein-4b" in cmd.extra_args, \
-            f"{tier}: {pick!r} resolves base {cmd.extra_args}"
-
+    checked = 0
+    for tier, prof in DEFAULT_PROFILES["profiles"].items():
+        fallbacks = prof.get("fallbacks", {})
+        for model_id in [prof["tasks"].get("image_gen"), *fallbacks.get("image_gen", [])]:
+            if model_id:
+                normalized = model_id.lower().replace("_", "-")
+                assert any(needle in normalized for needle, _, _ in _MFLUX_DISPATCH), f"{tier}: {model_id}"
+                checked += 1
+        for model_id in [prof["tasks"].get("image_edit"), *fallbacks.get("image_edit", [])]:
+            if model_id:
+                normalized = model_id.lower().replace("_", "-")
+                assert any(row[0] in normalized for row in _MFLUX_EDIT_DISPATCH), f"{tier}: {model_id}"
+                assert mflux_edit_command(model_id).binary != "mflux-generate-kontext", f"{tier}: {model_id}"
+                checked += 1
+    assert checked >= 8
 
 def test_edit_dispatch_does_not_reuse_the_generate_table():
     """Regression guard for the bug this replaced.

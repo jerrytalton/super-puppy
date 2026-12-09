@@ -902,18 +902,18 @@ PROFILES_FILE.write_text(json.dumps(DEFAULT_PROFILES, indent=2))
         printf "\n"
     fi
     if [ -f "$PROFILES_FILE" ]; then
+        # The profile's HF picks, plus the fallbacks of gated picks (FLUX 3
+        # 401s until this machine's HF login accepts its license).
         while IFS= read -r model; do
             HF_MODELS+=("$model")
         done < <(python3 -c "
-import json, pathlib
-data = json.loads(pathlib.Path('$PROFILES_FILE').read_text())
-profile = data.get('profiles', {}).get('$PROFILE_NAME', {})
-seen = set()
-for model in profile.get('tasks', {}).values():
-    if model and '/' in model and ':' not in model and model not in seen:
-        seen.add(model)
-        print(model)
-")
+import json, pathlib, sys
+sys.path.insert(0, sys.argv[1])
+from lib.models import profile_hf_models
+data = json.loads(pathlib.Path(sys.argv[2]).read_text())
+for model in sorted(profile_hf_models(data.get('profiles', {}).get(sys.argv[3], {}))):
+    print(model)
+" "$REPO_DIR" "$PROFILES_FILE" "$PROFILE_NAME")
         while IFS= read -r model; do
             OLLAMA_MODELS+=("$model")
         done < <(python3 -c "
@@ -1051,10 +1051,14 @@ for nm in sorted(m for m in profile.get('tasks', {}).values()
                 continue
             fi
             echo "  [$current/$total] huggingface: $model — downloading"
+            # Only the folders the model's runtime reads, for repos that also
+            # ship weights it doesn't (FLUX 3: 20GB of 43GB). An array, so the
+            # include globs reach hf unexpanded.
+            read -r -a include_args <<< "$(python3 -c "import sys; sys.path.insert(0, sys.argv[1]); from lib.models import hf_download_args; print(' '.join(hf_download_args(sys.argv[2])))" "$REPO_DIR" "$model")"
             # Retry with xet disabled: the xet backend can fail on large files
             # ("Unable to parse string as hex hash value"); plain HTTP works.
-            if hf download "$model" || { echo "  download failed — retrying without xet..."
-                                         HF_HUB_DISABLE_XET=1 hf download "$model"; }; then
+            if hf download "$model" ${include_args[@]+"${include_args[@]}"} || { echo "  download failed — retrying without xet..."
+                                         HF_HUB_DISABLE_XET=1 hf download "$model" ${include_args[@]+"${include_args[@]}"}; }; then
                 pulled=$((pulled + 1))
             else
                 hf_failed=$((hf_failed + 1))

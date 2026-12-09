@@ -561,7 +561,9 @@ class TestAutopull:
         from lib.models import DEFAULT_PROFILES, profile_hf_models
         prof = DEFAULT_PROFILES["profiles"]["128gb"]
         assert profile_hf_models(prof) == {
-            "black-forest-labs/FLUX.2-klein-9B",
+            "inclusionAI/Ming-Image-0.2-Design",
+            "black-forest-labs/flux-3-image-klein",
+            # Fallback of the gated FLUX 3 edit pick.
             "black-forest-labs/FLUX.2-klein-4B",
             "AITRADER/Wan2.2-T2V-A14B-mlx-bf16",
             "mlx-community/fish-audio-drama-3-4bit",
@@ -572,6 +574,32 @@ class TestAutopull:
             "unfiltered": "huihui_ai/dolphin3-abliterated:8b",
             "general": "qwen3.5-small",
         }}) == set()
+
+    def test_gated_picks_bring_their_fallbacks(self):
+        """A machine whose HF login hasn't accepted FLUX 3's license gets a
+        401 for it; without its fallback on disk that tier has no image
+        model at all. An ungated pick's fallbacks aren't downloaded."""
+        from lib.models import profile_hf_models
+        profile = {
+            "tasks": {"image_edit": "black-forest-labs/flux-3-image-klein",
+                      "image_gen": "inclusionAI/Ming-Image-0.2-Design"},
+            "fallbacks": {"image_edit": ["black-forest-labs/FLUX.2-klein-4B"],
+                          "image_gen": ["black-forest-labs/FLUX.2-klein-9B"]},
+        }
+        assert profile_hf_models(profile) == {
+            "black-forest-labs/flux-3-image-klein",
+            "inclusionAI/Ming-Image-0.2-Design",
+            "black-forest-labs/FLUX.2-klein-4B",
+        }
+
+    def test_flux3_downloads_only_what_mflux_reads(self):
+        """The repo's root carries a 23GB single-file checkpoint and
+        variants/ that mflux never reads: unscoped, the pull is 43GB
+        instead of 20GB."""
+        from lib.models import FLUX3_KLEIN_REPO, hf_download_args
+        assert hf_download_args(FLUX3_KLEIN_REPO) == [
+            "--include", "text_encoder/*", "--include", "transformer/*", "--include", "vae/*"]
+        assert hf_download_args("inclusionAI/Ming-Image-0.2-Design") == []
 
     def test_profile_mlx_subfolder_models_classification(self):
         """Subfolder served-names must be pulled by the local-dir path —
@@ -2075,3 +2103,18 @@ class TestMfluxUpgrade:
         assert notify.call_count == 1
         retry, _ = self._run(app, "0.18.1", install_rc=1, installed_after="0.18.1")
         assert retry == [], "a failed upgrade retried before the cooldown"
+
+
+def test_autopull_downloads_flux3_scoped():
+    app = _version_check_app(0, {"image_gen": "black-forest-labs/flux-3-image-klein"})
+    pulls = []
+    with patch.object(menubar, "load_profiles", return_value=app._profiles), \
+         patch.object(menubar, "get_ollama_models", return_value=[]), \
+         patch.object(menubar, "profile_mlx_subfolder_models", return_value=set()), \
+         patch.object(menubar, "hf_repo_cached", return_value=False), \
+         patch.object(menubar.LocalModelsApp, "_autopull_hf",
+                      lambda self, repo, extra_args=(), verify=None: pulls.append((repo, list(extra_args))) or True), \
+         patch.object(menubar.rumps, "notification"):
+        app._autopull_worker()
+    assert pulls == [("black-forest-labs/flux-3-image-klein",
+                      ["--include", "text_encoder/*", "--include", "transformer/*", "--include", "vae/*"])]

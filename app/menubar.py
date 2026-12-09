@@ -633,7 +633,7 @@ from lib.models import (
     MLX_SUBFOLDER_REPOS, SP_MODELS_DIR, mlx_subfolder_present,
     profile_mlx_subfolder_models,
     set_network_conf_value,
-    MFLUX_VERSION, mflux_installed_version,
+    MFLUX_VERSION, mflux_installed_version, hf_download_args,
 )
 MCP_PREFS_FILE = str(_MCP_PREFS_PATH)
 
@@ -2025,7 +2025,7 @@ class LocalModelsApp(rumps.App):
                 if name in MLX_SUBFOLDER_REPOS:
                     ok = self._autopull_mlx_subfolder(name)
                 elif "/" in name:
-                    ok = self._autopull_hf(name)
+                    ok = self._autopull_hf(name, extra_args=hf_download_args(name))
                 else:
                     ok = self._autopull_stream(base, name)
             except OllamaTooOldError:

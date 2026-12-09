@@ -719,6 +719,14 @@ TASK_FILTERS: dict[str, dict[str, Any]] = {
 
 PROFILES_VERSION = 40  # bump to force-refresh preset profiles on all machines
 
+# Image picks (2026-12 bake-off, judged with each model's own prompt
+# upsampler). Artificial Analysis text-to-image Elo: Ming-Image-0.2 1094
+# (#1 open weights), FLUX 3 Klein ~1040, FLUX.2 klein-9B ~931, klein-4B ~839.
+FLUX3_KLEIN_REPO = "black-forest-labs/flux-3-image-klein"
+MING_IMAGE_REPO = "inclusionAI/Ming-Image-0.2-Design"
+FLUX2_KLEIN_4B_REPO = "black-forest-labs/FLUX.2-klein-4B"
+FLUX2_KLEIN_9B_REPO = "black-forest-labs/FLUX.2-klein-9B"
+
 DEFAULT_PROFILES = {
     "version": PROFILES_VERSION,
     "active": "64gb",
@@ -729,7 +737,9 @@ DEFAULT_PROFILES = {
             "max_ram_gb": 32,
             "warm": ["general", "embedding"],
             # Cohere only takes calls naming a language it knows; the rest need Whisper.
-            "fallbacks": {"transcription": ["whisper-v3-turbo"]},
+            "fallbacks": {"transcription": ["whisper-v3-turbo"],
+                          # Until the machine's HF login accepts FLUX 3's license.
+                          "image_gen": [FLUX2_KLEIN_4B_REPO]},
             "tasks": {
                 "code": "qwen3.5-small",
                 "general": "qwen3.5-small",
@@ -753,8 +763,9 @@ DEFAULT_PROFILES = {
                 # advertises capabilities: ["image"] — so an Ollama tag here
                 # resolves fine and then dies at dispatch. HF repo ids only:
                 # resolve_pref_candidate's on-demand path requires a "/".
-                # 4B (23.7GB, ungated) on the small tiers; the 9B is 52.9GB.
-                "image_gen": "black-forest-labs/FLUX.2-klein-4B",
+                # FLUX 3 Klein: 9.3GB peak at 8 bits, so it fits beside the
+                # small chat models; Ming-Image (24GB) doesn't. Gated.
+                "image_gen": FLUX3_KLEIN_REPO,
             },
         },
         "64gb": {
@@ -763,7 +774,10 @@ DEFAULT_PROFILES = {
             "max_ram_gb": 64,
             "warm": ["general", "embedding"],
             # Cohere only takes calls naming a language it knows; the rest need Whisper.
-            "fallbacks": {"transcription": ["whisper-v3-turbo"]},
+            "fallbacks": {"transcription": ["whisper-v3-turbo"],
+                          # Until the machine's HF login accepts FLUX 3's license.
+                          "image_gen": [FLUX2_KLEIN_4B_REPO],
+                          "image_edit": [FLUX2_KLEIN_4B_REPO]},
             "tasks": {
                 "code": "qwen3.6:27b-coding-mxfp8",
                 "general": "qwen3.8:27b-mlx",
@@ -788,13 +802,10 @@ DEFAULT_PROFILES = {
                 # 18GB general pick on a 64GB box.
                 "unfiltered": "qwen3.8-uncensored-6bit",
                 "computer_use": "ui-venus",
-                "image_gen": "black-forest-labs/FLUX.2-klein-4B",
-                # FLUX.2-edit on klein-4B replaced Kontext (2026-08-15
-                # bake-off + corrected rerun): quality indistinguishable
-                # from true 9B across recolor/remove/add-sign, at 56s and
-                # 13.6GB peak (9B: 106s/24GB; Kontext: 145s/31GB). Shares
-                # weights with this tier's klein-4B gen pick.
-                "image_edit": "black-forest-labs/FLUX.2-klein-4B",
+                "image_gen": FLUX3_KLEIN_REPO,
+                # One FLUX 3 checkpoint generates and edits; edits kept the
+                # untouched parts of the scene in the 2026-12 bake-off.
+                "image_edit": FLUX3_KLEIN_REPO,
             },
         },
         "128gb": {
@@ -803,7 +814,10 @@ DEFAULT_PROFILES = {
             "max_ram_gb": 128,
             "warm": ["general", "embedding"],
             # Cohere only takes calls naming a language it knows; the rest need Whisper.
-            "fallbacks": {"transcription": ["whisper-v3-turbo"]},
+            "fallbacks": {"transcription": ["whisper-v3-turbo"],
+                          "image_gen": [FLUX2_KLEIN_9B_REPO, FLUX2_KLEIN_4B_REPO],
+                          # Until the machine's HF login accepts FLUX 3's license.
+                          "image_edit": [FLUX2_KLEIN_4B_REPO]},
             "tasks": {
                 "code": "qwen3-coder-next:latest",
                 # Text tasks share the ~18GB -mlx quant, not -mlx-bf16: the
@@ -827,8 +841,10 @@ DEFAULT_PROFILES = {
                 "embedding": "qwen3-embedding:8b",
                 "unfiltered": "qwen3.8-uncensored-8bit",
                 "computer_use": "ui-venus",
-                "image_gen": "black-forest-labs/FLUX.2-klein-9B",
-                "image_edit": "black-forest-labs/FLUX.2-klein-4B",
+                # Ming draws from its rewriter's JSON layout; 24GB peak at 8
+                # bits. It doesn't edit, so FLUX 3 does.
+                "image_gen": MING_IMAGE_REPO,
+                "image_edit": FLUX3_KLEIN_REPO,
                 "video": "AITRADER/Wan2.2-T2V-A14B-mlx-bf16",
             },
         },
@@ -838,7 +854,10 @@ DEFAULT_PROFILES = {
             "max_ram_gb": 512,
             "warm": ["general", "embedding"],
             # Cohere only takes calls naming a language it knows; the rest need Whisper.
-            "fallbacks": {"transcription": ["whisper-v3-turbo"]},
+            "fallbacks": {"transcription": ["whisper-v3-turbo"],
+                          "image_gen": [FLUX2_KLEIN_9B_REPO, FLUX2_KLEIN_4B_REPO],
+                          # Until the machine's HF login accepts FLUX 3's license.
+                          "image_edit": [FLUX2_KLEIN_4B_REPO]},
             "tasks": {
                 "code": "qwen3-coder-next:latest",
                 "general": "glm-5.2",
@@ -860,8 +879,10 @@ DEFAULT_PROFILES = {
                 "embedding": "qwen3-embedding:8b",
                 "unfiltered": "qwen3.8-uncensored-8bit",
                 "computer_use": "ui-venus",
-                "image_gen": "black-forest-labs/FLUX.2-klein-9B",
-                "image_edit": "black-forest-labs/FLUX.2-klein-4B",
+                # Ming draws from its rewriter's JSON layout; 24GB peak at 8
+                # bits. It doesn't edit, so FLUX 3 does.
+                "image_gen": MING_IMAGE_REPO,
+                "image_edit": FLUX3_KLEIN_REPO,
                 "video": "AITRADER/Wan2.2-T2V-A14B-mlx-bf16",
             },
         },
@@ -965,16 +986,43 @@ def profile_ollama_models(profile: dict) -> set[str]:
     }
 
 
+# Each machine's HF login must accept these repos' terms or the download
+# 401s, so their tasks' fallbacks are downloaded too and the tier keeps a
+# working model until it does.
+HF_GATED_REPOS = frozenset({FLUX3_KLEIN_REPO})
+
+# mflux reads only these folders; FLUX 3's root also carries a 23GB
+# single-file checkpoint and variants/ (43GB in all, 20GB scoped).
+_HF_DOWNLOAD_INCLUDES: dict[str, tuple[str, ...]] = {
+    FLUX3_KLEIN_REPO: ("text_encoder/*", "transformer/*", "vae/*"),
+}
+
+
+def hf_download_args(repo: str) -> list[str]:
+    """Extra `hf download` arguments for `repo`: one --include per folder
+    for repos scoped to what their runtime reads, nothing otherwise."""
+    return [arg for pattern in _HF_DOWNLOAD_INCLUDES.get(repo, ())
+            for arg in ("--include", pattern)]
+
+
+def _is_hf_repo(model: str) -> bool:
+    return "/" in model and ":" not in model
+
+
 def profile_hf_models(profile: dict) -> set[str]:
-    """The HF repo picks a profile needs downloaded locally (image
-    gen/edit, video, TTS) — the same set install.sh fetches via
-    `hf download`. A '/' without ':' means an HF repo id; anything
-    carrying ':' is an Ollama tag (namespaced tags have both).
+    """The HF repos a profile needs downloaded locally (image gen/edit,
+    video, TTS) — the same set install.sh fetches via `hf download`: its
+    picks, plus the fallbacks of gated picks. A '/' without ':' means an
+    HF repo id; anything carrying ':' is an Ollama tag (namespaced tags
+    have both).
     """
-    return {
-        model for model in (profile.get("tasks") or {}).values()
-        if "/" in model and ":" not in model
-    }
+    tasks = profile.get("tasks") or {}
+    fallbacks = profile.get("fallbacks") or {}
+    needed = {model for model in tasks.values() if model and _is_hf_repo(model)}
+    for task, pick in tasks.items():
+        if pick in HF_GATED_REPOS:
+            needed |= {m for m in fallbacks.get(task, []) if _is_hf_repo(m)}
+    return needed
 
 
 # ── MLX subfolder repos ───────────────────────────────────────────────
@@ -1157,8 +1205,6 @@ def mflux_installed_version(uv_tool_list: str) -> str | None:
 # capped, at the same speed, crowding the chat models kept resident.
 MFLUX_CACHE_LIMIT_GB = 2
 _MFLUX_CACHE_ARGS = ["--mlx-cache-limit-gb", str(MFLUX_CACHE_LIMIT_GB)]
-
-FLUX3_KLEIN_REPO = "black-forest-labs/flux-3-image-klein"
 
 _MFLUX_DISPATCH: tuple[tuple[str, str, str], ...] = (
     # (substring match on lowercased id, binary, --base-model value)
