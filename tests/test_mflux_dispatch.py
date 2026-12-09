@@ -12,6 +12,7 @@ import shutil
 import pytest
 
 from lib.models import (
+    MFLUX_CACHE_LIMIT_GB,
     _MFLUX_DISPATCH,
     _MFLUX_EDIT_DISPATCH,
     mflux_command,
@@ -156,7 +157,24 @@ def test_unknown_edit_model_keeps_the_caller_model():
     weights — it falls back to the kontext binary but carries --model, so a
     genuinely incompatible choice fails loudly in mflux instead."""
     cmd = mflux_edit_command("some-org/mystery-editor")
-    assert cmd.extra_args == ["--model", "some-org/mystery-editor"]
+    assert cmd.extra_args[:2] == ["--model", "some-org/mystery-editor"]
+    assert "--base-model" not in cmd.extra_args
+
+
+@pytest.mark.parametrize("model_id", [c[0] for c in DISPATCH_CASES])
+def test_every_generation_caps_the_mlx_cache(model_id):
+    """MLX keeps freed buffers cached up to a limit that scales with RAM.
+    Uncapped, Ming-Image peaked at 57GB on a 512GB machine against 24GB
+    capped, at the same speed, crowding out the chat models kept resident
+    beside it."""
+    _, args = mflux_command(model_id)
+    assert args[args.index("--mlx-cache-limit-gb") + 1] == str(MFLUX_CACHE_LIMIT_GB)
+
+
+@pytest.mark.parametrize("model_id", [c[0] for c in EDIT_CASES] + ["some-org/mystery-editor"])
+def test_every_edit_caps_the_mlx_cache(model_id):
+    args = mflux_edit_command(model_id).extra_args
+    assert args[args.index("--mlx-cache-limit-gb") + 1] == str(MFLUX_CACHE_LIMIT_GB)
 
 
 def test_mflux_edit_binaries_installed():

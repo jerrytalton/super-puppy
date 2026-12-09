@@ -1152,6 +1152,12 @@ def mflux_installed_version(uv_tool_list: str) -> str | None:
 # generic `mflux-generate` makes it load the weights as FLUX.1 (two text
 # encoders) and die looking for `text_encoder_2/`. Dispatch by family.
 
+# MLX keeps freed buffers cached up to a limit that scales with RAM.
+# Uncapped, Ming-Image peaked at 57GB on a 512GB machine against 24GB
+# capped, at the same speed, crowding the chat models kept resident.
+MFLUX_CACHE_LIMIT_GB = 2
+_MFLUX_CACHE_ARGS = ["--mlx-cache-limit-gb", str(MFLUX_CACHE_LIMIT_GB)]
+
 _MFLUX_DISPATCH: tuple[tuple[str, str, str], ...] = (
     # (substring match on lowercased id, binary, --base-model value)
     ("flux2-klein-base-9b",   "mflux-generate-flux2",         "flux2-klein-base-9b"),
@@ -1193,8 +1199,8 @@ def mflux_command(model_id: str) -> tuple[str, list[str]]:
             args = ["--base-model", base]
             if "/" in model_id:
                 args += ["--model", model_id]
-            return binary, args
-    return "mflux-generate", ["--model", model_id]
+            return binary, args + _MFLUX_CACHE_ARGS
+    return "mflux-generate", ["--model", model_id, *_MFLUX_CACHE_ARGS]
 
 
 # ── mflux edit dispatch ──────────────────────────────────────────────
@@ -1244,9 +1250,11 @@ def mflux_edit_command(model_id: str) -> MfluxEditCommand:
             args = ["--base-model", base] if base else []
             if "/" in model_id:
                 args += ["--model", model_id]
-            return MfluxEditCommand(binary, args, image_flag, strength)
+            return MfluxEditCommand(binary, args + _MFLUX_CACHE_ARGS,
+                                    image_flag, strength)
     return MfluxEditCommand(
-        "mflux-generate-kontext", ["--model", model_id], "--image-path", True)
+        "mflux-generate-kontext", ["--model", model_id, *_MFLUX_CACHE_ARGS],
+        "--image-path", True)
 
 
 def mflux_is_turbo(model_id: str) -> bool:
