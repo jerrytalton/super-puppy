@@ -116,7 +116,7 @@ If you use Claude Code, Super Puppy exposes all of its capabilities as MCP tools
 | `local_image` | Generate images locally with a diffusion model. Models trained on long captions (FLUX 3 Klein, Ming-Image) get the prompt expanded by the vision model first; `expand_prompt=False` sends it as written |
 | `local_image_edit` | Edit an existing image with a text prompt, expanded the same way (the vision model sees the image) |
 | `local_video` | Generate video locally (Wan2.2 / LTX-2), optionally with synced audio |
-| `local_transcribe` | Audio to text (Cohere Transcribe 2.0 for 14 named languages, Whisper otherwise)§ |
+| `local_transcribe` | Audio to text (Cohere Transcribe 2.0 for 14 named languages, Whisper otherwise)‖ |
 | `local_speak` | Text to speech with voice presets or voice cloning |
 | `local_translate` | Translate text or files |
 | `local_candidates` | Run the same prompt against multiple models in parallel |
@@ -235,11 +235,17 @@ Profiles are keyed to the machine class they target — the installer picks one 
 | Tier | Workhorse (general/reason/long-ctx/translate) | Code | Vision | Notable |
 |------|-----------------------------------------------|------|--------|---------|
 | **32GB** | `qwen3.5-9b` (small, fast) | (reuse) | `qwen3.8:27b` | embeddinggemma, Voxtral TTS, FLUX 3 image gen¶ |
-| **64GB** | `qwen3.8:27b-mlx` (dense, MLX); long-ctx/translate: `qwen4:35b-a3b-nvfp4`† | `qwen3.6:27b-coding-mxfp8` | `qwen3.8:27b` | + computer-use, Voxtral TTS, FLUX 3 image gen + edit¶ |
-| **128GB** | `qwen3.8:27b-mlx` (dense, MLX); long-ctx/translate: `qwen4:35b-a3b-nvfp4`† | `qwen3-coder-next` | `qwen3.8:27b` | + video, Drama 3 TTS‡, Ming-Image gen + FLUX 3 edit¶ |
-| **512GB** | `glm-5.2` (frontier)\* | `qwen3-coder-next` | `qwen3.8:27b` | full multimedia stack, Drama 3 TTS‡, Ming-Image gen + FLUX 3 edit¶ |
+| **64GB** | `qwen3.8:27b-mlx` (dense, MLX); long-ctx/translate: `qwen4:35b-a3b-nvfp4`† | (reuse)§ | `qwen3.8:27b` | + computer-use, Voxtral TTS, FLUX 3 image gen + edit¶ |
+| **128GB** | `qwen3.8:27b-mlx` (dense, MLX); long-ctx/translate: `qwen4:35b-a3b-nvfp4`† | (reuse)§ | `qwen3.8:27b` | + video, Drama 3 TTS‡, Ming-Image gen + FLUX 3 edit¶ |
+| **512GB** | `glm-5.2` (frontier)\* | `qwen3.8:27b-mlx`§ | `qwen3.8:27b` | full multimedia stack, Drama 3 TTS‡, Ming-Image gen + FLUX 3 edit¶ |
 
 A 256GB machine runs the `128gb` tier; a 512GB machine runs `512gb`.
+
+§ Code runs on `qwen3.8:27b-mlx` on every tier from 64GB up. Qwen3.8-27B
+leads Qwen3-Coder-Next and the qwen3.6-27B coding tune on published coding
+benchmarks (LiveCodeBench v6 90.3, Terminal-Bench 2.1 73.0), and Ollama runs
+it at ~74 tok/s on an M3 Ultra using its multi-token prediction head, faster
+than Coder-Next.
 
 \* glm-5.2 is served by [ds4](https://github.com/antirez/ds4) (pinned
 build, provisioned by `install.sh` on 512GB machines) from a ~244GiB Q2K
@@ -268,7 +274,7 @@ https://huggingface.co/black-forest-labs/flux-3-image-klein with the
 HuggingFace login each machine uses. Until then SP uses FLUX.2 klein-4B
 (Apache 2.0), which it downloads alongside.
 
-§ Every tier transcribes with Cohere Transcribe 2.0
+‖ Every tier transcribes with Cohere Transcribe 2.0
 (`mlx-community/cohere-transcribe-2.0-8bit`, Apache 2.0, ~2.5GB) when the
 caller names one of its 14 languages (ar, de, el, en, es, fr, it, ja, ko,
 nl, pl, pt, vi, zh): on LibriSpeech, Multilingual LibriSpeech and FLEURS

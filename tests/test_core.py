@@ -533,7 +533,7 @@ class TestAutopull:
         from lib.models import DEFAULT_PROFILES, profile_ollama_models
         prof = DEFAULT_PROFILES["profiles"]["128gb"]
         assert profile_ollama_models(prof) == {
-            "qwen3-coder-next:latest", "qwen3.8:27b-mlx", "qwen3.8:27b",
+            "qwen3.8:27b-mlx", "qwen3.8:27b",
             "qwen4:35b-a3b-nvfp4", "qwen3-embedding:8b",
         }
 

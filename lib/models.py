@@ -787,7 +787,9 @@ DEFAULT_PROFILES = {
                           "image_gen": [FLUX2_KLEIN_4B_REPO],
                           "image_edit": [FLUX2_KLEIN_4B_REPO]},
             "tasks": {
-                "code": "qwen3.6:27b-coding-mxfp8",
+                # Leads Qwen3-Coder-Next and the qwen3.6-27B coding tune on published
+                # coding benchmarks, and decodes faster through Ollama's MTP drafting.
+                "code": "qwen3.8:27b-mlx",
                 "general": "qwen3.8:27b-mlx",
                 "reasoning": "qwen3.8:27b-mlx",
                 # Qwen4-35B-A3B (2026-12-04 bake-off vs qwen3.8:27b-mlx):
@@ -827,7 +829,9 @@ DEFAULT_PROFILES = {
                           # Until the machine's HF login accepts FLUX 3's license.
                           "image_edit": [FLUX2_KLEIN_4B_REPO]},
             "tasks": {
-                "code": "qwen3-coder-next:latest",
+                # Leads Qwen3-Coder-Next and the qwen3.6-27B coding tune on published
+                # coding benchmarks, and decodes faster through Ollama's MTP drafting.
+                "code": "qwen3.8:27b-mlx",
                 # Text tasks share the ~18GB -mlx quant, not -mlx-bf16: the
                 # bf16 tag's ~54GB footprint got evicted/reloaded under
                 # concurrent image+video+MLX load, corrupting context (it
@@ -867,7 +871,9 @@ DEFAULT_PROFILES = {
                           # Until the machine's HF login accepts FLUX 3's license.
                           "image_edit": [FLUX2_KLEIN_4B_REPO]},
             "tasks": {
-                "code": "qwen3-coder-next:latest",
+                # Leads Qwen3-Coder-Next and the qwen3.6-27B coding tune on published
+                # coding benchmarks, and decodes faster through Ollama's MTP drafting.
+                "code": "qwen3.8:27b-mlx",
                 "general": "glm-5.2",
                 "reasoning": "glm-5.2",
                 "long_context": "glm-5.2",
