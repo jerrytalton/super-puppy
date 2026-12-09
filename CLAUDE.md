@@ -145,9 +145,9 @@ Dependencies are pinned to exact versions in PEP 723 inline metadata.
 
 ## Testing
 
-Run all tests: `uv run --with pytest --with flask --with pyyaml --with requests --with pillow --with "transformers==5.12.1" --with "mlx-audio[tts] @ git+https://github.com/Blaizzy/mlx-audio.git@e42e1431fcf89af313375296c46d03a0153c4aa7" pytest tests/ -v`
+Run all tests: `uv run --with pytest --with flask --with pyyaml --with requests --with pillow --with "mlx-audio[tts]==0.6.10" --with "mistral-common[audio]==1.13.1" --with "transformers==5.27.0" pytest tests/ -v`
 
-(mlx-audio is pinned to the servers' git commit and transformers to <5.13 — PyPI mlx-audio + transformers 5.13 can't load the TTS models, so the tts tests would false-fail. pillow backs the image color-correctness assertions.)
+(mlx-audio, mistral-common and transformers are pinned to the servers' versions. Unpinned, uv can resolve mistral-common 1.9, which can't read Voxtral's tokenizer; mlx-audio's `generate_audio` catches that error and returns False instead of raising, so the tts tests would false-fail. pillow backs the image color-correctness assertions.)
 
 - `tests/test_core.py` — 28 unit tests (mocked subprocesses, real sockets)
 - `tests/test_deployment.py` — 53 tests for auto-update, rollback, tag verification, and post-update pipeline

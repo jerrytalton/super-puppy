@@ -44,15 +44,16 @@ echo "== test suite =="
 # `correctness`), so this run INCLUDES the live correctness gate — the
 # version-bump check that each tool's chosen model actually honors its
 # input. Correctness/smoke cases skip cleanly if a model isn't pulled.
-# mlx-audio is pinned to the SAME git commit the servers use, and transformers
-# to <5.13 — PyPI mlx-audio + transformers 5.13 can't load the TTS models
-# (register/weight-key mismatches), so the tts correctness test would false-fail.
+# mlx-audio, mistral-common and transformers are pinned to the SAME versions
+# the servers use: the tts correctness test loads real TTS weights, and an
+# unpinned resolve can pick an old mistral-common that can't read Voxtral's
+# tokenizer (mlx-audio then returns False and writes no file).
 # pillow backs the image_gen/image_edit color assertions.
 JUNIT="$(mktemp -t sp-release-junit)"
 trap 'rm -f "$JUNIT"' EXIT
 uv run --with pytest --with flask --with pyyaml --with requests --with pillow \
-    --with "transformers==5.12.1" \
-    --with "mlx-audio[tts] @ git+https://github.com/Blaizzy/mlx-audio.git@e42e1431fcf89af313375296c46d03a0153c4aa7" \
+    --with "mlx-audio[tts]==0.6.10" --with "mistral-common[audio]==1.13.1" \
+    --with "transformers==5.27.0" \
     pytest tests/ -q -m "not slow and not e2e" --junitxml="$JUNIT"
 
 echo "== live coverage gate =="
