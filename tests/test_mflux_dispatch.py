@@ -12,6 +12,7 @@ import shutil
 import pytest
 
 from lib.models import (
+    FLUX3_KLEIN_REPO,
     MFLUX_CACHE_LIMIT_GB,
     _MFLUX_DISPATCH,
     _MFLUX_EDIT_DISPATCH,
@@ -19,11 +20,14 @@ from lib.models import (
     mflux_edit_command,
     mflux_installed_version,
     mflux_is_turbo,
+    mflux_native_steps,
 )
 
 
 DISPATCH_CASES = [
     # (input,                                         binary,                          base-model,           has_model_flag)
+    ("black-forest-labs/flux-3-image-klein",          "mflux-generate-flux3",          "flux3-image-klein",   True),
+    ("black-forest-labs/flux-3-image-klein-base",     "mflux-generate-flux3",          "flux3-image-klein-base", True),
     ("black-forest-labs/FLUX.2-klein-9B",             "mflux-generate-flux2",          "flux2-klein-9b",      True),
     ("black-forest-labs/FLUX.2-klein-4B",             "mflux-generate-flux2",          "flux2-klein-4b",      True),
     ("black-forest-labs/FLUX.2-klein-base-9B",        "mflux-generate-flux2",          "flux2-klein-base-9b", True),
@@ -92,6 +96,7 @@ def test_mflux_dispatch_binaries_installed():
 EDIT_CASES = [
     # (input,                                binary,                      base-model,       image flag,      strength)
     ("black-forest-labs/FLUX.1-Kontext-dev", "mflux-generate-kontext",    "",               "--image-path",  True),
+    ("black-forest-labs/flux-3-image-klein", "mflux-generate-flux3-edit", "flux3-image-klein", "--image-paths", False),
     ("black-forest-labs/FLUX.2-klein-9B",    "mflux-generate-flux2-edit", "flux2-klein-9b", "--image-paths", False),
     ("black-forest-labs/FLUX.2-klein-4B",    "mflux-generate-flux2-edit", "flux2-klein-4b", "--image-paths", False),
     ("Qwen/Qwen-Image-Edit-2509",            "mflux-generate-qwen-edit",  "qwen",           "--image-paths", False),
@@ -209,3 +214,29 @@ def test_mflux_installed_version(listing, version):
     """A misread listing either never upgrades a stale mflux (FLUX 3 and
     Ming need 0.24) or reinstalls it on every 4-minute tick."""
     assert mflux_installed_version(listing) == version
+
+
+# ── FLUX 3 Klein ─────────────────────────────────────────────────────
+
+def test_flux3_runs_8bit_for_generation_and_editing():
+    """8-bit matched bf16 output in the bake-off at a lower peak."""
+    for args in (mflux_command(FLUX3_KLEIN_REPO)[1], mflux_edit_command(FLUX3_KLEIN_REPO).extra_args):
+        assert args[args.index("-q") + 1] == "8"
+
+
+def test_older_families_are_not_quantized_on_load():
+    for model_id in ("black-forest-labs/FLUX.2-klein-4B", "black-forest-labs/FLUX.2-klein-9B"):
+        assert "-q" not in mflux_command(model_id)[1]
+        assert "-q" not in mflux_edit_command(model_id).extra_args
+
+
+@pytest.mark.parametrize("model_id,steps", [
+    (FLUX3_KLEIN_REPO, 16),
+    ("black-forest-labs/flux-3-image-klein-base", 50),
+    ("black-forest-labs/FLUX.2-klein-4B", None),
+    ("black-forest-labs/FLUX.1-schnell", None),
+])
+def test_mflux_native_steps(model_id, steps):
+    """FLUX 3 Klein is distilled to a fixed 16-step schedule (Base: 50 with
+    guidance); other models keep each caller's default."""
+    assert mflux_native_steps(model_id) == steps

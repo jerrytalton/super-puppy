@@ -1494,6 +1494,14 @@ class TestVideoTask:
         assert classify(config, "mlx-community/fish-audio-drama-3-4bit") == "tts"
 
 
+    def test_hf_scanner_classifies_flux3_klein(self):
+        """FLUX 3's repo root carries no class name; SP downloads only
+        transformer/, text_encoder/ and vae/, so the transformer config is
+        what the scanner reads."""
+        classify = self._real_classify_model()
+        config = {"_class_name": "Flux3Transformer2DModel"}
+        assert classify(config, "black-forest-labs/flux-3-image-klein") == "image_gen"
+
     def test_hf_scanner_classifies_cohere_transcribe(self):
         """Unclassified, the transcription pick never enters the pool and
         every call falls through to Whisper."""

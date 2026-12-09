@@ -4,6 +4,7 @@ Tests use Flask's test client — no live Ollama/MLX needed.
 """
 
 import contextlib
+import subprocess
 import json
 import sys
 from pathlib import Path
@@ -1177,6 +1178,36 @@ class TestRoutes:
             assert sf.info(audio_path).duration == pytest.approx(2.0)
         finally:
             audio_path.unlink()
+
+    def _image_steps(self, client, tmp_path, tool, model):
+        models = {**FAKE_MODELS, model: {**FAKE_MODELS["black-forest-labs/FLUX.2-klein-4B"],
+                                         "name": model}}
+        commands = []
+
+        def fake_mflux(cmd, **kw):
+            commands.append(cmd)
+            Path(cmd[cmd.index("--output") + 1]).write_bytes(b"PNG")
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+        src = tmp_path / "in.png"
+        src.write_bytes(b"PNG")
+        with patch.object(ps, "get_all_models", return_value=models), \
+             patch.object(ps, "load_default_prefs", return_value={tool: [model]}), \
+             patch.object(ps, "_is_safe_test_path", return_value=True), \
+             patch.object(ps.subprocess, "run", fake_mflux):
+            resp = client.post("/api/test", json={"tool": tool, "prompt": "a fox",
+                                                  "image_path": str(src)})
+        assert "error" not in resp.get_json(), resp.get_json()
+        cmd = commands[-1]
+        return int(cmd[cmd.index("--steps") + 1])
+
+    def test_api_test_image_gen_uses_flux3s_16_step_schedule(self, client, tmp_path):
+        assert self._image_steps(client, tmp_path, "image_gen", "black-forest-labs/flux-3-image-klein") == 16
+        assert self._image_steps(client, tmp_path, "image_gen", "black-forest-labs/FLUX.2-klein-4B") == 20
+
+    def test_api_test_image_edit_uses_flux3s_16_step_schedule(self, client, tmp_path):
+        assert self._image_steps(client, tmp_path, "image_edit", "black-forest-labs/flux-3-image-klein") == 16
+        assert self._image_steps(client, tmp_path, "image_edit", "black-forest-labs/FLUX.2-klein-4B") == 8
 
     def _transcribe_with(self, client, tmp_path, **body):
         cohere = "mlx-community/cohere-transcribe-2.0-8bit"

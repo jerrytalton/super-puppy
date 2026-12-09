@@ -63,6 +63,7 @@ from lib.models import (
     mflux_command,
     mflux_edit_command,
     mflux_is_turbo,
+    mflux_native_steps,
     model_has_vision,
     pick_model_from_prefs,
     transcription_model_handles,
@@ -1319,7 +1320,8 @@ async def local_image(
             warning = _gpu_contention_warning("mlx")
             loop = asyncio.get_event_loop()
             binary, extra_args = mflux_command(selected)
-            steps = "4" if mflux_is_turbo(selected) else "20"
+            steps = str(mflux_native_steps(selected)
+                        or (4 if mflux_is_turbo(selected) else 20))
             try:
                 proc = await loop.run_in_executor(None, lambda: subprocess.run(
                     [binary, *extra_args, "--prompt", prompt,
@@ -1373,11 +1375,11 @@ async def local_image_edit(
     prompt: str,
     output_path: str | None = None,
     strength: float = 0.8,
-    steps: int = 4,
+    steps: int | None = None,
     seed: int | None = None,
     model: str | None = None,
 ) -> str:
-    """Edit an image using a text prompt with Flux Kontext (local, on Apple Silicon).
+    """Edit an image using a text prompt (local, on Apple Silicon).
 
     Takes an existing image and modifies it according to the prompt.
     Good for recoloring, adding/removing elements, style transfer, etc.
@@ -1387,7 +1389,8 @@ async def local_image_edit(
         prompt: Description of the desired changes (e.g. "make the dog white with a red cape").
         output_path: Where to save the result. Defaults to /tmp/local_edit_<timestamp>.png.
         strength: How much to change the image (0.0 = no change, 1.0 = ignore input). Default 0.8.
-        steps: Number of diffusion steps (more = higher quality, slower). Default 4.
+        steps: Number of diffusion steps. Default: the model's own schedule
+            (16 for FLUX 3 Klein, 4 for FLUX.2 klein).
         seed: Optional random seed for reproducibility.
         model: Optional model override. Defaults to best available image edit model.
     """
@@ -1418,7 +1421,7 @@ async def local_image_edit(
             edit.image_flag, image_path,
             "--prompt", prompt,
             "--output", output_path,
-            "--steps", str(steps),
+            "--steps", str(steps or mflux_native_steps(selected) or 4),
         ]
         if edit.supports_strength:
             cmd += ["--image-strength", str(strength)]
@@ -1432,7 +1435,7 @@ async def local_image_edit(
                 env={**os.environ, "PATH": f"/opt/homebrew/bin:{os.environ.get('PATH', '')}"},
             ))
             if proc.returncode != 0:
-                return f"Error: mflux-generate-kontext failed:\n{proc.stderr[-500:]}"
+                return f"Error: {edit.binary} failed:\n{proc.stderr[-500:]}"
         except subprocess.TimeoutExpired:
             return "Error: image editing timed out after 10 minutes."
 

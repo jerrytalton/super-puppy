@@ -6,6 +6,7 @@ starlette) are mocked at import time.
 """
 
 import asyncio
+import subprocess
 import json
 import sys
 import threading
@@ -944,6 +945,59 @@ class TestSpeakOutputFile:
         out.write_bytes(b"audio from an earlier call")
         stub_tts_model.error = RuntimeError("out of memory")
         assert self._speak(out).startswith("Error")
+
+
+class TestImageSteps:
+    """FLUX 3 Klein is distilled to 16 steps; the old fixed defaults (20 to
+    generate, 4 to edit) under- or over-run it."""
+
+    FLUX3 = "black-forest-labs/flux-3-image-klein"
+    KLEIN = "black-forest-labs/FLUX.2-klein-4B"
+
+    def _run(self, tool, model, tmp_path, monkeypatch, **kwargs):
+        monkeypatch.setattr(server, "_ALLOWED_ROOTS", (*server._ALLOWED_ROOTS, tmp_path.resolve()))
+        commands = []
+
+        def fake_mflux(cmd, **kw):
+            commands.append(cmd)
+            Path(cmd[cmd.index("--output") + 1]).write_bytes(b"PNG")
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+        out = tmp_path / "out.png"
+        with patch.object(server, "pick_model", return_value=(model, "mflux")), \
+             patch.object(server.subprocess, "run", fake_mflux):
+            if tool == "edit":
+                src = tmp_path / "in.png"
+                src.write_bytes(b"PNG")
+                result = asyncio.run(server.local_image_edit(
+                    image_path=str(src), prompt="make it red", output_path=str(out), **kwargs))
+            else:
+                result = asyncio.run(server.local_image(
+                    prompt="a fox", output_path=str(out), **kwargs))
+        assert not result.startswith("Error"), result
+        cmd = commands[-1]
+        return int(cmd[cmd.index("--steps") + 1])
+
+    def test_generation_uses_the_models_own_schedule(self, tmp_path, monkeypatch):
+        assert self._run("gen", self.FLUX3, tmp_path, monkeypatch) == 16
+        assert self._run("gen", self.KLEIN, tmp_path, monkeypatch) == 20
+
+    def test_edit_defaults_to_the_models_own_schedule(self, tmp_path, monkeypatch):
+        assert self._run("edit", self.FLUX3, tmp_path, monkeypatch) == 16
+        assert self._run("edit", self.KLEIN, tmp_path, monkeypatch) == 4
+
+    def test_edit_honors_explicit_steps(self, tmp_path, monkeypatch):
+        assert self._run("edit", self.FLUX3, tmp_path, monkeypatch, steps=8) == 8
+
+    def test_a_failed_edit_names_the_binary_that_failed(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(server, "_ALLOWED_ROOTS", (*server._ALLOWED_ROOTS, tmp_path.resolve()))
+        src = tmp_path / "in.png"
+        src.write_bytes(b"PNG")
+        failed = subprocess.CompletedProcess([], 1, stdout="", stderr="out of memory")
+        with patch.object(server, "pick_model", return_value=(self.KLEIN, "mflux")), \
+             patch.object(server.subprocess, "run", return_value=failed):
+            result = asyncio.run(server.local_image_edit(image_path=str(src), prompt="make it red"))
+        assert result.startswith("Error: mflux-generate-flux2-edit failed")
 
 
 class TestTranscribeRouting:

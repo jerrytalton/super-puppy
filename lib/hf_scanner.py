@@ -24,6 +24,7 @@ _MODEL_TYPE_TASKS = {
 _DIFFUSERS_CLASS_TASKS = {
     "FluxTransformer2DModel": "image_gen",
     "Flux2Transformer2DModel": "image_gen",
+    "Flux3Transformer2DModel": "image_gen",
     "WanTransformer3DModel": "video",
     "LTXVideoTransformer3DModel": "video",
 }

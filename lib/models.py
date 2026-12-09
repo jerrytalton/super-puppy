@@ -629,7 +629,7 @@ SPECIAL_TASKS: dict[str, dict[str, Any]] = {
     },
     "image_gen": {
         "label": "Image Gen",
-        "prefixes": ["x/flux2", "x/z-image", "FLUX.1-dev", "FLUX.2", "stable-diffusion"],
+        "prefixes": ["x/flux2", "x/z-image", "FLUX.1-dev", "FLUX.2", "flux-3-image-klein", "stable-diffusion"],
     },
     "transcription": {
         "label": "Transcription",
@@ -641,7 +641,7 @@ SPECIAL_TASKS: dict[str, dict[str, Any]] = {
     },
     "image_edit": {
         "label": "Image Edit",
-        "prefixes": ["FLUX.1-Kontext", "FLUX.1-Fill"],
+        "prefixes": ["FLUX.1-Kontext", "FLUX.1-Fill", "flux-3-image-klein"],
     },
     "embedding": {
         "label": "Embedding",
@@ -1158,8 +1158,12 @@ def mflux_installed_version(uv_tool_list: str) -> str | None:
 MFLUX_CACHE_LIMIT_GB = 2
 _MFLUX_CACHE_ARGS = ["--mlx-cache-limit-gb", str(MFLUX_CACHE_LIMIT_GB)]
 
+FLUX3_KLEIN_REPO = "black-forest-labs/flux-3-image-klein"
+
 _MFLUX_DISPATCH: tuple[tuple[str, str, str], ...] = (
     # (substring match on lowercased id, binary, --base-model value)
+    ("flux-3-image-klein-base", "mflux-generate-flux3",       "flux3-image-klein-base"),
+    ("flux-3-image-klein",    "mflux-generate-flux3",         "flux3-image-klein"),
     ("flux2-klein-base-9b",   "mflux-generate-flux2",         "flux2-klein-base-9b"),
     ("flux2-klein-base-4b",   "mflux-generate-flux2",         "flux2-klein-base-4b"),
     ("flux.2-klein-base-9b",  "mflux-generate-flux2",         "flux2-klein-base-9b"),
@@ -1184,6 +1188,32 @@ _MFLUX_DISPATCH: tuple[tuple[str, str, str], ...] = (
 )
 
 
+# Quantized on load: 8-bit matched bf16 output in the 2026-12 bake-off
+# at a lower peak (FLUX 3: 13GB vs 16GB before the cache cap).
+_MFLUX_QUANTIZE: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("flux-3-image-klein", ("-q", "8")),
+)
+
+
+def _mflux_quantize_args(normalized_id: str) -> list[str]:
+    for needle, args in _MFLUX_QUANTIZE:
+        if needle in normalized_id:
+            return list(args)
+    return []
+
+
+def mflux_native_steps(model_id: str) -> int | None:
+    """The step count a distilled model was trained for, or None when the
+    caller's own default applies. FLUX 3 Klein's schedule is fixed at 16
+    (its Base checkpoint runs 50 with guidance)."""
+    m = model_id.lower().replace("_", "-")
+    if "flux-3-image-klein-base" in m:
+        return 50
+    if "flux-3-image-klein" in m:
+        return 16
+    return None
+
+
 def mflux_command(model_id: str) -> tuple[str, list[str]]:
     """Return (binary, extra_args) for an image-gen model identifier.
 
@@ -1199,7 +1229,7 @@ def mflux_command(model_id: str) -> tuple[str, list[str]]:
             args = ["--base-model", base]
             if "/" in model_id:
                 args += ["--model", model_id]
-            return binary, args + _MFLUX_CACHE_ARGS
+            return binary, args + _mflux_quantize_args(normalized) + _MFLUX_CACHE_ARGS
     return "mflux-generate", ["--model", model_id, *_MFLUX_CACHE_ARGS]
 
 
@@ -1222,6 +1252,7 @@ class MfluxEditCommand(NamedTuple):
 _MFLUX_EDIT_DISPATCH: tuple[tuple[str, str, str, str, bool], ...] = (
     # (substring match on lowercased id, binary, --base-model, image flag, strength)
     ("kontext",          "mflux-generate-kontext",    "",               "--image-path",  True),
+    ("flux-3-image-klein", "mflux-generate-flux3-edit", "flux3-image-klein", "--image-paths", False),
     ("flux.2-klein-4b",  "mflux-generate-flux2-edit", "flux2-klein-4b", "--image-paths", False),
     ("flux2-klein-4b",   "mflux-generate-flux2-edit", "flux2-klein-4b", "--image-paths", False),
     ("flux.2-klein-9b",  "mflux-generate-flux2-edit", "flux2-klein-9b", "--image-paths", False),
@@ -1250,8 +1281,9 @@ def mflux_edit_command(model_id: str) -> MfluxEditCommand:
             args = ["--base-model", base] if base else []
             if "/" in model_id:
                 args += ["--model", model_id]
-            return MfluxEditCommand(binary, args + _MFLUX_CACHE_ARGS,
-                                    image_flag, strength)
+            return MfluxEditCommand(
+                binary, args + _mflux_quantize_args(normalized) + _MFLUX_CACHE_ARGS,
+                image_flag, strength)
     return MfluxEditCommand(
         "mflux-generate-kontext", ["--model", model_id, *_MFLUX_CACHE_ARGS],
         "--image-path", True)
