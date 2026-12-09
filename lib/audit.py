@@ -27,17 +27,23 @@ GUIDANCE_TEXT = """\
 ## Local Models (super-puppy)
 
 Reach for the `local-models` MCP server whenever a task needs capabilities you \
-lack (vision, audio, image/video) or cheap parallel compute (bulk transforms, \
+lack (audio, image or video generation, or vision if your model can't read \
+images) or cheap parallel compute (bulk transforms, \
 second opinions, delegated reasoning while you keep working). Call \
 `local_models_status` for what's live.
 
-**Do things in parallel on the server and with the local cluster whenever it \
-makes sense.** While you work, the local GPUs should be busy too — fire off \
-`local_dispatch` before you start reasoning, not after you finish.
+**Use the local cluster in parallel when part of the task can run on its \
+own.** Keeping the local GPUs busy while you work is a goal in itself. Good \
+fits: a second opinion on a design or a hard bug, bulk or repetitive \
+transforms, a summary of a large file before you read it, and image, audio, or \
+video generation. When one applies, start it at the beginning of the task so it \
+runs while you work. Give `local_dispatch` one bounded question and ask for a \
+short answer: long multi-part prompts hit the backends' request timeouts. Work \
+directly when you'd finish in a few tool calls.
 
 | Need | Tool |
 |------|------|
-| Look at an image or screenshot | `local_vision` |
+| Describe images you can't view, or offload bulk image description | `local_vision` |
 | Plan a GUI interaction | `local_computer_use` |
 | Generate / edit an image | `local_image`, `local_image_edit` |
 | Generate video | `local_video` |
