@@ -1,6 +1,6 @@
 # /// script
 # requires-python = ">=3.12,<3.13"
-# dependencies = ["mcp[cli]==1.26.0", "httpx==0.28.1", "pyyaml==6.0.3"]
+# dependencies = ["mcp[cli]==1.26.0", "httpx==0.28.1", "pillow==13.0.0", "pyyaml==6.0.3"]
 # ///
 """Over-the-wire proof that X-SP-Client attribution survives FastMCP's
 streamable-HTTP task boundary.

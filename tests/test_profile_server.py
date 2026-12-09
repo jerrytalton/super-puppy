@@ -1202,18 +1202,29 @@ class TestRoutes:
         finally:
             audio_path.unlink()
 
-    def _run_image_tool(self, client, tmp_path, tool, image_model, caption="A detailed caption.", **body):
+    def _run_image_tool(self, client, tmp_path, tool, image_model, caption="A detailed caption.",
+                        source_size=(64, 64), exif_orientation=None, **body):
         models = {**FAKE_MODELS, image_model: {**FAKE_MODELS["black-forest-labs/FLUX.2-klein-4B"],
                                                "name": image_model}}
         commands = []
 
         def fake_mflux(cmd, **kw):
             commands.append(cmd)
+            flag = next((f for f in ("--image-paths", "--image-path") if f in cmd), None)
+            if flag:
+                with Image.open(cmd[cmd.index(flag) + 1]) as image:
+                    received.append(image.size)
             Path(cmd[cmd.index("--output") + 1]).write_bytes(b"PNG")
             return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
 
-        src = tmp_path / "in.png"
-        src.write_bytes(b"source pixels")
+        from PIL import Image
+        received = []
+        src = tmp_path / "in.jpg" if exif_orientation else tmp_path / "in.png"
+        exif = Image.Exif()
+        if exif_orientation:
+            exif[0x0112] = exif_orientation
+        Image.new("RGB", source_size, "red").save(src, exif=exif)
+        self.received = received
         with patch.object(ps, "get_all_models", return_value=models), \
              patch.object(ps, "load_default_prefs",
                           return_value={tool: [image_model], "vision": ["qwen3-vl:32b"]}), \
@@ -1230,6 +1241,23 @@ class TestRoutes:
         assert "error" not in data, data
         cmd = commands[-1]
         return int(cmd[cmd.index("--steps") + 1]) if "--steps" in cmd else None
+
+    def test_api_test_image_edit_runs_large_photos_at_one_megapixel(self, client, tmp_path):
+        """A 12MP photo took FLUX 3 507s to edit on an M3 Ultra; mflux feeds
+        the source in at up to 4MP whatever --width/--height say."""
+        for source, expected in (((4032, 3024), (1168, 880)), ((640, 480), (640, 480))):
+            data, commands, _ = self._run_image_tool(
+                client, tmp_path, "image_edit", "black-forest-labs/flux-3-image-klein", source_size=source)
+            assert "error" not in data, data
+            assert self.received[-1] == expected
+            assert "--width" not in commands[-1]
+
+    def test_api_test_image_edit_turns_portrait_phone_photos_upright(self, client, tmp_path):
+        data, _, _ = self._run_image_tool(
+            client, tmp_path, "image_edit", "black-forest-labs/flux-3-image-klein",
+            source_size=(4032, 3024), exif_orientation=6)
+        assert "error" not in data, data
+        assert self.received[-1] == (880, 1168)
 
     def test_api_test_image_tools_leave_steps_to_mflux(self, client, tmp_path):
         """mflux runs each model at its own schedule (klein 4, FLUX 3 16);
@@ -1248,7 +1276,8 @@ class TestRoutes:
             assert commands[-1][commands[-1].index("--prompt") + 1] == "A detailed caption."
             sent = upsampler.call_args.kwargs["json"]
             assert sent["model"] == "qwen3-vl:32b"
-        assert sent["messages"][1]["images"] == [base64.b64encode(b"source pixels").decode()]
+        source = (tmp_path / "in.png").read_bytes()
+        assert sent["messages"][1]["images"] == [base64.b64encode(source).decode()]
 
     def test_api_test_model_override_does_not_become_the_upsampler(self, client, tmp_path):
         """The playground's override applies to the image task, never to the

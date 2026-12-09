@@ -8,6 +8,7 @@ profile server.
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 from collections.abc import Callable
@@ -1286,6 +1287,42 @@ def mflux_command(model_id: str) -> tuple[str, list[str]]:
 # --image-paths and have no strength knob. So this can't reuse
 # _MFLUX_DISPATCH — feeding an edit model to mflux_command() picks a
 # *generate* binary that has no image input at all.
+
+# FLUX's native resolution. A FLUX 3 edit of a 12MP photo took 507s on an M3
+# Ultra (mflux sized it to 4MP), past the 600s timeout on slower GPUs.
+MFLUX_EDIT_MAX_PIXELS = 1024 * 1024
+
+
+def capped_edit_size(width: int, height: int) -> tuple[int, int] | None:
+    """The (width, height) to edit an image at, or None to keep its size:
+    the source's aspect ratio within MFLUX_EDIT_MAX_PIXELS, in multiples of
+    16 (FLUX's latent patch)."""
+    if width * height <= MFLUX_EDIT_MAX_PIXELS:
+        return None
+    scale = math.sqrt(MFLUX_EDIT_MAX_PIXELS / (width * height))
+    return int(width * scale) // 16 * 16, int(height * scale) // 16 * 16
+
+
+def write_edit_source(source: str, dest_dir: str) -> str:
+    """Write the image mflux should edit: upright and within
+    MFLUX_EDIT_MAX_PIXELS. Return the copy's path.
+
+    mflux turns the image by its EXIF Orientation tag, so sizing from the
+    stored pixels lays phone portraits on a landscape canvas; and it feeds a
+    single-reference FLUX 3 edit the source at up to 4MP whatever
+    --width/--height say, so the cap has to apply to the source itself."""
+    from PIL import Image, ImageOps
+    with Image.open(source) as image:
+        upright = ImageOps.exif_transpose(image)
+        capped = capped_edit_size(*upright.size)
+        if capped:
+            upright = upright.resize(capped, Image.Resampling.LANCZOS)
+        if upright.mode not in ("RGB", "RGBA", "L", "LA", "P"):
+            upright = upright.convert("RGB")
+        copy = str(Path(dest_dir) / "edit_source.png")
+        upright.save(copy)
+    return copy
+
 
 class MfluxEditCommand(NamedTuple):
     binary: str

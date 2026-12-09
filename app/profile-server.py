@@ -1,6 +1,6 @@
 # /// script
 # requires-python = ">=3.12"
-# dependencies = ["flask==3.1.3", "pyyaml==6.0.3", "requests==2.33.1", "mlx-audio[tts]==0.6.10", "mistral-common[audio]==1.13.1", "transformers==5.27.0"]
+# dependencies = ["flask==3.1.3", "pyyaml==6.0.3", "requests==2.33.1", "pillow==13.0.0", "mlx-audio[tts]==0.6.10", "mistral-common[audio]==1.13.1", "transformers==5.27.0"]
 # ///
 """
 Model Profile Server for Super Puppy.
@@ -20,6 +20,7 @@ import re
 import shlex
 import signal
 import subprocess
+import tempfile
 import sys
 import threading
 import time
@@ -81,6 +82,7 @@ from lib.models import (
     is_cohere_transcribe,
     merge_profile_picks as _merge_profile_picks,
     mflux_edit_command as _mflux_edit_command,
+    write_edit_source,
     migrate_profiles,
     mflux_command,
     model_has_vision as _model_has_vision,
@@ -2738,16 +2740,24 @@ def _handle_test_image_edit(body, pick):
     image_path = body.get("image_path", "")
     if not _is_safe_test_path(image_path):
         return jsonify({"error": _PLAYGROUND_PATH_ERROR}), 403
-    prompt = body.get("prompt", "")
+    with tempfile.TemporaryDirectory() as scratch:
+        try:
+            source = write_edit_source(image_path, scratch)
+        except OSError as e:
+            return jsonify({"error": f"image_edit: can't read {image_path} as an image: {e}"})
+        return _edit_image(model, backend, source, body.get("prompt", ""))
+
+
+def _edit_image(model, backend, source, prompt):
     if needs_prompt_upsampling(model):
         try:
-            prompt = _upsample_image_prompt(model, prompt, _read_image_b64(image_path))
+            prompt = _upsample_image_prompt(model, prompt, _read_image_b64(source))
         except (ValueError, requests.RequestException) as e:
             return jsonify({"error": _friendly_error(e, "image_edit: expanding the request")})
     out_path = f"/tmp/playground_edit_{int(time.time())}.png"
     edit = _mflux_edit_command(model)
     cmd = [edit.binary, *edit.extra_args,
-           edit.image_flag, image_path,
+           edit.image_flag, source,
            "--prompt", prompt,
            "--output", out_path]
     if edit.supports_strength:

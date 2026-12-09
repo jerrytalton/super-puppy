@@ -1,6 +1,6 @@
 # /// script
 # requires-python = ">=3.12"
-# dependencies = ["mcp[cli]==1.26.0", "httpx==0.28.1", "sentence-transformers==5.3.0", "torch==2.11.0", "pyyaml==6.0.3", "mlx-audio[tts]==0.6.10", "mistral-common[audio]==1.13.1", "transformers==5.27.0", "mlx-video @ git+https://github.com/Blaizzy/mlx-video.git@9ab4826d20e39286af13a26615c33b403d48be72", "mlx-video-with-audio==0.1.33", "numba>=0.60"]
+# dependencies = ["mcp[cli]==1.26.0", "httpx==0.28.1", "pillow==13.0.0", "sentence-transformers==5.3.0", "torch==2.11.0", "pyyaml==6.0.3", "mlx-audio[tts]==0.6.10", "mistral-common[audio]==1.13.1", "transformers==5.27.0", "mlx-video @ git+https://github.com/Blaizzy/mlx-video.git@9ab4826d20e39286af13a26615c33b403d48be72", "mlx-video-with-audio==0.1.33", "numba>=0.60"]
 # ///
 """
 Local Models MCP Server for Super Puppy.
@@ -17,6 +17,7 @@ import logging
 import os
 import re
 import subprocess
+import tempfile
 import sys
 import threading
 import time
@@ -62,6 +63,7 @@ from lib.models import (
     image_backend_eligible,
     is_cohere_transcribe,
     MFLUX_VERSION,
+    write_edit_source,
     mflux_command,
     mflux_edit_command,
     model_has_vision,
@@ -1429,7 +1431,8 @@ async def local_image_edit(
     Good for recoloring, adding/removing elements, style transfer, etc.
 
     Args:
-        image_path: Absolute path to the input image to edit.
+        image_path: Absolute path to the input image to edit. Images over one
+            megapixel are edited at one megapixel, keeping their aspect ratio.
         prompt: Description of the desired changes (e.g. "make the dog white with a red cape").
         output_path: Where to save the result. Defaults to /tmp/local_edit_<timestamp>.png.
         strength: How much to change the image (0.0 = no change, 1.0 = ignore input). Default 0.8.
@@ -1458,12 +1461,23 @@ async def local_image_edit(
     if err:
         return f"Error: {err}"
 
+    with tempfile.TemporaryDirectory() as scratch:
+        try:
+            source = write_edit_source(image_path, scratch)
+        except OSError as e:
+            return f"Error: can't read {image_path} as an image: {e}"
+        return await _edit_image(selected, backend, source, prompt, output_path,
+                                 strength, steps, seed, expand_prompt)
+
+
+async def _edit_image(selected: str, backend: str, source: str, prompt: str, output_path: str,
+                      strength: float, steps: int | None, seed: int | None, expand_prompt: bool) -> str:
     logging.info("edit image %s: %s", selected, prompt[:60])
 
     async with _ONE_IMAGE_AT_A_TIME:
         caption_note = ""
         if expand_prompt and needs_prompt_upsampling(selected):
-            image_b64 = base64.b64encode(Path(image_path).read_bytes()).decode()
+            image_b64 = base64.b64encode(Path(source).read_bytes()).decode()
             try:
                 prompt, upsampler = await _upsample_image_prompt(selected, prompt, image_b64)
             except (ValueError, RuntimeError) as e:
@@ -1477,7 +1491,7 @@ async def local_image_edit(
             edit = mflux_edit_command(selected)
             cmd = [
                 edit.binary, *edit.extra_args,
-                edit.image_flag, image_path,
+                edit.image_flag, source,
                 "--prompt", prompt,
                 "--output", output_path,
             ]

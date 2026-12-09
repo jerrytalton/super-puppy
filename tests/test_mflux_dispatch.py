@@ -16,6 +16,7 @@ from lib.models import (
     MFLUX_CACHE_LIMIT_GB,
     _MFLUX_DISPATCH,
     _MFLUX_EDIT_DISPATCH,
+    capped_edit_size,
     mflux_command,
     mflux_edit_command,
     mflux_installed_version,
@@ -227,3 +228,16 @@ def test_older_families_are_not_quantized_on_load():
     for model_id in ("black-forest-labs/FLUX.2-klein-4B", "black-forest-labs/FLUX.2-klein-9B"):
         assert "-q" not in mflux_command(model_id)[1]
         assert "-q" not in mflux_edit_command(model_id).extra_args
+
+
+@pytest.mark.parametrize("source,capped", [
+    ((4032, 3024), (1168, 880)),
+    ((8000, 1000), (2896, 352)),
+    ((1024, 1024), None),
+    ((640, 480), None),
+])
+def test_capped_edit_size_keeps_aspect_within_one_megapixel(source, capped):
+    assert capped_edit_size(*source) == capped
+    if capped:
+        assert capped[0] * capped[1] <= 1024 * 1024
+        assert capped[0] % 16 == 0 and capped[1] % 16 == 0

@@ -947,6 +947,26 @@ class TestSpeakOutputFile:
         assert self._speak(out).startswith("Error")
 
 
+def _png(path, size=(64, 64)):
+    from PIL import Image
+    Image.new("RGB", size, "red").save(path)
+
+
+def _phone_jpeg(path, stored_size, orientation):
+    """A JPEG whose EXIF Orientation tag rotates it for display, as phone cameras write them."""
+    from PIL import Image
+    exif = Image.Exif()
+    exif[0x0112] = orientation
+    Image.new("RGB", stored_size, "red").save(path, exif=exif)
+
+
+def _image_mflux_received(cmd):
+    from PIL import Image
+    flag = next(f for f in ("--image-paths", "--image-path") if f in cmd)
+    with Image.open(cmd[cmd.index(flag) + 1]) as image:
+        return image.size
+
+
 class TestImageSteps:
     """mflux 0.24 runs each model at its own schedule when --steps is
     absent (klein 4, FLUX 3 16, Ming 12). A fixed default overrode it:
@@ -969,7 +989,7 @@ class TestImageSteps:
              patch.object(server.subprocess, "run", fake_mflux):
             if tool == "edit":
                 src = tmp_path / "in.png"
-                src.write_bytes(b"PNG")
+                _png(src)
                 result = asyncio.run(server.local_image_edit(
                     image_path=str(src), prompt="make it red", output_path=str(out),
                     expand_prompt=False, **kwargs))
@@ -989,12 +1009,51 @@ class TestImageSteps:
         assert self._run("edit", self.KLEIN, tmp_path, monkeypatch) is None
         assert self._run("edit", self.FLUX3, tmp_path, monkeypatch, steps=8) == 8
 
+    def _edit(self, tmp_path, monkeypatch, write_source):
+        """Run an edit; return the size of the image mflux was handed and its command."""
+        monkeypatch.setattr(server, "_ALLOWED_ROOTS", (*server._ALLOWED_ROOTS, tmp_path.resolve()))
+        received = []
+
+        def fake_mflux(cmd, **kw):
+            received.append((_image_mflux_received(cmd), cmd))
+            Path(cmd[cmd.index("--output") + 1]).write_bytes(b"PNG")
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+        src = write_source(tmp_path)
+        with patch.object(server, "pick_model", return_value=(self.FLUX3, "mflux")), \
+             patch.object(server.subprocess, "run", fake_mflux):
+            result = asyncio.run(server.local_image_edit(
+                image_path=str(src), prompt="make it red", output_path=str(tmp_path / "out.png"),
+                expand_prompt=False))
+        assert not result.startswith("Error"), result
+        return received[-1]
+
+    def test_a_large_photo_is_edited_at_one_megapixel(self, tmp_path, monkeypatch):
+        """A 12MP phone photo took FLUX 3 507s to edit on an M3 Ultra. mflux
+        feeds a single-reference FLUX 3 edit its source at up to 4MP whatever
+        --width/--height say, so the source itself has to arrive at 1MP."""
+        def photo(size):
+            return lambda tmp: (_png(tmp / "photo.png", size), tmp / "photo.png")[1]
+        large, cmd = self._edit(tmp_path, monkeypatch, photo((4032, 3024)))
+        assert large == (1168, 880)
+        assert "--width" not in cmd and "--height" not in cmd
+        assert self._edit(tmp_path, monkeypatch, photo((640, 480)))[0] == (640, 480)
+
+    def test_a_portrait_phone_photo_is_edited_upright(self, tmp_path, monkeypatch):
+        """Phones store portrait photos landscape with an EXIF Orientation
+        tag; mflux rotates by it, so a size read from the stored pixels
+        put portrait photos on a landscape canvas."""
+        def portrait(tmp):
+            _phone_jpeg(tmp / "portrait.jpg", (4032, 3024), orientation=6)
+            return tmp / "portrait.jpg"
+        assert self._edit(tmp_path, monkeypatch, portrait)[0] == (880, 1168)
+
     def test_a_missing_mflux_binary_says_how_to_install_it(self, tmp_path, monkeypatch):
         """A machine whose mflux upgrade failed has FLUX 3 weights but no
         mflux-generate-flux3; a bare errno tells the user nothing."""
         monkeypatch.setattr(server, "_ALLOWED_ROOTS", (*server._ALLOWED_ROOTS, tmp_path.resolve()))
         src = tmp_path / "in.png"
-        src.write_bytes(b"PNG")
+        _png(src)
         missing = FileNotFoundError(2, "No such file or directory", "mflux-generate-flux3")
         with patch.object(server, "pick_model", return_value=(self.FLUX3, "mflux")), \
              patch.object(server.subprocess, "run", side_effect=missing):
@@ -1007,7 +1066,7 @@ class TestImageSteps:
     def test_a_failed_edit_names_the_binary_that_failed(self, tmp_path, monkeypatch):
         monkeypatch.setattr(server, "_ALLOWED_ROOTS", (*server._ALLOWED_ROOTS, tmp_path.resolve()))
         src = tmp_path / "in.png"
-        src.write_bytes(b"PNG")
+        _png(src)
         failed = subprocess.CompletedProcess([], 1, stdout="", stderr="out of memory")
         with patch.object(server, "pick_model", return_value=(self.KLEIN, "mflux")), \
              patch.object(server.subprocess, "run", return_value=failed):
@@ -1037,7 +1096,7 @@ class TestImageCallsRunOneAtATime:
             return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
 
         src = tmp_path / "in.png"
-        src.write_bytes(b"PNG")
+        _png(src)
 
         async def both():
             return await asyncio.gather(
@@ -1093,7 +1152,7 @@ class TestImagePromptUpsampling:
              patch.object(server.httpx, "AsyncClient", FakeUpsampler):
             if tool == "edit":
                 src = tmp_path / "in.png"
-                src.write_bytes(b"source pixels")
+                _png(src)
                 result = asyncio.run(server.local_image_edit(
                     image_path=str(src), prompt="make it blue", output_path=str(out), **kwargs))
             else:
@@ -1113,7 +1172,8 @@ class TestImagePromptUpsampling:
         import base64
         result, posted, sent = self._run("edit", self.FLUX3, tmp_path, monkeypatch)
         assert sent == ["A detailed caption."]
-        assert posted[0][1]["messages"][1]["images"] == [base64.b64encode(b"source pixels").decode()]
+        source = (tmp_path / "in.png").read_bytes()
+        assert posted[0][1]["messages"][1]["images"] == [base64.b64encode(source).decode()]
 
     def test_ming_generates_from_the_rewriters_json(self, tmp_path, monkeypatch):
         caption = {"canvas_settings": {"aspect_ratio": "1:1", "ambient_lighting": "dawn",
