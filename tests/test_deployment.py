@@ -789,6 +789,17 @@ class TestAutoUpdate:
         mock_exit.assert_called_once_with(1)
 
 
+class _ProcessExit(BaseException):
+    """Stands in for os._exit, which would end the test run."""
+
+    def __init__(self, code):
+        self.code = code
+
+
+def _exit_process(code):
+    raise _ProcessExit(code)
+
+
 # ---------------------------------------------------------------------------
 # restart_app
 # ---------------------------------------------------------------------------
@@ -803,15 +814,18 @@ class TestRestartApp:
 
     def _run_restart(self, app_instance, mock_popen_ctx):
         with patch.dict(sys.modules, {"PyObjCTools": MagicMock()}), \
+             patch.object(menubar, "rumps"), \
              patch.object(app_instance, "_stop_mcp_server", create=True), \
              patch("os.unlink"), \
-             mock_popen_ctx as mock_popen:
+             patch("os._exit", side_effect=_exit_process), \
+             mock_popen_ctx as mock_popen, \
+             pytest.raises(_ProcessExit) as exited:
             app_instance.restart_app(None)
-        return mock_popen
+        return mock_popen, exited.value.code
 
     def test_supervised_restart_does_not_spawn_a_second_instance(self, app_instance):
         with patch.dict(os.environ, {"SP_SUPERVISED": "1"}):
-            mock_popen = self._run_restart(
+            mock_popen, _ = self._run_restart(
                 app_instance, patch("app.menubar.subprocess.Popen"))
         mock_popen.assert_not_called()
 
@@ -820,9 +834,19 @@ class TestRestartApp:
         launch its replacement itself."""
         with patch.dict(os.environ):
             os.environ.pop("SP_SUPERVISED", None)
-            mock_popen = self._run_restart(
+            mock_popen, _ = self._run_restart(
                 app_instance, patch("app.menubar.subprocess.Popen"))
         assert mock_popen.called
+
+    def test_restart_ends_the_process(self, app_instance):
+        """applicationShouldTerminate_ refuses every AppKit quit, so a
+        restart that asks rumps to quit leaves the old code running (the
+        stand-in rumps here does nothing, like the refused quit). The
+        process has to exit on its own, non-zero so launchd relaunches it."""
+        with patch.dict(os.environ, {"SP_SUPERVISED": "1"}):
+            _, code = self._run_restart(
+                app_instance, patch("app.menubar.subprocess.Popen"))
+        assert code == 1
 
 
 # ---------------------------------------------------------------------------
@@ -950,12 +974,18 @@ class TestStayDown:
         app_instance.profile_server = None
         app_instance.servers_started = False
         app_instance.mode = "client"
-        with patch.object(menubar, "rumps") as mock_rumps, \
-             patch("os.path.expanduser", return_value=marker):
+        with patch.object(menubar, "rumps"), \
+             patch("os.path.expanduser", return_value=marker), \
+             patch("os._exit", side_effect=_exit_process), \
+             pytest.raises(_ProcessExit) as exited:
             app_instance.quit_app(None)
         assert Path(marker).exists()
         assert Path(marker).read_text() == str(os.getpid())
-        mock_rumps.quit_application.assert_called_once()
+        # Exit 1, not 0: KeepAlive has SuccessfulExit=false, so only a
+        # non-zero exit reruns the wrapper, which consumes stay_down and
+        # stops. On exit 0 the marker would outlive this session and keep
+        # the app down at the next login.
+        assert exited.value.code == 1
 
 
 # ---------------------------------------------------------------------------

@@ -178,17 +178,17 @@ class _NonTerminatingDelegateProxy(NSObject):
 
     def applicationShouldTerminate_(self, sender):
         """Refuse termination. A menu-bar app has no notion of a
-        "normal quit" — any exit is either an intentional auto-update
-        restart (which goes through os._exit(1) and bypasses this
-        delegate entirely) or an accident we want to stop.
+        "normal quit" — any exit is either intentional (auto-update,
+        Tools → Restart and Quit all go through os._exit(1) and bypass
+        this delegate entirely) or an accident we want to stop.
 
         Without this we get clean-exit-0 deaths whenever Cmd-Q is pressed
         while the Profiles / Playground window is key, or when macOS
         sends a quit-all on sleep/logout. NSApp.terminate: then calls
         exit(0) and launchd's SuccessfulExit=false policy treats it as
         success → no restart → SP silently dead. Returning
-        NSTerminateCancel keeps the process alive; a real restart still
-        works because os._exit(1) sidesteps AppKit entirely.
+        NSTerminateCancel keeps the process alive. Never exit through
+        rumps.quit_application: it lands here and is refused.
 
         Returns NSTerminateNow (1) / NSTerminateCancel (0) / NSTerminateLater (2)."""
         _raw_log("delegate: applicationShouldTerminate: called → NSTerminateCancel")
@@ -4370,8 +4370,8 @@ class LocalModelsApp(rumps.App):
         # update exit would be terminal, since nothing supervises it.
         if not is_launchd_supervised():
             relaunch_detached()
-        from PyObjCTools import AppHelper
-        AppHelper.callAfter(rumps.quit_application)
+        logging.info("Exiting for Tools → Restart (os._exit(1))")
+        os._exit(1)
 
     def quit_app(self, _):
         if self.profile_server and self.profile_server.poll() is None:
@@ -4392,7 +4392,10 @@ class LocalModelsApp(rumps.App):
                 f.write(str(os.getpid()))
         except Exception:
             pass
-        rumps.quit_application()
+        # Exit 1: launchd reruns the wrapper only on a non-zero exit, and
+        # the wrapper is what consumes stay_down and stops.
+        logging.info("Exiting for Quit (os._exit(1))")
+        os._exit(1)
 
 
 LOCK_FILE = os.path.expanduser("~/.config/local-models/menubar.lock")
