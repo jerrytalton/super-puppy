@@ -874,9 +874,14 @@ async def chat_mlx(model: str, messages: list[dict],
             # No reasoning parser is configured (mlx-openai-server 1.7.0's
             # qwen3_5 parser drops the answer), so Qwen's reasoning arrives in
             # content, closed by </think>; the template opened it in the prompt.
-            _reasoning, closed, answer = content.rpartition("</think>")
-            if not closed and think and out_of_budget and _mlx_model_thinks_by_default(model):
-                raise _no_answer(model, max_tokens, True)
+            # The first </think> closes it: the answer may quote the tag too.
+            answer = content
+            if think and _mlx_model_thinks_by_default(model):
+                _reasoning, closed, after = content.partition("</think>")
+                if closed:
+                    answer = after
+                elif out_of_budget:
+                    raise _no_answer(model, max_tokens, True)
             answer = answer.strip()
             if not answer:
                 raise _no_answer(model, max_tokens, out_of_budget)

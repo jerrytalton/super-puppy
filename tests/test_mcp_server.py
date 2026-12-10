@@ -365,6 +365,22 @@ class TestNoAnswerIsAnError:
                 "usage": {"completion_tokens": 62}}
         assert _reply(server.chat_mlx, "qwen3.8-uncensored-8bit", body) == "391"
 
+    def test_mlx_answer_mentioning_think_tags_survives_with_thinking_off(self):
+        """With thinking off there is no reasoning to strip; cutting at a
+        literal </think> in the answer returned a fragment of it."""
+        answer = "Use re.sub(r'<think>.*?</think>', '', s, flags=re.S)"
+        body = {"choices": [{"message": {"content": answer}, "finish_reason": "stop"}],
+                "usage": {"completion_tokens": 30}}
+        assert _reply(server.chat_mlx, "qwen3.5-small", body, think=False) == answer
+
+    def test_mlx_answer_mentioning_think_tags_survives_after_reasoning(self):
+        """The reasoning comes first, so only the first </think> closes it."""
+        answer = "Use re.sub(r'<think>.*?</think>', '', s, flags=re.S)"
+        body = {"choices": [{"message": {"content": "strip the tags\n</think>\n\n" + answer},
+                             "finish_reason": "stop"}],
+                "usage": {"completion_tokens": 60}}
+        assert _reply(server.chat_mlx, "qwen3.5-small", body) == answer
+
     def test_mlx_out_of_budget_while_thinking(self):
         """finish_reason says "stop" even at the cap, so the token count
         is the only signal."""
