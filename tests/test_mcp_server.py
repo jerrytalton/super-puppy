@@ -1401,6 +1401,27 @@ class TestImageSteps:
             assert f"{binary} is not installed" in result, result
             assert f"mflux=={server.MFLUX_VERSION}" in result, result
 
+    def test_a_named_model_without_its_binary_fails_before_upsampling(self, tmp_path, monkeypatch):
+        """An explicit model skips the pickers' binary gate; it ran the 18GB
+        upsampler and only then failed on the missing mflux tool."""
+        monkeypatch.setattr(server, "_ALLOWED_ROOTS", (*server._ALLOWED_ROOTS, tmp_path.resolve()))
+        monkeypatch.setenv("PATH", str(tmp_path))
+        src = tmp_path / "in.png"
+        _png(src)
+        upsampled = []
+
+        async def fake_upsampler(*args):
+            upsampled.append(args)
+            return "A detailed caption.", "qwen3.8:27b"
+
+        with patch.object(server, "pick_model", return_value=(self.FLUX3, "mflux")), \
+             patch.object(server, "_upsample_image_prompt", fake_upsampler):
+            results = [asyncio.run(server.local_image(prompt="a fox", model=self.FLUX3)),
+                       asyncio.run(server.local_image_edit(image_path=str(src), prompt="red", model=self.FLUX3))]
+        for result, binary in zip(results, ("mflux-generate-flux3", "mflux-generate-flux3-edit")):
+            assert f"{binary} is not installed" in result, result
+        assert upsampled == []
+
     def test_a_missing_mflux_binary_says_how_to_install_it(self, tmp_path, monkeypatch):
         """A machine whose mflux upgrade failed has FLUX 3 weights but no
         mflux-generate-flux3; a bare errno tells the user nothing."""

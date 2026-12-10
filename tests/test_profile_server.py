@@ -69,6 +69,10 @@ def profiles_dir(tmp_path):
         yield tmp_path
 
 
+def _active_profile(**tasks):
+    return {"version": 999, "active": "p", "profiles": {"p": {"tasks": tasks}}}
+
+
 FAKE_MODELS = {
     "qwen3:8b": {
         "name": "qwen3:8b", "backend": "ollama",
@@ -1200,13 +1204,36 @@ class TestRoutes:
         assert calls[0]["ref_audio"] == "/tmp/ref.wav"
 
     def test_api_test_speak_clip_for_a_named_model_that_cannot_clone_is_an_error(self, client):
+        """Named: the user picked Voxtral over the profile's Drama 3."""
+        from lib.models import DRAMA3_TTS_REPO
         voxtral = "mlx-community/Voxtral-4B-TTS-2603-mlx-bf16"
         calls = []
-        with patch.object(ps, "_is_safe_test_path", return_value=True):
+        with patch.object(ps, "_is_safe_test_path", return_value=True), \
+             patch.object(ps, "load_profiles", return_value=_active_profile(tts=DRAMA3_TTS_REPO)):
             resp = self._speak_with(client, voxtral, lambda **kw: calls.append(kw),
                                     ref_audio="/tmp/ref.wav", model=voxtral)
         assert "clone" in resp.get_json()["error"], resp.get_json()
         assert calls == []
+
+    def test_api_test_speak_clip_from_the_ui_clones_like_local_speak(self, client):
+        """The UI sends the profile's pick as `model` on every request, so
+        on 32/64GB a clip errored ("Voxtral can't clone") where local_speak
+        cloned with Chatterbox."""
+        voxtral = "mlx-community/Voxtral-4B-TTS-2603-mlx-bf16"
+        calls = []
+
+        def fake_generate_audio(**kwargs):
+            calls.append(kwargs)
+            Path(kwargs["output_path"], f"{kwargs['file_prefix']}.wav").write_bytes(b"RIFF")
+            return True
+
+        with patch.object(ps, "_is_safe_test_path", return_value=True), \
+             patch.object(ps, "load_profiles", return_value=_active_profile(tts=voxtral)):
+            resp = self._speak_with(client, voxtral, fake_generate_audio,
+                                    ref_audio="/tmp/ref.wav", model=voxtral)
+        assert "audio_path" in resp.get_json(), resp.get_json()
+        Path(resp.get_json()["audio_path"]).unlink()
+        assert "chatterbox" in calls[0]["model"]
 
     def _speak_with(self, client, model_id, fake_generate_audio, **body):
         import sys
@@ -1276,7 +1303,7 @@ class TestRoutes:
             audio_path.unlink()
 
     def _run_image_tool(self, client, tmp_path, tool, image_model, caption="A detailed caption.",
-                        source_size=(64, 64), exif_orientation=None, **body):
+                        source_size=(64, 64), exif_orientation=None, prefs=None, **body):
         models = {**FAKE_MODELS, image_model: {**FAKE_MODELS["black-forest-labs/FLUX.2-klein-4B"],
                                                "name": image_model}}
         commands = []
@@ -1300,7 +1327,7 @@ class TestRoutes:
         self.received = received
         with patch.object(ps, "get_all_models", return_value=models), \
              patch.object(ps, "load_default_prefs",
-                          return_value={tool: [image_model], "vision": ["qwen3-vl:32b"]}), \
+                          return_value=prefs or {tool: [image_model], "vision": ["qwen3-vl:32b"]}), \
              patch.object(ps, "_is_safe_test_path", return_value=True), \
              patch.object(ps.subprocess, "run", fake_mflux), \
              patch("requests.post") as upsampler:
@@ -1346,6 +1373,37 @@ class TestRoutes:
                           return_value={"image_gen": [flux3, klein], "image_edit": [flux3, klein]}):
             assert ps._pick_model_for_task("image_gen")[0] == klein
             assert ps._pick_model_for_task("image_edit")[0] == klein
+
+    def test_api_test_image_requests_from_the_ui_fall_back_like_the_mcp(self, client, tmp_path, monkeypatch):
+        """The UI sends the profile's pick as `model`, and an explicit model
+        skipped the binary check: after a failed mflux upgrade the
+        Playground ran the 18GB upsampler for FLUX 3 and then failed, where
+        local_image fell back to klein."""
+        bin_dir = tmp_path / "bin"
+        bin_dir.mkdir()
+        for name in ("mflux-generate-flux2", "mflux-generate-flux2-edit"):
+            (bin_dir / name).write_text("#!/bin/sh\n")
+            (bin_dir / name).chmod(0o755)
+        monkeypatch.setenv("PATH", str(bin_dir))
+        flux3, klein = "black-forest-labs/flux-3-image-klein", "black-forest-labs/FLUX.2-klein-4B"
+        prefs = {"image_gen": [flux3, klein], "image_edit": [flux3, klein], "vision": ["qwen3-vl:32b"]}
+        for tool in ("image_gen", "image_edit"):
+            with patch.object(ps, "load_profiles", return_value=_active_profile(**{tool: flux3})):
+                data, commands, upsampler = self._run_image_tool(
+                    client, tmp_path, tool, flux3, prefs=prefs, model=flux3)
+            assert "error" not in data, data
+            assert commands[-1][0].startswith("mflux-generate-flux2"), commands[-1]
+
+    def test_api_test_a_named_image_model_without_its_binary_fails_before_upsampling(
+            self, client, tmp_path, monkeypatch):
+        bin_dir = tmp_path / "bin"
+        bin_dir.mkdir()
+        monkeypatch.setenv("PATH", str(bin_dir))
+        flux3, klein = "black-forest-labs/flux-3-image-klein", "black-forest-labs/FLUX.2-klein-4B"
+        with patch.object(ps, "load_profiles", return_value=_active_profile(image_gen=klein)):
+            data, commands, upsampler = self._run_image_tool(client, tmp_path, "image_gen", flux3, model=flux3)
+        assert "mflux-generate-flux3 is not installed" in data["error"], data
+        assert commands == [] and not upsampler.called
 
     def test_api_test_with_no_mflux_says_to_install_it(self, client, tmp_path, monkeypatch):
         monkeypatch.setenv("PATH", str(tmp_path))

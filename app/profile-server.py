@@ -81,6 +81,8 @@ from lib.models import (
     ds4_live_context,
     hf_model_backend,
     image_candidate_eligible,
+    mflux_binary,
+    mflux_installed,
     uninstalled_mflux_binary,
     is_cohere_transcribe,
     merge_profile_picks as _merge_profile_picks,
@@ -2966,7 +2968,7 @@ def _handle_test_speak(body, pick):
         return jsonify({"error": _PLAYGROUND_PATH_ERROR}), 403
     if ref_audio:
         try:
-            model = tts_model_for_reference_clip(model, named_by_caller=model == body.get("model"))
+            model = tts_model_for_reference_clip(model, named_by_caller=model == _explicit_model(body, "tts"))
         except ValueError as e:
             return jsonify({"error": f"speak: {e}"})
     ref_text = None
@@ -3092,6 +3094,29 @@ _TEST_HANDLERS = {
 _MEDIA_JOB_TOOLS = {"image_edit", "image_gen", "video"}
 
 
+def _explicit_model(body, task):
+    """The model the caller named for this task, if any. The Playground UI
+    sends the active profile's pick as `model` on every request; treating
+    that as a choice skipped the fallbacks local_* tools get when no model
+    is named (Chatterbox for a clip on Voxtral, klein when FLUX 3's mflux
+    binary is missing)."""
+    model = body.get("model")
+    profiles = load_profiles()
+    profile_pick = (profiles["profiles"].get(profiles.get("active")) or {}).get("tasks", {}).get(task)
+    return model if model and model != profile_pick else None
+
+
+def _missing_mflux_message(binary):
+    return (f"{binary} is not installed, or this mflux predates it. Install with: "
+            f"uv tool install --python 3.12 mflux=={MFLUX_VERSION}")
+
+
+def _require_mflux_binary(task, model):
+    # Before the upsampler: it loads 18GB, then mflux would fail anyway.
+    if task in ("image_gen", "image_edit") and not mflux_installed(mflux_binary(task, model)):
+        raise ValueError(_missing_mflux_message(mflux_binary(task, model)))
+
+
 @app.route("/api/test", methods=["POST"])
 def api_test():
     proxied = _proxy_to_desktop("/api/test")
@@ -3103,13 +3128,14 @@ def api_test():
     if handler is None:
         return jsonify({"error": f"Unknown tool: {tool}"}), 400
 
-    override = body.get("model")
     override_warning = []
 
     def pick(task, language=None):
+        override = _explicit_model(body, task)
         if override:
             models = get_all_models()
             if override in models:
+                _require_mflux_binary(task, override)
                 return override, models[override]["backend"]
             # Download-on-demand HF backends: accept an HF path only if it's
             # already in the local cache OR appears in some profile's task
@@ -3120,6 +3146,7 @@ def api_test():
             if ("/" in override
                     and task in _HF_TASK_BACKENDS
                     and _hf_model_is_known(override)):
+                _require_mflux_binary(task, override)
                 return override, _HF_TASK_BACKENDS[task]
             override_warning.append(f"Model '{override}' not found in available models — fell back to profile default for '{task}'")
         model, backend, stale_warning = _pick_model_for_task(task, language)
@@ -3129,8 +3156,7 @@ def api_test():
             candidates = ([override] if override else []) + load_default_prefs().get(task, [])
             binary = uninstalled_mflux_binary(task, candidates)
             if binary:
-                raise ValueError(f"{binary} is not installed, or this mflux predates it. Install with: "
-                                 f"uv tool install --python 3.12 mflux=={MFLUX_VERSION}")
+                raise ValueError(_missing_mflux_message(binary))
         if not model:
             raise ValueError(f"No model available for task '{task}' — check that Ollama/MLX are running and models are loaded")
         return model, backend

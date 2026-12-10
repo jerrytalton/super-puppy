@@ -66,6 +66,8 @@ from lib.models import (
     ds4_live_context,
     hf_model_backend,
     image_candidate_eligible,
+    mflux_binary,
+    mflux_installed,
     uninstalled_mflux_binary,
     is_cohere_transcribe,
     MFLUX_VERSION,
@@ -1395,6 +1397,9 @@ async def local_image(
         if binary:
             return _missing_mflux_error(binary)
         return "Error: no image generation model available. Need flux2 or similar."
+    if not mflux_installed(mflux_binary("image_gen", selected)):
+        # Before the upsampler: it loads 18GB, then mflux would fail anyway.
+        return _missing_mflux_error(mflux_binary("image_gen", selected))
 
     if not output_path:
         import time as _time
@@ -1506,6 +1511,9 @@ async def local_image_edit(
         if binary:
             return _missing_mflux_error(binary)
         return "Error: no image editing model available."
+    if not mflux_installed(mflux_binary("image_edit", selected)):
+        # Before the upsampler: it loads 18GB, then mflux would fail anyway.
+        return _missing_mflux_error(mflux_binary("image_edit", selected))
 
     err = _validate_path(image_path, allowed_exts=_IMAGE_EXTS)
     if err:
