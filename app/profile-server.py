@@ -64,6 +64,7 @@ from lib.models import (
     LLM_BACKENDS,
     MFLUX_VERSION,
     ollama_sampling,
+    ollama_total_params_b,
     MCP_PREFS_FILE,
     MLX_SERVER_CONFIG,
     local_model_dir_complete,
@@ -1045,15 +1046,6 @@ def _fetch_remote_models():
         return None
 
 
-def _parse_ollama_param_size(parameter_size):
-    try:
-        if parameter_size.upper().endswith("M"):
-            return float(parameter_size[:-1]) / 1000
-        return float(parameter_size.rstrip("B"))
-    except (ValueError, AttributeError):
-        return 0.0
-
-
 def _fetch_ollama_models():
     """Enumerate Ollama models via /api/tags and /api/show, then overlay
     per-model loaded state (VRAM, expires_at) from /api/ps."""
@@ -1063,10 +1055,10 @@ def _fetch_ollama_models():
         name = m["name"]
         details = m.get("details", {})
         disk_bytes = m.get("size", 0)
-        total_b = _parse_ollama_param_size(details.get("parameter_size", "0"))
 
         show = ollama_post("/api/show", {"name": name}, timeout=5) or {}
         mi = show.get("model_info", {})
+        total_b = ollama_total_params_b(mi, details.get("parameter_size"))
         family = show.get("details", {}).get("family", details.get("family", ""))
         ctx = 0
         for k, v in mi.items():
@@ -1077,8 +1069,6 @@ def _fetch_ollama_models():
             name, ollama_model_info=mi,
             ollama_projector_info=show.get("projector_info"))
 
-        if not total_b and disk_bytes:
-            total_b = disk_bytes / 2e9  # ~0.5 bytes per param at 4-bit
         active_b = compute_active_params(name, total_b, mi, family) if total_b else 0
 
         models[name] = {

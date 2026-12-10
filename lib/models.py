@@ -1185,6 +1185,23 @@ def profile_mlx_subfolder_models(profile: dict) -> set[str]:
 _AXB_PATTERN = re.compile(r"[_-]A(\d+(?:\.\d+)?)B", re.IGNORECASE)
 
 
+def ollama_total_params_b(model_info: dict, parameter_size: str | None) -> float:
+    """Billions of parameters in an Ollama tag: /api/show's exact count when
+    it has one, else /api/tags' label ("27.3B", "334M"), else 0 (unknown).
+    /api/tags leaves the label empty for safetensors (MLX-engine) tags such
+    as qwen3.8:27b-mlx."""
+    exact = model_info.get("general.parameter_count")
+    if exact:
+        return exact / 1e9
+    label = (parameter_size or "").strip().upper()
+    try:
+        if label.endswith("M"):
+            return float(label[:-1]) / 1000
+        return float(label.rstrip("B"))
+    except ValueError:
+        return 0.0
+
+
 def active_params_b(
     model_name: str,
     total_b: float,

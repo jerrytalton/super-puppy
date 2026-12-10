@@ -61,6 +61,7 @@ from lib.models import (
     MLX_SERVER_CONFIG,
     NETWORK_CONF,
     active_params_b,
+    ollama_total_params_b,
     cohere_language,
     ds4_installed,
     ds4_live_context,
@@ -448,12 +449,7 @@ async def discover_models():
                 if cache_key in _ollama_show_cache:
                     return name, dict(_ollama_show_cache[cache_key])
                 details = m.get("details", {})
-                total_b = 0.0
-                try:
-                    total_b = float(details.get("parameter_size", "0").rstrip("B"))
-                except (ValueError, AttributeError):
-                    pass
-
+                mi = {}
                 ctx, has_vision = 0, False
                 expert_count, expert_used = None, None
                 family = ""
@@ -485,6 +481,7 @@ async def discover_models():
                     shown = show.status_code == 200
                 except Exception:
                     pass
+                total_b = ollama_total_params_b(mi, details.get("parameter_size"))
 
                 ab = active_params_b(
                     name, total_b, family,

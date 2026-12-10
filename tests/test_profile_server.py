@@ -389,6 +389,25 @@ class TestRemoteFetchAuth:
         assert called, "Local mode should still scan local HF cache."
 
 
+class TestOllamaParameterCounts:
+    def test_tag_without_a_size_label_uses_the_exact_count(self):
+        """/api/tags leaves parameter_size empty for Ollama's safetensors
+        (MLX-engine) tags. The Playground then guessed from the file size at
+        2 bytes a parameter, putting qwen3.8:27b-mlx at 9.1B: under the
+        reasoning floor, the task the 64GB and 128GB profiles give it."""
+        tags = {"models": [{"name": "qwen3.8:27b-mlx", "size": 18_200_000_000,
+                            "details": {"parameter_size": "", "quantization_level": "nvfp4"}}]}
+        show = {"model_info": {"general.parameter_count": 27_781_081_984,
+                               "qwen3_5.context_length": 262144},
+                "details": {"family": "qwen3_5"}}
+        with patch.object(ps, "ollama_get",
+                          side_effect=lambda path, **kw: tags if path == "/api/tags" else {}), \
+             patch.object(ps, "ollama_post", return_value=show):
+            info = ps._fetch_ollama_models()["qwen3.8:27b-mlx"]
+        assert info["total_params_b"] == 27.8
+        assert "reasoning" in ps.get_eligible_tasks("qwen3.8:27b-mlx", info)
+
+
 class TestRequestsErrorDetail:
     def test_http_error_model_not_found(self):
         resp = MagicMock()

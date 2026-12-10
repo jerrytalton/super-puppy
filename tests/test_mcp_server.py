@@ -1978,6 +1978,8 @@ class _FakeBackends:
         self.show_fails = set()
         self.show_status = {}  # name -> HTTP status for /api/show
         self.show_calls = []
+        self.size_labels = {}  # name -> /api/tags parameter_size (default "8B")
+        self.parameter_counts = {}  # name -> /api/show general.parameter_count
 
     def client_class(self):
         backends = self
@@ -2006,7 +2008,7 @@ class _FakeBackends:
                 if url == f"{server.OLLAMA_URL}/api/tags":
                     return _Resp({"models": [
                         {"name": name, "digest": digest,
-                         "details": {"parameter_size": "8B"}}
+                         "details": {"parameter_size": backends.size_labels.get(name, "8B")}}
                         for name, digest in backends.ollama_tags]})
                 if url.startswith(server.DS4_URL) and backends.ds4_up:
                     return _Resp({"data": [{"id": "glm-5.2"}]})
@@ -2019,8 +2021,10 @@ class _FakeBackends:
                 status = backends.show_status.get(json["name"], 200)
                 if status != 200:
                     return _Resp({"error": "model not found"}, status)
-                return _Resp({"model_info": {"llama.context_length": 8192},
-                              "details": {"family": "llama"}})
+                model_info = {"llama.context_length": 8192}
+                if json["name"] in backends.parameter_counts:
+                    model_info["general.parameter_count"] = backends.parameter_counts[json["name"]]
+                return _Resp({"model_info": model_info, "details": {"family": "llama"}})
 
         return _Client
 
@@ -2100,6 +2104,16 @@ class TestModelRefresh:
 
         asyncio.run(run_until_refreshed())
         assert server._resolve_model("glm-5.2") == ("glm-5.2", "ds4")
+
+    def test_tag_without_a_size_label_uses_the_exact_count(self, fake_backends):
+        """/api/tags leaves parameter_size empty for Ollama's safetensors
+        (MLX-engine) tags, so qwen3.8:27b-mlx, the code pick, was listed as
+        0B and ranked last among fallbacks."""
+        fake_backends.ollama_tags = [("qwen3.8:27b-mlx", "sha-a")]
+        fake_backends.size_labels = {"qwen3.8:27b-mlx": ""}
+        fake_backends.parameter_counts = {"qwen3.8:27b-mlx": 27_781_081_984}
+        models = asyncio.run(server.discover_models())
+        assert models["qwen3.8:27b-mlx"]["total_params_b"] == 28
 
     def test_unchanged_ollama_tags_are_not_shown_again(self, fake_backends):
         """Ollama logs every /api/show. Re-showing every installed tag on
