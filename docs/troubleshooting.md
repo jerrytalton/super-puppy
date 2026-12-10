@@ -297,6 +297,11 @@ then; ds4: as above). Raise `max_tokens`, or turn thinking off for that
 task in Model Profiles. A reply with no answer for any other reason is
 also an error ("returned no answer"), never an empty string.
 
+An answer that started but hit the cap ends with "[Cut off at the N-token
+limit: this answer is incomplete.]". Pass a larger `max_tokens`
+(`local_generate`, `local_review`, `local_candidates` and
+`local_summarize` take one).
+
 ### glm-5.2 is missing from model lists
 
 glm-5.2 appears in discovery only while ds4 answers on `:8002` (same

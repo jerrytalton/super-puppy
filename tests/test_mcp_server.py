@@ -393,7 +393,7 @@ class TestNoAnswerIsAnError:
     def test_mlx_truncated_answer_from_a_model_that_does_not_think(self):
         body = {"choices": [{"message": {"content": "Once upon a time"}, "finish_reason": "stop"}],
                 "usage": {"completion_tokens": 4096}}
-        assert _reply(server.chat_mlx, "llama-3b", body) == "Once upon a time"
+        assert _reply(server.chat_mlx, "llama-3b", body) == f"Once upon a time\n\n{TestCutOffAnswersAreMarked.CUT_OFF}"
 
     def test_mlx_without_thinking(self):
         body = {"choices": [{"message": {"content": "391"}, "finish_reason": "stop"}],
@@ -414,10 +414,56 @@ class TestNoAnswerIsAnError:
         with pytest.raises(RuntimeError, match="no answer"):
             _reply(server.chat_ds4, "glm-5.2", body)
 
-    def test_ds4_answer_cut_short_after_thinking_is_returned(self):
+
+
+class TestCutOffAnswersAreMarked:
+    """An answer that hit the token cap after the thinking finished is
+    returned, but a half-written function returned as if complete is a
+    wrong answer that looks like a right one."""
+
+    CUT_OFF = "[Cut off at the 4096-token limit: this answer is incomplete.]"
+
+    def test_ollama(self):
+        body = {"message": {"content": "def parse(s):\n    return", "thinking": "plan"},
+                "done_reason": "length"}
+        assert _reply(server.chat_ollama, "qwen3.8:27b", body) == f"def parse(s):\n    return\n\n{self.CUT_OFF}"
+
+    def test_mlx(self):
+        body = {"choices": [{"message": {"content": "plan\n</think>\n\ndef parse(s):"},
+                             "finish_reason": "stop"}],
+                "usage": {"completion_tokens": 4096}}
+        assert _reply(server.chat_mlx, "qwen3.8-uncensored-8bit", body) == f"def parse(s):\n\n{self.CUT_OFF}"
+
+    def test_ds4(self):
         body = {"choices": [{"message": {"content": "The first part of", "reasoning_content": "plan"},
                              "finish_reason": "length"}]}
-        assert _reply(server.chat_ds4, "glm-5.2", body) == "The first part of"
+        assert _reply(server.chat_ds4, "glm-5.2", body) == f"The first part of\n\n{self.CUT_OFF}"
+
+
+class TestSecondOpinionBudget:
+    """local_review and local_candidates ran at 4096 tokens with thinking
+    on, where Qwen3.8-27B ran out on 15 of 40 medium LiveCodeBench
+    prompts, and the error's advice, "Raise max_tokens", named a
+    parameter neither tool had."""
+
+    def _budget(self, call):
+        captured = {}
+        body = {"message": {"content": "Looks fine."}, "done_reason": "stop"}
+        with patch.object(server, "pick_model", lambda task, override=None: ("qwen3.8:27b", "ollama")), \
+             patch.object(server, "_models", {"qwen3.8:27b": {"backend": "ollama"}}), \
+             patch.object(server.httpx, "AsyncClient", _fake_async_client(json.dumps(body), captured)):
+            result = asyncio.run(call())
+        assert "Looks fine." in result, result
+        return captured["body"]["options"]["num_predict"]
+
+    def test_review(self):
+        assert self._budget(lambda: server.local_review(code="def f(): pass")) == 8192
+        assert self._budget(lambda: server.local_review(code="def f(): pass", max_tokens=16384)) == 16384
+
+    def test_candidates(self):
+        assert self._budget(lambda: server.local_candidates("which?", models=["qwen3.8:27b"])) == 8192
+        assert self._budget(lambda: server.local_candidates(
+            "which?", models=["qwen3.8:27b"], max_tokens=16384)) == 16384
 
 
 class TestChatDs4:

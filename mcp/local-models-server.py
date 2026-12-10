@@ -828,6 +828,12 @@ def _no_answer(model: str, max_tokens: int, out_of_budget: bool) -> RuntimeError
     return RuntimeError(f"{model} returned no answer.")
 
 
+def _marked_if_cut_off(answer: str, max_tokens: int, out_of_budget: bool) -> str:
+    if out_of_budget:
+        return f"{answer}\n\n[Cut off at the {max_tokens}-token limit: this answer is incomplete.]"
+    return answer
+
+
 def _mlx_model_thinks_by_default(model: str) -> bool:
     # Qwen3.x chat templates open <think> in the prompt; other MLX models don't think.
     return "qwen3" in model.lower()
@@ -845,9 +851,10 @@ async def chat_ollama(model: str, messages: list[dict],
             resp.raise_for_status()
             data = resp.json()
             answer = data["message"]["content"]
+            out_of_budget = data.get("done_reason") == "length"
             if not answer.strip():
-                raise _no_answer(model, max_tokens, data.get("done_reason") == "length")
-            return answer
+                raise _no_answer(model, max_tokens, out_of_budget)
+            return _marked_if_cut_off(answer, max_tokens, out_of_budget)
     except httpx.HTTPStatusError as e:
         raise RuntimeError(_http_error_detail(e, f"Ollama chat ({model})")) from e
     except httpx.ConnectError:
@@ -887,7 +894,7 @@ async def chat_mlx(model: str, messages: list[dict],
             answer = answer.strip()
             if not answer:
                 raise _no_answer(model, max_tokens, out_of_budget)
-            return answer
+            return _marked_if_cut_off(answer, max_tokens, out_of_budget)
     except httpx.HTTPStatusError as e:
         raise RuntimeError(_http_error_detail(e, f"MLX chat ({model})")) from e
     except httpx.ConnectError:
@@ -929,7 +936,7 @@ async def chat_ds4(model: str, messages: list[dict],
                 raise _no_answer(model, max_tokens, True)
             if not answer.strip():
                 raise _no_answer(model, max_tokens, out_of_budget)
-            return answer
+            return _marked_if_cut_off(answer, max_tokens, out_of_budget)
     except httpx.HTTPStatusError as e:
         raise RuntimeError(_http_error_detail(e, f"ds4 chat ({model})")) from e
     except httpx.ConnectError:
@@ -1100,6 +1107,7 @@ async def local_review(
     file_paths: list[str] | None = None,
     focus: str | None = None,
     model: str | None = None,
+    max_tokens: int = 8192,
 ) -> str:
     """Get a second opinion on code from a local model.
 
@@ -1112,6 +1120,7 @@ async def local_review(
         file_paths: Absolute paths to files to review (alternative to code).
         focus: Optional focus area: "security", "performance", "correctness", "style".
         model: Optional model name override.
+        max_tokens: Maximum tokens to generate, thinking included (default 8192).
     """
     model_name, backend = pick_model("reasoning", model)
 
@@ -1144,7 +1153,7 @@ async def local_review(
          "content": f"Review this code:\n\n{review_content}"},
     ]
 
-    result = await chat(model_name, backend, messages, 4096,
+    result = await chat(model_name, backend, messages, max_tokens,
                         think=thinking_enabled("reasoning"))
     return f"[{model_name} via {backend}]\n\n{result}"
 
@@ -1924,6 +1933,7 @@ async def local_candidates(
     models: list[str] | None = None,
     system_prompt: str | None = None,
     max_models: int = 3,
+    max_tokens: int = 8192,
 ) -> str:
     """Run the same prompt against multiple local models in parallel.
 
@@ -1935,6 +1945,7 @@ async def local_candidates(
         models: Optional list of specific model names. Defaults to a diverse set.
         system_prompt: Optional system prompt applied to all models.
         max_models: Maximum number of models to query (default 3).
+        max_tokens: Maximum tokens each model generates, thinking included (default 8192).
     """
     if models:
         selected = [(m, _models[m]["backend"]) for m in models if m in _models]
@@ -1955,7 +1966,7 @@ async def local_candidates(
 
     async def query_one(model_name: str, backend: str) -> str:
         try:
-            result = await chat(model_name, backend, messages, 4096,
+            result = await chat(model_name, backend, messages, max_tokens,
                                 think=thinking_enabled("reasoning"))
             return f"### {model_name} [{backend}]\n\n{result}"
         except Exception as e:
