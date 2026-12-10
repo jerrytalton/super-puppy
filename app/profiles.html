@@ -477,7 +477,9 @@ async function pollPulls() {
     }
     renderPulls(pulls);
     const anyActive = pulls.some(p => p.status === 'running');
-    if (_pullsLastAnyActive && !anyActive && !_pendingAction.size) {
+    // A download of something already on disk can finish before the first poll sees it running.
+    const anyJustFinished = pulls.some(p => p.status === 'success' && !_dismissedLocal.has(p.name));
+    if ((_pullsLastAnyActive || anyJustFinished) && !anyActive && !_pendingAction.size) {
       refreshModels();
     }
     _pullsLastAnyActive = anyActive;
