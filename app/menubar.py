@@ -634,6 +634,7 @@ from lib.models import (
     profile_mlx_subfolder_models,
     set_network_conf_value,
     MFLUX_VERSION, mflux_installed_version, hf_download_args, HF_GATED_REPOS,
+    LICENSE_NOTICES_FILE,
 )
 MCP_PREFS_FILE = str(_MCP_PREFS_PATH)
 
@@ -2003,7 +2004,12 @@ class LocalModelsApp(rumps.App):
         due = ollama_due + hf_due + mlx_due
         if not due:
             return
-        announce = [m for m in due if m not in self._autopull_start_notified]
+        # Kept on disk: each auto-update restarts the app, and a repo whose
+        # license this Mac's HF login hasn't accepted fails every hour.
+        license_notices = (set(json.loads(LICENSE_NOTICES_FILE.read_text()))
+                           if LICENSE_NOTICES_FILE.exists() else set())
+        announce = [m for m in due if m not in self._autopull_start_notified
+                    and m not in license_notices]
         if announce:
             self._autopull_start_notified.update(announce)
             rumps.notification(
@@ -2063,16 +2069,21 @@ class LocalModelsApp(rumps.App):
         if pulled:
             rumps.notification("Super Puppy", "Models ready",
                                ", ".join(pulled))
-        new_failures = [m for m in failed
-                        if m not in self._autopull_fail_notified]
-        self._autopull_fail_notified.update(new_failures)
-        for repo in (m for m in new_failures if m in HF_GATED_REPOS):
+        unlicensed = [m for m in failed
+                      if m in HF_GATED_REPOS and m not in license_notices]
+        licensed = license_notices.intersection(pulled)
+        if unlicensed or licensed:
+            LICENSE_NOTICES_FILE.write_text(json.dumps(
+                sorted((license_notices | set(unlicensed)) - licensed)))
+        for repo in unlicensed:
             rumps.notification(
                 "Super Puppy", "Accept a model license",
-                f"{repo} is gated. Accept its license at "
-                f"https://huggingface.co/{repo} with this Mac's HuggingFace "
-                "login; until then its fallback model is used.")
-        other_failures = [m for m in new_failures if m not in HF_GATED_REPOS]
+                f"{repo} is gated: log this Mac in to HuggingFace (hf auth "
+                f"login) and accept its license at https://huggingface.co/{repo}. "
+                "Until then its fallback model is used. This notice won't repeat.")
+        other_failures = [m for m in failed if m not in HF_GATED_REPOS
+                          and m not in self._autopull_fail_notified]
+        self._autopull_fail_notified.update(other_failures)
         if other_failures:
             rumps.notification(
                 "Super Puppy", "Model download failed",

@@ -23,6 +23,8 @@ PROFILES_FILE = CONFIG_DIR / "profiles.json"
 MCP_PREFS_FILE = CONFIG_DIR / "mcp_preferences.json"
 MODEL_PREFS_FILE = CONFIG_DIR / "model_preferences.json"
 NETWORK_CONF = CONFIG_DIR / "network.conf"
+# Gated repos whose "Accept a model license" notice this Mac has shown.
+LICENSE_NOTICES_FILE = CONFIG_DIR / "license_notices.json"
 ACTIVITY_DB = Path(os.environ["SP_ACTIVITY_DB"]).expanduser() if os.environ.get("SP_ACTIVITY_DB") else CONFIG_DIR / "activity.db"
 MLX_SERVER_CONFIG = Path("~/.config/mlx-server/config.yaml").expanduser()
 CLAUDE_CONFIG_FILE = Path("~/.claude.json").expanduser()

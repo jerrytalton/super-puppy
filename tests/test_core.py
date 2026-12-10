@@ -2151,22 +2151,54 @@ def test_autopull_downloads_flux3_scoped():
                       ["--include", "text_encoder/*", "--include", "transformer/*", "--include", "vae/*"])]
 
 
-def test_a_failed_gated_download_says_where_to_accept_the_license():
-    """A 401 on FLUX 3 isn't fixed by retrying hourly: the machine's HF
-    login has to accept the license. A generic "download failed" leaves the
-    tier on its fallback indefinitely with nobody told why."""
+def _gated_flux3_run(app, downloads):
+    """One worker pass with FLUX 3 not on disk; return the notices sent."""
     flux3 = "black-forest-labs/flux-3-image-klein"
-    app = _version_check_app(0, {"image_gen": flux3, "image_edit": "black-forest-labs/FLUX.2-klein-4B"})
     with patch.object(menubar, "load_profiles", return_value=app._profiles), \
          patch.object(menubar, "get_ollama_models", return_value=[]), \
          patch.object(menubar, "profile_mlx_subfolder_models", return_value=set()), \
          patch.object(menubar, "hf_repo_cached", side_effect=lambda repo: repo != flux3), \
          patch.object(menubar.LocalModelsApp, "_autopull_hf",
-                      lambda self, repo, extra_args=(), verify=None: False), \
+                      lambda self, repo, extra_args=(), verify=None: downloads), \
          patch.object(menubar.rumps, "notification") as notify:
         app._autopull_worker()
-    messages = [c.args[2] for c in notify.call_args_list]
-    assert any(f"https://huggingface.co/{flux3}" in m for m in messages), messages
+    return [c.args[1:] for c in notify.call_args_list]
+
+
+@pytest.fixture
+def fresh_license_notices(tmp_path, monkeypatch):
+    monkeypatch.setattr(menubar, "LICENSE_NOTICES_FILE", tmp_path / "license_notices.json")
+
+
+def _flux3_app():
+    return _version_check_app(0, {"image_gen": "black-forest-labs/flux-3-image-klein",
+                                  "image_edit": "black-forest-labs/FLUX.2-klein-4B"})
+
+
+def test_a_failed_gated_download_says_where_to_accept_the_license(fresh_license_notices):
+    """A 401 on FLUX 3 isn't fixed by retrying hourly: the machine's HF
+    login has to accept the license. A generic "download failed" leaves the
+    tier on its fallback indefinitely with nobody told why."""
+    notices = _gated_flux3_run(_flux3_app(), downloads=False)
+    messages = [text for _title, text in notices]
+    assert any("https://huggingface.co/black-forest-labs/flux-3-image-klein" in m
+               and "hf auth login" in m for m in messages), messages
+
+
+def test_the_license_notice_is_not_repeated_after_a_restart(fresh_license_notices):
+    """Every auto-update restarts the app; the notice came back each time,
+    and a user who can't accept a non-commercial license could only stop
+    it by turning off every download."""
+    first_run = ["Downloading new models", "Accept a model license"]
+    assert [title for title, _ in _gated_flux3_run(_flux3_app(), downloads=False)] == first_run
+    assert _gated_flux3_run(_flux3_app(), downloads=False) == []
+
+
+def test_the_license_notice_returns_once_the_license_was_accepted_and_lost(fresh_license_notices):
+    first_run = ["Downloading new models", "Accept a model license"]
+    assert [title for title, _ in _gated_flux3_run(_flux3_app(), downloads=False)] == first_run
+    assert [title for title, _ in _gated_flux3_run(_flux3_app(), downloads=True)] == ["Models ready"]
+    assert [title for title, _ in _gated_flux3_run(_flux3_app(), downloads=False)] == first_run
 
 
 def test_32gb_text_tasks_run_qwen35_small_without_thinking():
