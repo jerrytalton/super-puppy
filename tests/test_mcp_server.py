@@ -1216,10 +1216,12 @@ def _phone_jpeg(path, stored_size, orientation):
 
 
 def _image_mflux_received(cmd):
-    from PIL import Image
+    """The size mflux edits at: it turns the image by its EXIF Orientation
+    tag, so a copy that kept the tag would be turned twice."""
+    from PIL import Image, ImageOps
     flag = next(f for f in ("--image-paths", "--image-path") if f in cmd)
     with Image.open(cmd[cmd.index(flag) + 1]) as image:
-        return image.size
+        return ImageOps.exif_transpose(image).size
 
 
 class TestImageSteps:
@@ -1302,6 +1304,20 @@ class TestImageSteps:
             _phone_jpeg(tmp / "portrait.jpg", (4032, 3024), orientation=6)
             return tmp / "portrait.jpg"
         assert self._edit(tmp_path, monkeypatch, portrait)[0] == (880, 1168)
+
+    def test_the_source_copy_is_written_off_the_event_loop(self, tmp_path, monkeypatch):
+        """Decoding and resizing a 12MP photo on the event-loop thread
+        stalled every other tool call for that long."""
+        threads = []
+        real_write = server.write_edit_source
+
+        def recording_write(source, dest_dir):
+            threads.append(threading.current_thread())
+            return real_write(source, dest_dir)
+
+        monkeypatch.setattr(server, "write_edit_source", recording_write)
+        self._edit(tmp_path, monkeypatch, lambda tmp: (_png(tmp / "in.png"), tmp / "in.png")[1])
+        assert threads and threads[0] is not threading.main_thread()
 
     def test_image_and_video_jobs_wait_for_one_running_in_another_process(self, tmp_path, monkeypatch):
         """The lock was an asyncio.Lock, so a Playground image run could

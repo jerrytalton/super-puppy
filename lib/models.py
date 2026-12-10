@@ -1359,7 +1359,7 @@ def capped_edit_size(width: int, height: int) -> tuple[int, int] | None:
     if width * height <= MFLUX_EDIT_MAX_PIXELS:
         return None
     scale = math.sqrt(MFLUX_EDIT_MAX_PIXELS / (width * height))
-    return int(width * scale) // 16 * 16, int(height * scale) // 16 * 16
+    return max(16, int(width * scale) // 16 * 16), max(16, int(height * scale) // 16 * 16)
 
 
 def write_edit_source(source: str, dest_dir: str) -> str:
@@ -1373,11 +1373,12 @@ def write_edit_source(source: str, dest_dir: str) -> str:
     from PIL import Image, ImageOps
     with Image.open(source) as image:
         upright = ImageOps.exif_transpose(image)
+        if upright.mode not in ("RGB", "RGBA", "L", "LA"):
+            # Palette images resize nearest-neighbour whatever filter is asked for.
+            upright = upright.convert("RGBA" if upright.has_transparency_data else "RGB")
         capped = capped_edit_size(*upright.size)
         if capped:
             upright = upright.resize(capped, Image.Resampling.LANCZOS)
-        if upright.mode not in ("RGB", "RGBA", "L", "LA", "P"):
-            upright = upright.convert("RGB")
         copy = str(Path(dest_dir) / "edit_source.png")
         upright.save(copy)
     return copy

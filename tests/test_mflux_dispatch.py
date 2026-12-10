@@ -17,6 +17,7 @@ from lib.models import (
     _MFLUX_DISPATCH,
     _MFLUX_EDIT_DISPATCH,
     capped_edit_size,
+    write_edit_source,
     mflux_command,
     mflux_edit_command,
     mflux_installed_version,
@@ -241,3 +242,21 @@ def test_capped_edit_size_keeps_aspect_within_one_megapixel(source, capped):
     if capped:
         assert capped[0] * capped[1] <= 1024 * 1024
         assert capped[0] % 16 == 0 and capped[1] % 16 == 0
+
+
+def test_a_very_wide_strip_keeps_a_side_of_at_least_16():
+    """A side that scaled below 16 rounded to 0, and resizing to it raised."""
+    width, height = capped_edit_size(100000, 20)
+    assert height == 16 and width % 16 == 0
+
+
+def test_a_palette_image_is_downscaled_smoothly(tmp_path):
+    """PIL resizes palette images nearest-neighbour whatever filter is
+    asked for, so fine detail in a GIF or screenshot came out aliased."""
+    from PIL import Image
+    stripes = Image.new("L", (2048, 2048))
+    stripes.putdata([255 * (x % 2) for _y in range(2048) for x in range(2048)])
+    stripes.convert("P").save(tmp_path / "stripes.png")
+    with Image.open(write_edit_source(str(tmp_path / "stripes.png"), str(tmp_path))) as copy:
+        grey = copy.convert("L").getpixel((512, 512))
+    assert 64 < grey < 192, grey

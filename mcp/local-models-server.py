@@ -1530,7 +1530,8 @@ async def local_image_edit(
 
     with tempfile.TemporaryDirectory() as scratch:
         try:
-            source = write_edit_source(image_path, scratch)
+            source = await asyncio.get_running_loop().run_in_executor(
+                None, write_edit_source, image_path, scratch)
         except OSError as e:
             return f"Error: can't read {image_path} as an image: {e}"
         return await _edit_image(selected, backend, source, prompt, output_path,

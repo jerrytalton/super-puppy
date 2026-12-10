@@ -1294,11 +1294,12 @@ class TestRoutes:
             flag = next((f for f in ("--image-paths", "--image-path") if f in cmd), None)
             if flag:
                 with Image.open(cmd[cmd.index(flag) + 1]) as image:
-                    received.append(image.size)
+                    # The size mflux edits at: it turns the image by its EXIF Orientation tag.
+                    received.append(ImageOps.exif_transpose(image).size)
             Path(cmd[cmd.index("--output") + 1]).write_bytes(b"PNG")
             return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
 
-        from PIL import Image
+        from PIL import Image, ImageOps
         received = []
         src = tmp_path / "in.jpg" if exif_orientation else tmp_path / "in.png"
         exif = Image.Exif()
