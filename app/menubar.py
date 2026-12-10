@@ -2473,12 +2473,16 @@ class LocalModelsApp(rumps.App):
         remote access is enabled — so a fresh install with remote access off
         would otherwise never have the file, and the installer's model-pull
         step would resolve zero models.
+
+        Freshly seeded presets name 64gb as active; that's a placeholder, not
+        a choice, so a new Mac gets the profile its RAM fits.
         """
+        fresh_install = not load_profiles().get("profiles")
         seed_profiles_if_missing()
         data = load_profiles()
         active = data.get("active")
         profiles = data.get("profiles", {})
-        if active and active in profiles:
+        if active and active in profiles and not fresh_install:
             self._activate_profile(active)
             return
         best = pick_profile_for_ram(self.ram_gb, profiles)

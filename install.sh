@@ -851,12 +851,13 @@ echo "This machine has ${RAM_GB}GB RAM."
 echo "  Suggested profile: $SUGGESTED_LABEL"
 echo ""
 echo "  Available profiles: 32gb, 64gb, 128gb, 512gb, skip"
-printf "  Pull models for which profile? [%s] " "$SUGGESTED_PROFILE"
+printf "  Use which profile? Its models download now. [%s] " "$SUGGESTED_PROFILE"
 read -r chosen_profile
 PROFILE_NAME="${chosen_profile:-$SUGGESTED_PROFILE}"
 
 if [ "$PROFILE_NAME" = "skip" ]; then
-    echo "  Skipping model pull. Pull models later with ollama pull or the menu bar app."
+    echo "  Skipping. The menu bar picks the profile this Mac's RAM fits and, with"
+    echo "  Auto-Download Models on, downloads its models in the background."
 else
     echo ""
     echo "Pulling models for '$PROFILE_NAME' profile..."
@@ -1086,6 +1087,16 @@ for nm in sorted(m for m in profile.get('tasks', {}).values()
         echo "  WARNING: hf install failed. Most HuggingFace models download on first"
         echo "           use, but MLX subfolder models (the unfiltered task) need hf —"
         echo "           install it and re-run install.sh, or let the menu bar pull them."
+    fi
+
+    # The seeded profiles name 64gb as active, so without this every tier
+    # ran the 64GB picks. Activated even if a download failed: the menu
+    # bar's auto-puller retries the active profile's missing models.
+    if python3 -c 'import sys; sys.path.insert(0, sys.argv[1]); from lib.models import activate_profile; activate_profile(sys.argv[2])' "$REPO_DIR" "$PROFILE_NAME"; then
+        echo "  Active profile: $PROFILE_NAME"
+    else
+        echo "  WARNING: couldn't make '$PROFILE_NAME' the active profile (error above). Choose"
+        echo "           one under Models in the menu bar."
     fi
 fi
 

@@ -426,6 +426,25 @@ def merge_profile_picks(prefs: dict, profile: dict) -> dict:
     return merged
 
 
+def activate_profile(name: str) -> None:
+    """Make `name` the active profile and promote its picks in the
+    preferences the pickers read."""
+    data = json.loads(PROFILES_FILE.read_text())
+    profile = (data.get("profiles") or {}).get(name)
+    if profile is None:
+        raise ValueError(f"no profile named {name!r} in {PROFILES_FILE}")
+    prefs = json.loads(MCP_PREFS_FILE.read_text()) if MCP_PREFS_FILE.exists() else {}
+    _replace_json(PROFILES_FILE, {**data, "active": name})
+    _replace_json(MCP_PREFS_FILE, merge_profile_picks(prefs, profile))
+
+
+def _replace_json(path: Path, data: dict) -> None:
+    # The menu bar and the profile server read these files at any moment.
+    staged = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+    staged.write_text(json.dumps(data, indent=2))
+    os.replace(staged, path)
+
+
 def image_backend_eligible(_name: str, backend: str) -> bool:
     """Gate image_gen/image_edit candidates to the mflux backend.
 

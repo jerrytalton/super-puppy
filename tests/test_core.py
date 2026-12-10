@@ -2322,3 +2322,57 @@ def test_32gb_text_tasks_run_qwen35_small_without_thinking():
     small_tasks = [t for t, m in preset["tasks"].items() if m == "qwen3.5-small"]
     assert small_tasks
     assert {t: prefs["thinking"].get(t, True) for t in small_tasks} == {t: False for t in small_tasks}
+
+
+def _profile_startup(tmp_path, ram_gb, existing=None):
+    prof_path, prefs_path = tmp_path / "profiles.json", tmp_path / "mcp_preferences.json"
+    if existing is not None:
+        prof_path.write_text(json.dumps(existing))
+    app = object.__new__(menubar.LocalModelsApp)
+    app.ram_gb = ram_gb
+    with patch.object(menubar, "PROFILES_FILE", str(prof_path)), \
+         patch.object(menubar, "MCP_PREFS_FILE", str(prefs_path)):
+        app._ensure_active_profile()
+    return json.loads(prof_path.read_text())["active"], json.loads(prefs_path.read_text())
+
+
+def test_a_fresh_install_starts_on_the_profile_its_ram_fits(tmp_path):
+    """The presets name 64gb as active, and startup kept any active profile
+    that exists, so a new 32GB or 512GB Mac ran the 64GB picks, and the
+    auto-puller downloaded them."""
+    from lib.models import DEFAULT_PROFILES
+    active, prefs = _profile_startup(tmp_path, ram_gb=32)
+    assert active == "32gb"
+    assert prefs["general"][0] == DEFAULT_PROFILES["profiles"]["32gb"]["tasks"]["general"]
+
+
+def test_startup_keeps_the_profile_a_user_chose(tmp_path):
+    from lib.models import DEFAULT_PROFILES
+    chosen = {**DEFAULT_PROFILES, "active": "64gb"}
+    active, _ = _profile_startup(tmp_path, ram_gb=32, existing=chosen)
+    assert active == "64gb"
+
+
+def _config_in(tmp_path, monkeypatch, active):
+    from lib import models
+    monkeypatch.setattr(models, "PROFILES_FILE", tmp_path / "profiles.json")
+    monkeypatch.setattr(models, "MCP_PREFS_FILE", tmp_path / "mcp_preferences.json")
+    models.PROFILES_FILE.write_text(json.dumps({**models.DEFAULT_PROFILES, "active": active}))
+    return models
+
+
+def test_install_activates_the_profile_it_pulled(tmp_path, monkeypatch):
+    """install.sh asked which profile to pull models for, then left the
+    seeded 64gb profile active, so the Mac ran models it hadn't pulled."""
+    models = _config_in(tmp_path, monkeypatch, active="64gb")
+    models.activate_profile("512gb")
+    assert json.loads(models.PROFILES_FILE.read_text())["active"] == "512gb"
+    assert json.loads(models.MCP_PREFS_FILE.read_text()) == \
+        models.merge_profile_picks({}, models.DEFAULT_PROFILES["profiles"]["512gb"])
+
+
+def test_install_refuses_a_profile_that_does_not_exist(tmp_path, monkeypatch):
+    models = _config_in(tmp_path, monkeypatch, active="64gb")
+    with pytest.raises(ValueError, match="no profile named '512GB'"):
+        models.activate_profile("512GB")
+    assert json.loads(models.PROFILES_FILE.read_text())["active"] == "64gb"
