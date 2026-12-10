@@ -2907,17 +2907,7 @@ class LocalModelsApp(rumps.App):
             return
         data["active"] = name
         save_profiles(data)
-        # Sync task→model preferences from the profile
-        profile = profiles[name]
-        tasks = profile.get("tasks", {})
-        prefs = load_mcp_prefs()
-        for task, model in tasks.items():
-            existing = prefs.get(task, [])
-            if isinstance(existing, list):
-                prefs[task] = [model] + [m for m in existing if m != model]
-            else:
-                prefs[task] = [model]
-        save_mcp_prefs(prefs)
+        save_mcp_prefs(merge_profile_picks(load_mcp_prefs(), profiles[name]))
 
     def stop_services(self):
         """Stop local servers."""

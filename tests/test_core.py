@@ -2273,6 +2273,25 @@ class TestHfDownloadRefusals:
         assert self._app()._autopull_hf(repo) is False
 
 
+def test_the_menu_bar_activates_a_profile_the_same_way_as_the_activate_button():
+    """Startup and the Remote/Local toggle activate through the menu bar's
+    own copy of the merge, which only promoted picks: the profile's
+    fallbacks (Whisper behind Cohere Transcribe) and thinking settings
+    (off for qwen3.5-small on 32GB) never reached the preferences."""
+    from lib.models import DEFAULT_PROFILES, merge_profile_picks
+    profiles = {**DEFAULT_PROFILES, "active": "64gb"}
+    stale_prefs = {"code": ["qwen3.8:27b-mlx"], "thinking": {"code": True}}
+    saved = {}
+    app = _version_check_app(0, {})
+    with patch.object(menubar, "load_profiles", return_value=json.loads(json.dumps(profiles))), \
+         patch.object(menubar, "save_profiles", lambda data: saved.update(profiles=data)), \
+         patch.object(menubar, "load_mcp_prefs", return_value=json.loads(json.dumps(stale_prefs))), \
+         patch.object(menubar, "save_mcp_prefs", lambda prefs: saved.update(prefs=prefs)):
+        app._activate_profile("32gb")
+    assert saved["profiles"]["active"] == "32gb"
+    assert saved["prefs"] == merge_profile_picks(stale_prefs, DEFAULT_PROFILES["profiles"]["32gb"])
+
+
 def test_moving_off_32gb_turns_thinking_back_on():
     """The 32GB preset turns thinking off for qwen3.5-small. The merge only
     added thinking entries, so a Mac moved to a bigger tier kept them and

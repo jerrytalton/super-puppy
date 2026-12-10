@@ -395,8 +395,8 @@ def merge_profile_picks(prefs: dict, profile: dict) -> dict:
 
     Non-destructive: previously-configured models stay in the list behind the
     profile's pick, so a machine keeps its fallbacks; the profile's own
-    `fallbacks` are appended where missing. Same operation the Activate
-    button performs, shared so the two can't drift.
+    `fallbacks` are appended where missing. Shared by the Activate button,
+    the menu bar's own activation (startup, Remote/Local) and migrations.
     """
     merged = dict(prefs)
     profile_thinking = profile.get("thinking") or {}
