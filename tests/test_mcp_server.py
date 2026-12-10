@@ -496,6 +496,19 @@ class TestCutOffAnswersAreMarked:
         assert _reply(server.chat_ds4, "glm-5.2", body) == f"The first part of\n\n{self.CUT_OFF}"
 
 
+def test_a_task_with_no_thinking_setting_thinks_as_the_profiles_page_shows():
+    """A changed pick drops its task's thinking setting. The MCP then
+    thought on every task, while the Profiles page and the Playground show
+    special tasks as off: changing the vision pick would have turned MCP
+    vision thinking on with the page saying off."""
+    from lib.models import SPECIAL_TASKS, STANDARD_TASKS, thinking_default
+    with patch.object(server, "load_mcp_prefs", return_value={"vision": ["qwen3.8:27b"]}):
+        assert {t: server.thinking_enabled(t) for t in [*STANDARD_TASKS, *SPECIAL_TASKS]} == \
+               {t: thinking_default(t) for t in [*STANDARD_TASKS, *SPECIAL_TASKS]}
+        assert server.thinking_enabled("vision") is False
+        assert server.thinking_enabled("code") is True
+
+
 class TestSecondOpinionBudget:
     """local_review and local_candidates ran at 4096 tokens with thinking
     on, where Qwen3.8-27B ran out on 15 of 40 medium LiveCodeBench

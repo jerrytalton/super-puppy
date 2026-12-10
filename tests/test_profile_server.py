@@ -2289,6 +2289,13 @@ class TestDiagnosticsDs4:
         assert d["services"]["ds4"] is None
 
 
+def test_api_tasks_shows_the_thinking_default_the_mcp_uses(client):
+    from lib.models import thinking_default
+    with patch.object(ps, "load_default_prefs", return_value={}):
+        tasks = client.get("/api/tasks").get_json()
+    assert {t: info["thinking"] for t, info in tasks.items()} == {t: thinking_default(t) for t in tasks}
+
+
 class TestStreamedChatReplies:
     """The Playground's chat tools stream through _chat_stream, which read
     replies its own way: ds4's reasoning and a Qwen model's reasoning on MLX

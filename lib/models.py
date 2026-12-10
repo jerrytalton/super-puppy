@@ -384,6 +384,14 @@ def hf_model_backend(task: str, model_type: str) -> str:
     return HF_TASK_BACKENDS[task]
 
 
+def thinking_default(task: str) -> bool:
+    """Whether a task thinks when its preferences don't say: on for the
+    standard chat tasks, off for the special ones. A changed pick drops its
+    task's setting (merge_profile_picks), so both servers must fall back
+    to the same answer."""
+    return task in STANDARD_TASKS
+
+
 def merge_profile_picks(prefs: dict, profile: dict) -> dict:
     """Promote a profile's task picks to the front of each preference list.
 

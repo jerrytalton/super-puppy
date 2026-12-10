@@ -77,6 +77,7 @@ from lib.models import (
     model_has_vision,
     pick_model_from_prefs,
     transcription_model_handles,
+    thinking_default,
     tts_model_for_reference_clip,
     tts_needs_reference_voice,
     tts_reference_voice,
@@ -675,7 +676,7 @@ def thinking_enabled(task: str) -> bool:
     """Check if thinking mode is enabled for a task."""
     prefs = load_mcp_prefs()
     thinking = prefs.get("thinking", {})
-    return bool(thinking.get(task, True))
+    return bool(thinking.get(task, thinking_default(task)))
 
 
 def _resolve_model(name: str) -> tuple[str, str] | None:

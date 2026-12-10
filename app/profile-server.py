@@ -97,6 +97,7 @@ from lib.models import (
     warm_model_names,
     warm_task_keys,
     transcription_model_handles,
+    thinking_default,
     tts_model_for_reference_clip,
     tts_needs_reference_voice,
     tts_reference_voice,
@@ -1648,13 +1649,13 @@ def api_tasks():
     all_tasks = {}
     for key, label in STANDARD_TASKS.items():
         all_tasks[key] = {"label": label, "defaults": prefs.get(key, []),
-                          "thinking": thinking.get(key, True),
+                          "thinking": thinking.get(key, thinking_default(key)),
                           "think_capable": key in THINK_CAPABLE_TASKS,
                           "download_on_demand": key in DOWNLOAD_ON_DEMAND_TASKS}
     for key, spec in SPECIAL_TASKS.items():
         all_tasks[key] = {"label": spec["label"], "defaults": prefs.get(key, []),
                           "prefixes": spec["prefixes"],
-                          "thinking": thinking.get(key, False),
+                          "thinking": thinking.get(key, thinking_default(key)),
                           "think_capable": key in THINK_CAPABLE_TASKS,
                           "download_on_demand": key in DOWNLOAD_ON_DEMAND_TASKS}
     return jsonify(all_tasks)
