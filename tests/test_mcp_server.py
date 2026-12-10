@@ -968,7 +968,9 @@ class TestSpeakReferenceVoice:
 
     DRAMA = "mlx-community/fish-audio-drama-3-4bit"
 
-    def _speak(self, **kwargs):
+    VOXTRAL = "mlx-community/Voxtral-4B-TTS-2603-mlx-bf16"
+
+    def _speak(self, picked=DRAMA, **kwargs):
         import uuid
         calls = []
 
@@ -981,7 +983,7 @@ class TestSpeakReferenceVoice:
         fake_module = MagicMock(generate_audio=fake_generate_audio)
         output_path = f"/tmp/sp_test_speak_{uuid.uuid4().hex}.wav"
         try:
-            with patch.object(server, "pick_model", return_value=(self.DRAMA, "mlx-audio")), \
+            with patch.object(server, "pick_model", return_value=(picked, "mlx-audio")), \
                  patch.dict(sys.modules, {"mlx": MagicMock(), "mlx.core": MagicMock(),
                                           "mlx_audio": MagicMock(),
                                           "mlx_audio.tts": MagicMock(),
@@ -1007,6 +1009,27 @@ class TestSpeakReferenceVoice:
         _, calls = self._speak(ref_audio=str(own_clip), ref_text="mine")
         assert calls[0]["ref_audio"] == str(own_clip)
         assert calls[0]["ref_text"] == "mine"
+
+    def _own_clip(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(server, "_ALLOWED_ROOTS", (*server._ALLOWED_ROOTS, tmp_path.resolve()))
+        clip = tmp_path / "mine.wav"
+        clip.write_bytes(b"RIFF")
+        return str(clip)
+
+    def test_a_clip_for_a_pick_that_cannot_clone_goes_to_chatterbox(self, tmp_path, monkeypatch):
+        """Voxtral (the 32/64GB pick) never reads ref_audio: the caller got
+        a preset voice and no warning."""
+        clip = self._own_clip(tmp_path, monkeypatch)
+        result, calls = self._speak(picked=self.VOXTRAL, ref_audio=clip)
+        assert "chatterbox" in result
+        assert "chatterbox" in calls[0]["model"]
+        assert calls[0]["ref_audio"] == clip
+
+    def test_a_clip_for_a_named_model_that_cannot_clone_is_an_error(self, tmp_path, monkeypatch):
+        clip = self._own_clip(tmp_path, monkeypatch)
+        result, calls = self._speak(picked=self.VOXTRAL, model=self.VOXTRAL, ref_audio=clip)
+        assert result.startswith("Error") and "clone" in result, result
+        assert calls == []
 
     def test_unknown_voice_is_an_error_not_a_random_voice(self):
         result, calls = self._speak(voice="alloy")

@@ -93,6 +93,7 @@ from lib.models import (
     warm_model_names,
     warm_task_keys,
     transcription_model_handles,
+    tts_model_for_reference_clip,
     tts_needs_reference_voice,
     tts_reference_voice,
 )
@@ -2963,10 +2964,11 @@ def _handle_test_speak(body, pick):
     ref_audio = body.get("ref_audio")
     if ref_audio and not _is_safe_test_path(ref_audio):
         return jsonify({"error": _PLAYGROUND_PATH_ERROR}), 403
-    if ref_audio and not body.get("model"):
-        # ref_audio needs a voice-cloning TTS — Chatterbox is the
-        # operator-blessed default when the caller didn't pick anything.
-        model = "mlx-community/chatterbox-fp16"
+    if ref_audio:
+        try:
+            model = tts_model_for_reference_clip(model, named_by_caller=model == body.get("model"))
+        except ValueError as e:
+            return jsonify({"error": f"speak: {e}"})
     ref_text = None
     if not ref_audio and tts_needs_reference_voice(model):
         try:

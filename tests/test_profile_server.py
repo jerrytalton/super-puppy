@@ -1157,6 +1157,32 @@ class TestRoutes:
         assert "chatterbox" in kwargs.get("model", "")
         assert kwargs.get("ref_audio") == "/tmp/ref.wav"
 
+    def test_api_test_speak_clones_with_drama_when_it_is_the_pick(self, client):
+        """The Playground swapped in Chatterbox for every clip, so on
+        128/512GB it cloned with a different model than local_speak."""
+        calls = []
+
+        def fake_generate_audio(**kwargs):
+            calls.append(kwargs)
+            Path(kwargs["output_path"], f"{kwargs['file_prefix']}.wav").write_bytes(b"RIFF")
+            return True
+
+        with patch.object(ps, "_is_safe_test_path", return_value=True):
+            resp = self._speak_with(client, "mlx-community/fish-audio-drama-3-4bit",
+                                    fake_generate_audio, ref_audio="/tmp/ref.wav")
+        Path(resp.get_json()["audio_path"]).unlink()
+        assert calls[0]["model"] == "mlx-community/fish-audio-drama-3-4bit"
+        assert calls[0]["ref_audio"] == "/tmp/ref.wav"
+
+    def test_api_test_speak_clip_for_a_named_model_that_cannot_clone_is_an_error(self, client):
+        voxtral = "mlx-community/Voxtral-4B-TTS-2603-mlx-bf16"
+        calls = []
+        with patch.object(ps, "_is_safe_test_path", return_value=True):
+            resp = self._speak_with(client, voxtral, lambda **kw: calls.append(kw),
+                                    ref_audio="/tmp/ref.wav", model=voxtral)
+        assert "clone" in resp.get_json()["error"], resp.get_json()
+        assert calls == []
+
     def _speak_with(self, client, model_id, fake_generate_audio, **body):
         import sys
         models = {**FAKE_MODELS, model_id: {

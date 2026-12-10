@@ -70,6 +70,7 @@ from lib.models import (
     model_has_vision,
     pick_model_from_prefs,
     transcription_model_handles,
+    tts_model_for_reference_clip,
     tts_needs_reference_voice,
     tts_reference_voice,
 )
@@ -1820,13 +1821,14 @@ async def local_speak(
                pt_male, pt_female, nl_male, nl_female, ar_male, hi_male, hi_female.
                Ignored when ref_audio is provided.
         model: Optional model override. Defaults to profile-selected TTS model.
-               Use "mlx-community/chatterbox-fp16" for voice cloning.
         language: Language code (e.g. "en", "fr", "es", "de"). Default "en".
-        ref_audio: Path to a reference clip to clone (Drama 3 or Chatterbox).
+        ref_audio: Path to a reference clip to clone. Drama 3 clones it; with
+                   a profile pick that can't (Voxtral), Chatterbox does.
         ref_text: Transcript of the reference clip. Pass it with ref_audio:
                   without it, Drama 3 first downloads Whisper and transcribes
                   the clip itself.
     """
+    requested_model = model
     try:
         model, backend = pick_model("tts", model)
     except ValueError:
@@ -1841,6 +1843,10 @@ async def local_speak(
         err = _validate_path(ref_audio, allowed_exts=_AUDIO_EXTS)
         if err:
             return f"Error: {err}"
+        try:
+            model = tts_model_for_reference_clip(model, named_by_caller=model == requested_model)
+        except ValueError as e:
+            return f"Error: {e}"
     elif tts_needs_reference_voice(model):
         try:
             ref_audio, ref_text = tts_reference_voice(voice)

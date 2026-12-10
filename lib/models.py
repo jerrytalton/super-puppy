@@ -265,6 +265,21 @@ def tts_needs_reference_voice(model_id: str) -> bool:
     return re.search(r"drama-?3", model_id.lower()) is not None
 
 
+CHATTERBOX_TTS_REPO = "mlx-community/chatterbox-fp16"
+
+
+def tts_model_for_reference_clip(model_id: str, named_by_caller: bool) -> str:
+    """The model to clone a caller's reference clip with: the selected one
+    if it clones (Drama 3, Chatterbox), else Chatterbox. Voxtral, the
+    32/64GB pick, takes ref_audio and never reads it, so the caller got a
+    preset voice and no warning. A model the caller named isn't swapped."""
+    if tts_needs_reference_voice(model_id) or "chatterbox" in model_id.lower():
+        return model_id
+    if named_by_caller:
+        raise ValueError(f"{model_id} can't clone a voice and would ignore ref_audio. "
+                         f"Use {CHATTERBOX_TTS_REPO} or Fish Audio Drama 3, or leave out ref_audio.")
+    return CHATTERBOX_TTS_REPO
+
 def tts_reference_voice(voice: str) -> tuple[str, str]:
     """Return (clip path, transcript) for a voice name: `female`/`male`
     or any name ending in one of them (e.g. Voxtral's `casual_female`)."""
