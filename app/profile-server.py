@@ -36,6 +36,7 @@ from flask import (Flask, Response, after_this_request, jsonify, request,
 
 from lib import activity
 from lib import audit
+from lib.chat_replies import ds4_answer, mlx_answer, ollama_answer
 from lib.image_prompts import needs_prompt_upsampling, upsampled_prompt, upsampler_request
 from lib.stt import transcribe_in_process
 from lib.tts import synthesize_speech
@@ -2366,9 +2367,7 @@ def _chat(model, backend, messages, timeout=600, tool="chat", image_b64=None, th
                 resp.raise_for_status()
                 # strict=False: ds4 emits unescaped control chars in long
                 # reasoning_content; resp.json() intermittently raises.
-                msg = json.loads(resp.text,
-                                 strict=False)["choices"][0]["message"]
-                return msg.get("content") or msg.get("reasoning_content") or ""
+                return ds4_answer(model, json.loads(resp.text, strict=False), None, think)
             elif backend == "mlx":
                 body = {"model": model, "messages": messages, "stream": False}
                 if not think:
@@ -2376,7 +2375,7 @@ def _chat(model, backend, messages, timeout=600, tool="chat", image_b64=None, th
                 resp = requests.post(f"{MLX_URL}/v1/chat/completions",
                                      json=body, timeout=timeout)
                 resp.raise_for_status()
-                return resp.json()["choices"][0]["message"]["content"]
+                return mlx_answer(model, resp.json(), None, think)
             else:
                 body = {"model": model, "messages": messages, "stream": False,
                         "keep_alive": keep_alive_for(model)}
@@ -2388,7 +2387,7 @@ def _chat(model, backend, messages, timeout=600, tool="chat", image_b64=None, th
                 resp = requests.post(f"{OLLAMA_URL}/api/chat", json=body,
                                      timeout=timeout)
                 resp.raise_for_status()
-                return resp.json()["message"]["content"]
+                return ollama_answer(model, resp.json(), None)
         except requests.RequestException as e:
             raise RuntimeError(f"Chat ({model} via {backend}): {_requests_error_detail(e)}") from e
 

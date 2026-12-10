@@ -283,9 +283,8 @@ do the same — don't reach for `chat_template_kwargs`.
 Budget tokens accordingly when thinking is left on: it can burn a small
 `max_tokens` entirely on thinking. Cut off mid-thought, ds4 returns the
 reasoning in `content` with `finish_reason: "length"` and no
-`reasoning_content`. The MCP reports that as an error ("used all N tokens
-thinking and never answered"); the Playground's `_chat` still shows the
-reasoning instead.
+`reasoning_content`. The MCP and the Playground report that as an error
+("used all N tokens thinking and never answered").
 
 ### A local tool says "used all N tokens thinking and never answered"
 

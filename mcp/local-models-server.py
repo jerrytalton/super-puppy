@@ -30,6 +30,7 @@ from mcp.server.fastmcp import FastMCP
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from lib import activity
+from lib.chat_replies import ds4_answer, mlx_answer, ollama_answer
 from lib.image_prompts import needs_prompt_upsampling, upsampled_prompt, upsampler_request
 from lib.stt import transcribe_in_process
 from lib.tts import synthesize_speech
@@ -821,24 +822,6 @@ def _http_error_detail(e: httpx.HTTPStatusError, action: str) -> str:
 CHAT_TIMEOUT_S = 600
 
 
-def _no_answer(model: str, max_tokens: int, out_of_budget: bool) -> RuntimeError:
-    if out_of_budget:
-        return RuntimeError(f"{model} used all {max_tokens} tokens thinking and never answered. "
-                            "Raise max_tokens, or turn thinking off for this task.")
-    return RuntimeError(f"{model} returned no answer.")
-
-
-def _marked_if_cut_off(answer: str, max_tokens: int, out_of_budget: bool) -> str:
-    if out_of_budget:
-        return f"{answer}\n\n[Cut off at the {max_tokens}-token limit: this answer is incomplete.]"
-    return answer
-
-
-def _mlx_model_thinks_by_default(model: str) -> bool:
-    # Qwen3.x chat templates open <think> in the prompt; other MLX models don't think.
-    return "qwen3" in model.lower()
-
-
 async def chat_ollama(model: str, messages: list[dict],
                       max_tokens: int = 4096, think: bool = True) -> str:
     body = {"model": model, "messages": messages, "stream": False,
@@ -849,12 +832,7 @@ async def chat_ollama(model: str, messages: list[dict],
         async with httpx.AsyncClient(timeout=CHAT_TIMEOUT_S) as client:
             resp = await client.post(f"{OLLAMA_URL}/api/chat", json=body)
             resp.raise_for_status()
-            data = resp.json()
-            answer = data["message"]["content"]
-            out_of_budget = data.get("done_reason") == "length"
-            if not answer.strip():
-                raise _no_answer(model, max_tokens, out_of_budget)
-            return _marked_if_cut_off(answer, max_tokens, out_of_budget)
+            return ollama_answer(model, resp.json(), max_tokens)
     except httpx.HTTPStatusError as e:
         raise RuntimeError(_http_error_detail(e, f"Ollama chat ({model})")) from e
     except httpx.ConnectError:
@@ -876,25 +854,7 @@ async def chat_mlx(model: str, messages: list[dict],
         async with httpx.AsyncClient(timeout=CHAT_TIMEOUT_S) as client:
             resp = await client.post(f"{MLX_URL}/v1/chat/completions", json=body)
             resp.raise_for_status()
-            data = resp.json()
-            # finish_reason reads "stop" even at the cap; the token count doesn't lie.
-            out_of_budget = data.get("usage", {}).get("completion_tokens", 0) >= max_tokens
-            content = data["choices"][0]["message"].get("content") or ""
-            # No reasoning parser is configured (mlx-openai-server 1.7.0's
-            # qwen3_5 parser drops the answer), so Qwen's reasoning arrives in
-            # content, closed by </think>; the template opened it in the prompt.
-            # The first </think> closes it: the answer may quote the tag too.
-            answer = content
-            if think and _mlx_model_thinks_by_default(model):
-                _reasoning, closed, after = content.partition("</think>")
-                if closed:
-                    answer = after
-                elif out_of_budget:
-                    raise _no_answer(model, max_tokens, True)
-            answer = answer.strip()
-            if not answer:
-                raise _no_answer(model, max_tokens, out_of_budget)
-            return _marked_if_cut_off(answer, max_tokens, out_of_budget)
+            return mlx_answer(model, resp.json(), max_tokens, think)
     except httpx.HTTPStatusError as e:
         raise RuntimeError(_http_error_detail(e, f"MLX chat ({model})")) from e
     except httpx.ConnectError:
@@ -926,17 +886,7 @@ async def chat_ds4(model: str, messages: list[dict],
             # ds4's JSON encoder can emit unescaped control characters in
             # long reasoning_content (observed 2026-07-22); strict parsing
             # (resp.json()) intermittently crashes dispatch.
-            data = json.loads(resp.text, strict=False)
-            msg = data["choices"][0]["message"]
-            answer = msg.get("content") or ""
-            out_of_budget = data["choices"][0].get("finish_reason") == "length"
-            # Cut off mid-thought, ds4 puts the reasoning in content and
-            # leaves reasoning_content empty.
-            if think and out_of_budget and not msg.get("reasoning_content"):
-                raise _no_answer(model, max_tokens, True)
-            if not answer.strip():
-                raise _no_answer(model, max_tokens, out_of_budget)
-            return _marked_if_cut_off(answer, max_tokens, out_of_budget)
+            return ds4_answer(model, json.loads(resp.text, strict=False), max_tokens, think)
     except httpx.HTTPStatusError as e:
         raise RuntimeError(_http_error_detail(e, f"ds4 chat ({model})")) from e
     except httpx.ConnectError:
@@ -1205,7 +1155,7 @@ async def local_vision(
                         body["think"] = False
                     resp = await client.post(f"{OLLAMA_URL}/api/chat", json=body)
                     resp.raise_for_status()
-                    result = resp.json()["message"]["content"]
+                    result = ollama_answer(model_name, resp.json(), None)
                 else:
                     content = [{"type": "text", "text": prompt}]
                     for b64 in images_b64:
@@ -1216,10 +1166,15 @@ async def local_vision(
                     body = {"model": model_name,
                             "messages": [{"role": "user", "content": content}],
                             "max_tokens": 4096, "stream": False}
+                    think = thinking_enabled("vision")
+                    if not think:
+                        body["chat_template_kwargs"] = {"enable_thinking": False}
                     resp = await client.post(
                         f"{MLX_URL}/v1/chat/completions", json=body)
                     resp.raise_for_status()
-                    result = resp.json()["choices"][0]["message"]["content"]
+                    result = mlx_answer(model_name, resp.json(), 4096, think)
+    except RuntimeError as e:
+        return f"Error: {e}"
     except httpx.HTTPStatusError as e:
         return f"Error: {_http_error_detail(e, f'Vision ({model_name} via {backend})')}"
     except httpx.ConnectError:

@@ -325,6 +325,37 @@ def _reply(chat_fn, model, body, **kwargs):
         return asyncio.run(chat_fn(model, [{"role": "user", "content": "What is 17*23?"}], **kwargs))
 
 
+class TestVisionReplies:
+    """local_vision's MLX path returned Qwen's reasoning with the
+    description, and either path returned an empty reply as a result."""
+
+    def _vision(self, tmp_path, monkeypatch, model, backend, reply):
+        monkeypatch.setattr(server, "_ALLOWED_ROOTS", (*server._ALLOWED_ROOTS, tmp_path.resolve()))
+        monkeypatch.setattr(server, "_models", {model: {"backend": backend, "vision": True}})
+        image = tmp_path / "fox.png"
+        _png(image)
+        with patch.object(server, "pick_model", return_value=(model, backend)), \
+             patch.object(server, "thinking_enabled", return_value=True), \
+             patch.object(server.httpx, "AsyncClient", _fake_async_client(json.dumps(reply), {})):
+            return asyncio.run(server.local_vision([str(image)], "What animal is this?"))
+
+    def test_mlx_reasoning_is_not_the_description(self, tmp_path, monkeypatch):
+        reply = {"choices": [{"message": {"content": "Orange fur, pointed ears.\n</think>\n\nA red fox."},
+                              "finish_reason": "stop"}],
+                 "usage": {"completion_tokens": 30}}
+        result = self._vision(tmp_path, monkeypatch, "qwen3.5-small", "mlx", reply)
+        assert result.endswith("\n\nA red fox."), result
+        assert "pointed ears" not in result
+
+    def test_an_empty_reply_is_an_error(self, tmp_path, monkeypatch):
+        replies = {"mlx": {"choices": [{"message": {"content": ""}, "finish_reason": "stop"}],
+                           "usage": {"completion_tokens": 0}},
+                   "ollama": {"message": {"content": ""}, "done_reason": "stop"}}
+        for backend, reply in replies.items():
+            result = self._vision(tmp_path, monkeypatch, "qwen3.5-small", backend, reply)
+            assert result.startswith("Error") and "no answer" in result, (backend, result)
+
+
 class TestGenerateBudget:
     def test_generate_leaves_room_to_think_and_time_to_finish(self):
         """At 4096 tokens Qwen3.8-27B with thinking on ran out mid-thought on

@@ -203,14 +203,39 @@ class TestChatDs4Dispatch:
                      [{"role": "user", "content": "ping"}], think=True)
         assert "thinking" not in captured["body"]
 
-    def test_chat_ds4_falls_back_to_reasoning_content(self):
+    def test_chat_ds4_reasoning_without_an_answer_is_an_error(self):
+        """The Playground showed ds4's reasoning_content as the answer; the
+        MCP raises. Same rule for both (lib/chat_replies)."""
         raw = ('{"choices":[{"message":{"content":"",'
                '"reasoning_content":"all reasoning, no answer"}}]}')
         with patch.object(ps.requests, "post",
                           return_value=self._resp(raw)):
-            out = ps._chat("glm-5.2", "ds4",
-                           [{"role": "user", "content": "hi"}])
-        assert out == "all reasoning, no answer"
+            with pytest.raises(RuntimeError, match="no answer"):
+                ps._chat("glm-5.2", "ds4", [{"role": "user", "content": "hi"}])
+
+
+class TestPlaygroundChatReplies:
+    """The Playground's _chat returned Qwen's reasoning with the answer on
+    MLX and an empty string from Ollama, where the MCP strips the one and
+    raises on the other."""
+
+    @staticmethod
+    def _chat(model, backend, reply):
+        resp = MagicMock()
+        resp.json.return_value = reply
+        with patch.object(ps.requests, "post", return_value=resp):
+            return ps._chat(model, backend, [{"role": "user", "content": "What is 17*23?"}])
+
+    def test_mlx_qwen_reasoning_is_not_the_answer(self):
+        reply = {"choices": [{"message": {"content": "17*23 = 340 + 51\n</think>\n\n391"},
+                              "finish_reason": "stop"}],
+                 "usage": {"completion_tokens": 40}}
+        assert self._chat("qwen3.5-small", "mlx", reply) == "391"
+
+    def test_ollama_empty_reply_is_an_error(self):
+        reply = {"message": {"content": "", "thinking": "hmm"}, "done_reason": "stop"}
+        with pytest.raises(RuntimeError, match="no answer"):
+            self._chat("qwen3.8:27b", "ollama", reply)
 
     def test_chat_stream_ds4_think_false_sends_native_thinking_disabled(self):
         """Streaming ds4 dispatch must wire the same native thinking
