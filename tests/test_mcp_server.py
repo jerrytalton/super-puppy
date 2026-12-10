@@ -1144,6 +1144,28 @@ def _png(path, size=(64, 64)):
     Image.new("RGB", size, "red").save(path)
 
 
+class _MediaJobHeldElsewhere:
+    """Hold the media-job lock from another open file description, as the
+    Playground's process would, and report whether a generator started
+    before it was released."""
+
+    def __init__(self, run_job):
+        self.run_job = run_job
+        self.started = threading.Event()
+
+    def generator_started_while_held(self):
+        import fcntl
+        from lib.models import CONFIG_DIR
+        with open(CONFIG_DIR / "media_job.lock", "a") as held:
+            fcntl.flock(held, fcntl.LOCK_EX)
+            worker = threading.Thread(target=self.run_job)
+            worker.start()
+            started_early = self.started.wait(timeout=0.3)
+        worker.join(timeout=10)
+        assert self.started.is_set(), "the job never ran after the lock was released"
+        return started_early
+
+
 def _phone_jpeg(path, stored_size, orientation):
     """A JPEG whose EXIF Orientation tag rotates it for display, as phone cameras write them."""
     from PIL import Image
@@ -1239,6 +1261,109 @@ class TestImageSteps:
             _phone_jpeg(tmp / "portrait.jpg", (4032, 3024), orientation=6)
             return tmp / "portrait.jpg"
         assert self._edit(tmp_path, monkeypatch, portrait)[0] == (880, 1168)
+
+    def test_image_and_video_jobs_wait_for_one_running_in_another_process(self, tmp_path, monkeypatch):
+        """The lock was an asyncio.Lock, so a Playground image run could
+        start beside an MCP one (on 32GB, two FLUX 3 runs beside the
+        upsampler don't fit), and local_video took no lock at all."""
+        monkeypatch.setattr(server, "_ALLOWED_ROOTS", (*server._ALLOWED_ROOTS, tmp_path.resolve()))
+        src = tmp_path / "in.png"
+        _png(src)
+        jobs = {
+            "image": (self.KLEIN, lambda: server.local_image(
+                prompt="a fox", output_path=str(tmp_path / "gen.png"), expand_prompt=False)),
+            "edit": (self.KLEIN, lambda: server.local_image_edit(
+                image_path=str(src), prompt="red", output_path=str(tmp_path / "edit.png"),
+                expand_prompt=False)),
+            "video": ("AITRADER/Wan2.2-T2V-A14B-mlx-bf16", lambda: server.local_video(
+                prompt="a fox", output_path=str(tmp_path / "fox.mp4"))),
+        }
+        for name, (model, call) in jobs.items():
+            held = _MediaJobHeldElsewhere(lambda: asyncio.run(call()))
+
+            def fake_generator(cmd, **kw):
+                held.started.set()
+                out = next(cmd[i + 1] for i, a in enumerate(cmd) if a in ("--output", "--output-path"))
+                Path(out).write_bytes(b"out")
+                return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+            with patch.object(server, "pick_model", return_value=(model, "mflux")), \
+                 patch.object(server.subprocess, "run", fake_generator):
+                assert not held.generator_started_while_held(), name
+
+    def test_cancelling_a_queued_job_does_not_stall_the_server(self):
+        """The waiter blocked in flock() on a thread-pool thread; cancelling
+        it closed the lock file on the event-loop thread, and macOS blocks
+        that close() until the other process lets go. Every MCP tool froze
+        for the rest of the other job (Esc in Claude Code is enough)."""
+        import sys
+        from lib.media_jobs import MEDIA_JOB_LOCK_FILE
+        holder = subprocess.Popen(
+            [sys.executable, "-c",
+             "import fcntl, sys, time\n"
+             "lock = open(sys.argv[1], 'a'); fcntl.flock(lock, fcntl.LOCK_EX)\n"
+             "print('held', flush=True); time.sleep(3)",
+             str(MEDIA_JOB_LOCK_FILE)], stdout=subprocess.PIPE, text=True)
+        try:
+            assert holder.stdout.readline().strip() == "held"
+
+            async def queued_job():
+                async with server._one_media_job_at_a_time():
+                    raise AssertionError("got the lock while another process held it")
+
+            async def cancel_while_queued():
+                waiter = asyncio.create_task(queued_job())
+                await asyncio.sleep(0.3)
+                waiter.cancel()
+                started = time.monotonic()
+                with pytest.raises(asyncio.CancelledError):
+                    await waiter
+                return time.monotonic() - started
+
+            assert asyncio.run(cancel_while_queued()) < 1.0
+        finally:
+            holder.kill()
+            holder.wait()
+
+    def test_a_cancelled_job_holds_the_lock_until_its_generator_exits(self, tmp_path, monkeypatch):
+        """Cancelling the call doesn't stop mflux in its thread; releasing
+        the lock then let the next job load a model beside it."""
+        import fcntl
+        from lib.media_jobs import MEDIA_JOB_LOCK_FILE
+        monkeypatch.setattr(server, "_ALLOWED_ROOTS", (*server._ALLOWED_ROOTS, tmp_path.resolve()))
+        running, finish = threading.Event(), threading.Event()
+
+        def slow_mflux(cmd, **kw):
+            running.set()
+            finish.wait(timeout=10)
+            Path(cmd[cmd.index("--output") + 1]).write_bytes(b"PNG")
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+        def lock_is_free():
+            with open(MEDIA_JOB_LOCK_FILE, "a") as probe:
+                try:
+                    fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    return True
+                except BlockingIOError:
+                    return False
+
+        async def cancel_mid_job():
+            job = asyncio.create_task(server.local_image(
+                prompt="a fox", output_path=str(tmp_path / "fox.png"), expand_prompt=False))
+            while not running.is_set():
+                await asyncio.sleep(0.05)
+            job.cancel()
+            await asyncio.sleep(0.3)
+            held_after_cancel = not lock_is_free()
+            finish.set()
+            with pytest.raises(asyncio.CancelledError):
+                await job
+            return held_after_cancel
+
+        with patch.object(server, "pick_model", return_value=(self.KLEIN, "mflux")), \
+             patch.object(server.subprocess, "run", slow_mflux):
+            assert asyncio.run(cancel_mid_job())
+        assert lock_is_free()
 
     def test_a_model_whose_mflux_binary_is_missing_falls_back(self, tmp_path, monkeypatch):
         """A machine whose mflux upgrade failed still downloads FLUX 3, and

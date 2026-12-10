@@ -1356,6 +1356,42 @@ class TestRoutes:
             assert f"{binary} is not installed" in data["error"], data
             assert f"mflux=={ps.MFLUX_VERSION}" in data["error"], data
 
+    def test_api_test_media_jobs_wait_for_one_running_in_another_process(self, client, tmp_path):
+        """The MCP's one-image-at-a-time lock didn't reach the Playground,
+        so a Playground run could start beside an MCP one."""
+        import fcntl
+        import threading
+        from PIL import Image
+        from lib.models import CONFIG_DIR
+        src = tmp_path / "in.png"
+        Image.new("RGB", (64, 64), "red").save(src)
+        klein, wan = "black-forest-labs/FLUX.2-klein-4B", "AITRADER/Wan2.2-T2V-A14B-mlx-bf16"
+        models = {**FAKE_MODELS, wan: {**FAKE_MODELS[klein], "name": wan, "backend": "mlx-video"}}
+        prefs = {"image_gen": [klein], "image_edit": [klein], "video": [wan]}
+        for tool in ("image_gen", "image_edit", "video"):
+            started = threading.Event()
+
+            def fake_generator(cmd, **kw):
+                started.set()
+                out = next(cmd[i + 1] for i, a in enumerate(cmd) if a in ("--output", "--output-path"))
+                Path(out).write_bytes(b"out")
+                return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+            with patch.object(ps, "get_all_models", return_value=models), \
+                 patch.object(ps, "load_default_prefs", return_value=prefs), \
+                 patch.object(ps, "_is_safe_test_path", return_value=True), \
+                 patch.object(ps.subprocess, "run", fake_generator):
+                # Its own client: the fixture's keeps request contexts on the main thread.
+                worker = threading.Thread(target=lambda: ps.app.test_client().post("/api/test", json={
+                    "tool": tool, "prompt": "a fox", "image_path": str(src) if tool == "image_edit" else ""}))
+                with open(CONFIG_DIR / "media_job.lock", "a") as held:
+                    fcntl.flock(held, fcntl.LOCK_EX)
+                    worker.start()
+                    started_early = started.wait(timeout=0.3)
+                worker.join(timeout=10)
+            assert started.is_set(), f"{tool} never ran after the lock was released"
+            assert not started_early, tool
+
     def test_api_test_image_tools_leave_steps_to_mflux(self, client, tmp_path):
         """mflux runs each model at its own schedule (klein 4, FLUX 3 16);
         the playground's fixed 20 and 8 overrode it."""

@@ -12,17 +12,20 @@ Claude reasons; local models do heavy lifting.
 import anyio
 import asyncio
 import base64
+import fcntl
 import json
 import logging
 import os
 import re
 import subprocess
-import tempfile
 import sys
+import tempfile
 import threading
 import time
 import uuid
 from collections import OrderedDict, defaultdict
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from pathlib import Path
 
 import httpx
@@ -32,6 +35,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from lib import activity
 from lib.chat_replies import ds4_answer, mlx_answer, ollama_answer
 from lib.image_prompts import needs_prompt_upsampling, upsampled_prompt, upsampler_request
+from lib.media_jobs import open_media_job_lock
 from lib.stt import transcribe_in_process
 from lib.tts import synthesize_speech
 from lib.hf_scanner import (
@@ -1299,9 +1303,39 @@ async def local_computer_use(
     return f"{warning}{meta}\n\n{result}"
 
 
-# Upsampling and drawing hold the GPU together: on a 32GB Mac two FLUX 3
-# runs beside an 18GB upsampler don't fit, and callers fan out.
-_ONE_IMAGE_AT_A_TIME = asyncio.Lock()
+# This process's waiters queue here; the flock keeps other processes out.
+_MEDIA_JOBS_HERE = asyncio.Lock()
+_MEDIA_JOB_LOCK_POLL_S = 0.25
+
+
+@asynccontextmanager
+async def _one_media_job_at_a_time() -> AsyncIterator[None]:
+    """Upsampling and drawing hold the GPU together, and callers fan out;
+    the flock (lib/media_jobs.py) keeps the Playground's jobs out too.
+
+    Polled, not a blocking flock() on a worker thread: cancelling that
+    waiter closed the file on the event-loop thread, and macOS blocks that
+    close() until the other process lets go, freezing every tool."""
+    async with _MEDIA_JOBS_HERE:
+        with open_media_job_lock() as lock:
+            while True:
+                try:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    await asyncio.sleep(_MEDIA_JOB_LOCK_POLL_S)
+            yield
+
+
+async def _until_it_exits(generator_run: asyncio.Future):
+    """Await mflux or mlx-video running on a worker thread. Cancelling the
+    call doesn't stop it there, so a cancelled call keeps the media lock
+    until the generator exits; the next job would otherwise load beside it."""
+    try:
+        return await asyncio.shield(generator_run)
+    except asyncio.CancelledError:
+        await asyncio.wait([generator_run])
+        raise
 
 
 def _image_candidates(task: str, override: str | None) -> list[str]:
@@ -1371,7 +1405,7 @@ async def local_image(
 
     logging.info("generate image %s (%s): %s", selected, backend, prompt[:50])
 
-    async with _ONE_IMAGE_AT_A_TIME:
+    async with _one_media_job_at_a_time():
         caption_note = ""
         if expand_prompt and needs_prompt_upsampling(selected):
             try:
@@ -1387,11 +1421,11 @@ async def local_image(
                 loop = asyncio.get_event_loop()
                 binary, extra_args = mflux_command(selected)
                 try:
-                    proc = await loop.run_in_executor(None, lambda: subprocess.run(
+                    proc = await _until_it_exits(loop.run_in_executor(None, lambda: subprocess.run(
                         [binary, *extra_args, "--prompt", prompt, "--output", output_path],
                         capture_output=True, text=True, timeout=600,
                         env={**os.environ, "PATH": f"/opt/homebrew/bin:{os.environ.get('PATH', '')}"},
-                    ))
+                    )))
                     if proc.returncode != 0:
                         return f"Error: {binary} failed:\n{proc.stderr[-500:]}"
                 except FileNotFoundError:
@@ -1497,7 +1531,7 @@ async def _edit_image(selected: str, backend: str, source: str, prompt: str, out
                       strength: float, steps: int | None, seed: int | None, expand_prompt: bool) -> str:
     logging.info("edit image %s: %s", selected, prompt[:60])
 
-    async with _ONE_IMAGE_AT_A_TIME:
+    async with _one_media_job_at_a_time():
         caption_note = ""
         if expand_prompt and needs_prompt_upsampling(selected):
             image_b64 = base64.b64encode(Path(source).read_bytes()).decode()
@@ -1527,10 +1561,10 @@ async def _edit_image(selected: str, backend: str, source: str, prompt: str, out
 
             loop = asyncio.get_event_loop()
             try:
-                proc = await loop.run_in_executor(None, lambda: subprocess.run(
+                proc = await _until_it_exits(loop.run_in_executor(None, lambda: subprocess.run(
                     cmd, capture_output=True, text=True, timeout=600,
                     env={**os.environ, "PATH": f"/opt/homebrew/bin:{os.environ.get('PATH', '')}"},
-                ))
+                )))
                 if proc.returncode != 0:
                     return f"Error: {edit.binary} failed:\n{proc.stderr[-500:]}"
             except FileNotFoundError:
@@ -1597,77 +1631,78 @@ async def local_video(
     mode = "audio" if audio_genre else ("i2v" if image_path else "t2v")
     logging.info("generate video %s (%s, %s): %s", selected, backend, mode, prompt[:50])
 
-    with _gpu_request("mlx", f"video:{selected}"):
-        warning = _gpu_contention_warning("mlx")
-        loop = asyncio.get_event_loop()
+    async with _one_media_job_at_a_time():
+        with _gpu_request("mlx", f"video:{selected}"):
+            warning = _gpu_contention_warning("mlx")
+            loop = asyncio.get_event_loop()
 
-        if mode == "audio":
-            # mlx-video-with-audio: LTX-2 with synchronized audio
-            cmd = [
-                sys.executable, "-m", "mlx_video.generate_av",
-                "--prompt", prompt,
-                "--output-path", output_path,
-            ]
-            if width:
-                cmd.extend(["--width", str(width)])
-            if height:
-                cmd.extend(["--height", str(height)])
-            if num_frames:
-                cmd.extend(["--num-frames", str(num_frames)])
-            timeout = 1200
-        elif "ltx" in selected.lower():
-            # LTX-2 via mlx-video
-            cmd = [
-                sys.executable, "-m", "mlx_video.generate",
-                "--prompt", prompt,
-                "--output-path", output_path,
-            ]
-            if image_path:
-                cmd.extend(["--image", image_path])
-            if width:
-                cmd.extend(["--width", str(width)])
-            if height:
-                cmd.extend(["--height", str(height)])
-            if num_frames:
-                cmd.extend(["--num-frames", str(num_frames)])
-            timeout = 900
-        else:
-            # Wan2.x via mlx-video — generate_wan wants a filesystem path,
-            # so resolve the HF repo id to its local snapshot directory.
-            snapshot = hf_newest_snapshot(selected)
-            if snapshot is None:
-                return (f"Error: video model {selected} is not downloaded locally. "
-                        f"Pull it with `hf download {selected}` or from the profiles page.")
-            not_ready = check_wan_snapshot_ready(snapshot)
-            if not_ready:
-                return (f"Error: video model {selected} is still downloading "
-                        f"({not_ready}). Wait for the Downloads panel to hit "
-                        f"100% and try again.")
-            cmd = [
-                sys.executable, "-m", "mlx_video.generate_wan",
-                "--model-dir", str(snapshot),
-                "--prompt", prompt,
-                "--output-path", output_path,
-            ]
-            if image_path:
-                cmd.extend(["--image", image_path])
-            if width:
-                cmd.extend(["--width", str(width)])
-            if height:
-                cmd.extend(["--height", str(height)])
-            if num_frames:
-                cmd.extend(["--num-frames", str(num_frames)])
-            timeout = 900
+            if mode == "audio":
+                # mlx-video-with-audio: LTX-2 with synchronized audio
+                cmd = [
+                    sys.executable, "-m", "mlx_video.generate_av",
+                    "--prompt", prompt,
+                    "--output-path", output_path,
+                ]
+                if width:
+                    cmd.extend(["--width", str(width)])
+                if height:
+                    cmd.extend(["--height", str(height)])
+                if num_frames:
+                    cmd.extend(["--num-frames", str(num_frames)])
+                timeout = 1200
+            elif "ltx" in selected.lower():
+                # LTX-2 via mlx-video
+                cmd = [
+                    sys.executable, "-m", "mlx_video.generate",
+                    "--prompt", prompt,
+                    "--output-path", output_path,
+                ]
+                if image_path:
+                    cmd.extend(["--image", image_path])
+                if width:
+                    cmd.extend(["--width", str(width)])
+                if height:
+                    cmd.extend(["--height", str(height)])
+                if num_frames:
+                    cmd.extend(["--num-frames", str(num_frames)])
+                timeout = 900
+            else:
+                # Wan2.x via mlx-video — generate_wan wants a filesystem path,
+                # so resolve the HF repo id to its local snapshot directory.
+                snapshot = hf_newest_snapshot(selected)
+                if snapshot is None:
+                    return (f"Error: video model {selected} is not downloaded locally. "
+                            f"Pull it with `hf download {selected}` or from the profiles page.")
+                not_ready = check_wan_snapshot_ready(snapshot)
+                if not_ready:
+                    return (f"Error: video model {selected} is still downloading "
+                            f"({not_ready}). Wait for the Downloads panel to hit "
+                            f"100% and try again.")
+                cmd = [
+                    sys.executable, "-m", "mlx_video.generate_wan",
+                    "--model-dir", str(snapshot),
+                    "--prompt", prompt,
+                    "--output-path", output_path,
+                ]
+                if image_path:
+                    cmd.extend(["--image", image_path])
+                if width:
+                    cmd.extend(["--width", str(width)])
+                if height:
+                    cmd.extend(["--height", str(height)])
+                if num_frames:
+                    cmd.extend(["--num-frames", str(num_frames)])
+                timeout = 900
 
-        try:
-            proc = await loop.run_in_executor(None, lambda: subprocess.run(
-                cmd, capture_output=True, text=True, timeout=timeout,
-                env={**os.environ, "PATH": f"/opt/homebrew/bin:{os.environ.get('PATH', '')}"},
-            ))
-            if proc.returncode != 0:
-                return f"Error: video generation failed:\n{proc.stderr[-500:]}"
-        except subprocess.TimeoutExpired:
-            return f"Error: video generation timed out after {timeout // 60} minutes."
+            try:
+                proc = await _until_it_exits(loop.run_in_executor(None, lambda: subprocess.run(
+                    cmd, capture_output=True, text=True, timeout=timeout,
+                    env={**os.environ, "PATH": f"/opt/homebrew/bin:{os.environ.get('PATH', '')}"},
+                )))
+                if proc.returncode != 0:
+                    return f"Error: video generation failed:\n{proc.stderr[-500:]}"
+            except subprocess.TimeoutExpired:
+                return f"Error: video generation timed out after {timeout // 60} minutes."
 
     if not Path(output_path).exists():
         return f"Error: output video was not created at {output_path}"

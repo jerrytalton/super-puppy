@@ -38,6 +38,7 @@ from lib import activity
 from lib import audit
 from lib.chat_replies import ds4_answer, mlx_answer, ollama_answer
 from lib.image_prompts import needs_prompt_upsampling, upsampled_prompt, upsampler_request
+from lib.media_jobs import one_media_job_at_a_time
 from lib.stt import transcribe_in_process
 from lib.tts import synthesize_speech
 from lib.hf_scanner import (
@@ -3087,6 +3088,9 @@ _TEST_HANDLERS = {
     "decide": _handle_test_decide,
 }
 
+# One at a time across this and the MCP server (lib/media_jobs.py).
+_MEDIA_JOB_TOOLS = {"image_edit", "image_gen", "video"}
+
 
 @app.route("/api/test", methods=["POST"])
 def api_test():
@@ -3144,6 +3148,9 @@ def api_test():
         return response
 
     try:
+        if tool in _MEDIA_JOB_TOOLS:
+            with one_media_job_at_a_time():
+                return handler(body, pick)
         return handler(body, pick)
     except requests.RequestException as e:
         return jsonify({"error": f"{tool}: {_requests_error_detail(e)}"}), 500
