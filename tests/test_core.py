@@ -3,6 +3,7 @@
 import importlib
 import importlib.util
 import json
+import os
 import socket
 import subprocess
 import threading
@@ -2158,11 +2159,22 @@ def _gated_flux3_run(app, downloads):
          patch.object(menubar, "get_ollama_models", return_value=[]), \
          patch.object(menubar, "profile_mlx_subfolder_models", return_value=set()), \
          patch.object(menubar, "hf_repo_cached", side_effect=lambda repo: repo != flux3), \
-         patch.object(menubar.LocalModelsApp, "_autopull_hf",
-                      lambda self, repo, extra_args=(), verify=None: downloads), \
+         patch.object(menubar.LocalModelsApp, "_autopull_hf", _downloads_that(downloads)), \
          patch.object(menubar.rumps, "notification") as notify:
         app._autopull_worker()
     return [c.args[1:] for c in notify.call_args_list]
+
+
+def _downloads_that(outcome):
+    def download(self, repo, extra_args=(), verify=None):
+        if isinstance(outcome, Exception):
+            raise outcome
+        return outcome
+    return download
+
+
+def _refused():
+    return menubar.HfAccessRefusedError("black-forest-labs/flux-3-image-klein")
 
 
 @pytest.fixture
@@ -2179,7 +2191,7 @@ def test_a_failed_gated_download_says_where_to_accept_the_license(fresh_license_
     """A 401 on FLUX 3 isn't fixed by retrying hourly: the machine's HF
     login has to accept the license. A generic "download failed" leaves the
     tier on its fallback indefinitely with nobody told why."""
-    notices = _gated_flux3_run(_flux3_app(), downloads=False)
+    notices = _gated_flux3_run(_flux3_app(), downloads=_refused())
     messages = [text for _title, text in notices]
     assert any("https://huggingface.co/black-forest-labs/flux-3-image-klein" in m
                and "hf auth login" in m for m in messages), messages
@@ -2190,15 +2202,75 @@ def test_the_license_notice_is_not_repeated_after_a_restart(fresh_license_notice
     and a user who can't accept a non-commercial license could only stop
     it by turning off every download."""
     first_run = ["Downloading new models", "Accept a model license"]
-    assert [title for title, _ in _gated_flux3_run(_flux3_app(), downloads=False)] == first_run
-    assert _gated_flux3_run(_flux3_app(), downloads=False) == []
+    assert [title for title, _ in _gated_flux3_run(_flux3_app(), downloads=_refused())] == first_run
+    assert _gated_flux3_run(_flux3_app(), downloads=_refused()) == []
 
 
 def test_the_license_notice_returns_once_the_license_was_accepted_and_lost(fresh_license_notices):
     first_run = ["Downloading new models", "Accept a model license"]
-    assert [title for title, _ in _gated_flux3_run(_flux3_app(), downloads=False)] == first_run
+    assert [title for title, _ in _gated_flux3_run(_flux3_app(), downloads=_refused())] == first_run
     assert [title for title, _ in _gated_flux3_run(_flux3_app(), downloads=True)] == ["Models ready"]
-    assert [title for title, _ in _gated_flux3_run(_flux3_app(), downloads=False)] == first_run
+    assert [title for title, _ in _gated_flux3_run(_flux3_app(), downloads=_refused())] == first_run
+
+
+def test_a_gated_download_that_fails_for_another_reason_is_not_a_license_problem(fresh_license_notices):
+    """Every failure of a gated repo was reported as an unaccepted license
+    and then silenced for good: a full disk or a dropped connection on the
+    20GB FLUX 3 download sent the user to accept a license they had."""
+    notices = _gated_flux3_run(_flux3_app(), downloads=False)
+    assert [title for title, _ in notices] == ["Downloading new models", "Model download failed"]
+    assert not menubar.LICENSE_NOTICES_FILE.exists()
+
+
+class TestHfDownloadRefusals:
+    """_autopull_hf tells a Hub refusal from any other failure by what
+    `hf download` printed on this attempt."""
+
+    GATED_HF2 = "Error: Access denied. Model 'acme/gated' requires approval."
+    GATED_HF1 = ("huggingface_hub.errors.GatedRepoError: 403 Client Error.\n\n"
+                 "Cannot access gated repo for url https://huggingface.co/api/models/acme/gated.")
+    DISK_FULL = "OSError: [Errno 28] No space left on device"
+
+    @pytest.fixture
+    def fake_hf(self, tmp_path, monkeypatch):
+        bin_dir = tmp_path / "bin"
+        bin_dir.mkdir()
+        monkeypatch.setenv("PATH", f"{bin_dir}:{os.environ['PATH']}")
+        calls = tmp_path / "calls"
+        repo = f"sp-test/{tmp_path.name}"
+        log = Path(f"/tmp/autopull_hf_{repo.replace('/', '_')}.log")
+
+        def printing(output):
+            script = bin_dir / "hf"
+            script.write_text(f"#!/bin/sh\necho call >> {calls}\ncat >&2 <<'OUT'\n{output}\nOUT\nexit 1\n")
+            script.chmod(0o755)
+            return repo
+
+        yield printing, (lambda: calls.read_text().count("call") if calls.exists() else 0), log
+        log.unlink(missing_ok=True)
+
+    def _app(self):
+        return _version_check_app(0, {})
+
+    @pytest.mark.parametrize("output", [GATED_HF2, GATED_HF1])
+    def test_a_gated_refusal_raises_without_the_plain_http_retry(self, fake_hf, output):
+        printing, attempts, _log = fake_hf
+        with pytest.raises(menubar.HfAccessRefusedError):
+            self._app()._autopull_hf(printing(output))
+        assert attempts() == 1
+
+    def test_any_other_failure_is_a_failed_download(self, fake_hf):
+        printing, attempts, _log = fake_hf
+        assert self._app()._autopull_hf(printing(self.DISK_FULL)) is False
+        assert attempts() == 2
+
+    def test_an_earlier_refusal_in_the_log_does_not_count(self, fake_hf):
+        """The log is appended across runs; a license since accepted must
+        not make today's full disk read as a refusal."""
+        printing, _attempts, log = fake_hf
+        repo = printing(self.DISK_FULL)
+        log.write_text(self.GATED_HF2 + "\n")
+        assert self._app()._autopull_hf(repo) is False
 
 
 def test_moving_off_32gb_turns_thinking_back_on():

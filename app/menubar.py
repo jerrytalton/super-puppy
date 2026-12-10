@@ -1036,6 +1036,17 @@ class OllamaTooOldError(Exception):
     """Ollama refused a pull because the model needs a newer Ollama."""
 
 
+# What `hf download` prints when the Hub refuses this Mac's login a repo:
+# a gated repo whose license it hasn't accepted (hf 2: "requires
+# approval"; hf 1: the GatedRepoError traceback), or an expired login (401).
+HF_ACCESS_REFUSED_MARKERS = ("requires approval", "GatedRepoError", "Cannot access gated repo",
+                             "401 Client Error", "403 Client Error")
+
+
+class HfAccessRefusedError(Exception):
+    """The Hub refused a download: license not accepted, or no valid login."""
+
+
 def ollama_version_tuple(version):
     """'0.40.21' -> (0, 40, 21); None when there's no release number.
 
@@ -2016,7 +2027,7 @@ class LocalModelsApp(rumps.App):
                 "Super Puppy", "Downloading new models",
                 f"This profile's picks changed — pulling {', '.join(announce)} "
                 "in the background (progress in the menu).")
-        pulled, failed = [], []
+        pulled, failed, refused_by_hf = [], [], []
         for name in due:
             if self._autopull_cancel.is_set():
                 # Canceled: cool down the rest of the batch too, so the
@@ -2027,6 +2038,7 @@ class LocalModelsApp(rumps.App):
             self._autopull_current = (name, None if is_hf else 0)
             logging.info("autopull: pulling %s", name)
             refused = False
+            hf_refused = False
             try:
                 if name in MLX_SUBFOLDER_REPOS:
                     ok = self._autopull_mlx_subfolder(name)
@@ -2037,6 +2049,10 @@ class LocalModelsApp(rumps.App):
             except OllamaTooOldError:
                 logging.warning("autopull: %s needs a newer Ollama", name)
                 refused = True
+                ok = False
+            except HfAccessRefusedError:
+                logging.warning("autopull: HuggingFace refused %s to this Mac's login", name)
+                hf_refused = True
                 ok = False
             except Exception as e:
                 logging.warning("autopull: %s failed: %s", name, e)
@@ -2056,6 +2072,8 @@ class LocalModelsApp(rumps.App):
                         # Down right after refusing: no version to pin the
                         # verdict on, so retry once Ollama is back instead.
                         self._autopull_failed_at.pop(name, None)
+                elif hf_refused:
+                    refused_by_hf.append(name)
                 elif not self._autopull_cancel.is_set():
                     failed.append(name)
             self._autopull_current = None
@@ -2069,20 +2087,19 @@ class LocalModelsApp(rumps.App):
         if pulled:
             rumps.notification("Super Puppy", "Models ready",
                                ", ".join(pulled))
-        unlicensed = [m for m in failed
-                      if m in HF_GATED_REPOS and m not in license_notices]
+        unlicensed = [m for m in refused_by_hf if m not in license_notices]
         licensed = license_notices.intersection(pulled)
         if unlicensed or licensed:
             LICENSE_NOTICES_FILE.write_text(json.dumps(
                 sorted((license_notices | set(unlicensed)) - licensed)))
         for repo in unlicensed:
+            fallback = " Until then its fallback model is used." if repo in HF_GATED_REPOS else ""
             rumps.notification(
                 "Super Puppy", "Accept a model license",
                 f"{repo} is gated: log this Mac in to HuggingFace (hf auth "
-                f"login) and accept its license at https://huggingface.co/{repo}. "
-                "Until then its fallback model is used. This notice won't repeat.")
-        other_failures = [m for m in failed if m not in HF_GATED_REPOS
-                          and m not in self._autopull_fail_notified]
+                f"login) and accept its license at https://huggingface.co/{repo}."
+                f"{fallback} This notice won't repeat.")
+        other_failures = [m for m in failed if m not in self._autopull_fail_notified]
         self._autopull_fail_notified.update(other_failures)
         if other_failures:
             rumps.notification(
@@ -2258,6 +2275,7 @@ class LocalModelsApp(rumps.App):
         for env_extra in ({}, {"HF_HUB_DISABLE_XET": "1"}):
             if self._autopull_cancel.is_set():
                 return False
+            this_attempt_starts = os.path.getsize(log_path) if os.path.exists(log_path) else 0
             with open(log_path, "ab") as log:
                 proc = subprocess.Popen(
                     ["hf", "download", repo, *extra_args],
@@ -2279,6 +2297,12 @@ class LocalModelsApp(rumps.App):
                 return verify() if verify else hf_repo_cached(repo)
             logging.warning("autopull: hf download %s rc=%s (see %s)",
                             repo, proc.returncode, log_path)
+            with open(log_path, "rb") as log:
+                log.seek(this_attempt_starts)
+                output = log.read().decode("utf-8", errors="replace")
+            if any(marker in output for marker in HF_ACCESS_REFUSED_MARKERS):
+                # Retrying without xet would only be refused again.
+                raise HfAccessRefusedError(repo)
         return False
 
     def _autopull_stream(self, base_url, name):
