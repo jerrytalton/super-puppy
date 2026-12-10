@@ -1281,6 +1281,30 @@ class TestRoutes:
         assert "error" not in data, data
         assert self.received[-1] == (880, 1168)
 
+    def test_api_test_skips_image_models_whose_mflux_binary_is_missing(self, tmp_path, monkeypatch):
+        bin_dir = tmp_path / "bin"
+        bin_dir.mkdir()
+        for name in ("mflux-generate-flux2", "mflux-generate-flux2-edit"):
+            (bin_dir / name).write_text("#!/bin/sh\n")
+            (bin_dir / name).chmod(0o755)
+        monkeypatch.setenv("PATH", str(bin_dir))
+        flux3, klein = "black-forest-labs/flux-3-image-klein", "black-forest-labs/FLUX.2-klein-4B"
+        models = {**FAKE_MODELS, flux3: {**FAKE_MODELS[klein], "name": flux3}}
+        with patch.object(ps, "get_all_models", return_value=models), \
+             patch.object(ps, "load_default_prefs",
+                          return_value={"image_gen": [flux3, klein], "image_edit": [flux3, klein]}):
+            assert ps._pick_model_for_task("image_gen")[0] == klein
+            assert ps._pick_model_for_task("image_edit")[0] == klein
+
+    def test_api_test_with_no_mflux_says_to_install_it(self, client, tmp_path, monkeypatch):
+        monkeypatch.setenv("PATH", str(tmp_path))
+        for tool, binary in (("image_gen", "mflux-generate-flux3"), ("image_edit", "mflux-generate-flux3-edit")):
+            data, commands, _ = self._run_image_tool(
+                client, tmp_path, tool, "black-forest-labs/flux-3-image-klein")
+            assert commands == []
+            assert f"{binary} is not installed" in data["error"], data
+            assert f"mflux=={ps.MFLUX_VERSION}" in data["error"], data
+
     def test_api_test_image_tools_leave_steps_to_mflux(self, client, tmp_path):
         """mflux runs each model at its own schedule (klein 4, FLUX 3 16);
         the playground's fixed 20 and 8 overrode it."""

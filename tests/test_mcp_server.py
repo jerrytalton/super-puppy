@@ -1140,6 +1140,42 @@ class TestImageSteps:
             return tmp / "portrait.jpg"
         assert self._edit(tmp_path, monkeypatch, portrait)[0] == (880, 1168)
 
+    def test_a_model_whose_mflux_binary_is_missing_falls_back(self, tmp_path, monkeypatch):
+        """A machine whose mflux upgrade failed still downloads FLUX 3, and
+        picking it meant every image call failed while klein would run."""
+        bin_dir = tmp_path / "bin"
+        bin_dir.mkdir()
+        for name in ("mflux-generate-flux2", "mflux-generate-flux2-edit"):
+            (bin_dir / name).write_text("#!/bin/sh\n")
+            (bin_dir / name).chmod(0o755)
+        monkeypatch.setenv("PATH", str(bin_dir))
+        monkeypatch.setattr(server, "_models", {
+            name: {"backend": "mflux", "task": task}
+            for name in (self.FLUX3, self.KLEIN) for task in ("image_gen",)})
+        monkeypatch.setattr(server, "load_mcp_prefs", lambda: {
+            "image_gen": [self.FLUX3, self.KLEIN], "image_edit": [self.FLUX3, self.KLEIN]})
+        assert server.pick_model("image_gen") == (self.KLEIN, "mflux")
+        assert server.pick_model("image_edit") == (self.KLEIN, "mflux")
+
+    def test_with_no_mflux_the_image_tools_say_to_install_it(self, tmp_path, monkeypatch):
+        """The pickers skip models whose mflux binary is missing, so with no
+        mflux at all nothing is eligible; "no model available" sent users
+        looking for weights they already had."""
+        monkeypatch.setattr(server, "_ALLOWED_ROOTS", (*server._ALLOWED_ROOTS, tmp_path.resolve()))
+        monkeypatch.setenv("PATH", str(tmp_path))
+        monkeypatch.setattr(server, "_models", {
+            name: {"backend": "mflux", "task": "image_gen"} for name in (self.FLUX3, self.KLEIN)})
+        monkeypatch.setattr(server, "load_mcp_prefs", lambda: {
+            "image_gen": [self.FLUX3, self.KLEIN], "image_edit": [self.FLUX3, self.KLEIN]})
+        src = tmp_path / "in.png"
+        _png(src)
+        results = [asyncio.run(server.local_image(prompt="a fox", expand_prompt=False)),
+                   asyncio.run(server.local_image_edit(image_path=str(src), prompt="red",
+                                                       expand_prompt=False))]
+        for result, binary in zip(results, ("mflux-generate-flux3", "mflux-generate-flux3-edit")):
+            assert f"{binary} is not installed" in result, result
+            assert f"mflux=={server.MFLUX_VERSION}" in result, result
+
     def test_a_missing_mflux_binary_says_how_to_install_it(self, tmp_path, monkeypatch):
         """A machine whose mflux upgrade failed has FLUX 3 weights but no
         mflux-generate-flux3; a bare errno tells the user nothing."""

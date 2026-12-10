@@ -78,7 +78,8 @@ from lib.models import (
     ds4_installed,
     ds4_live_context,
     hf_model_backend,
-    image_backend_eligible as _image_backend_eligible,
+    image_candidate_eligible,
+    uninstalled_mflux_binary,
     is_cohere_transcribe,
     merge_profile_picks as _merge_profile_picks,
     mflux_edit_command as _mflux_edit_command,
@@ -2244,7 +2245,7 @@ def _pick_model_for_task(task, language=None):
     if task == "vision":
         is_eligible = lambda name, _b: models.get(name, {}).get("has_vision", False)
     elif task in ("image_gen", "image_edit"):
-        is_eligible = _image_backend_eligible
+        is_eligible = image_candidate_eligible(task)
     elif task == "transcription":
         is_eligible = lambda name, _b: transcription_model_handles(name, language)
     result = _pick_model_from_prefs(
@@ -3119,6 +3120,12 @@ def api_test():
         model, backend, stale_warning = _pick_model_for_task(task, language)
         if stale_warning:
             override_warning.append(stale_warning)
+        if not model and task in ("image_gen", "image_edit"):
+            candidates = ([override] if override else []) + load_default_prefs().get(task, [])
+            binary = uninstalled_mflux_binary(task, candidates)
+            if binary:
+                raise ValueError(f"{binary} is not installed, or this mflux predates it. Install with: "
+                                 f"uv tool install --python 3.12 mflux=={MFLUX_VERSION}")
         if not model:
             raise ValueError(f"No model available for task '{task}' — check that Ollama/MLX are running and models are loaded")
         return model, backend

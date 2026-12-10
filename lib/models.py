@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import math
 import os
+import shutil
 import re
 from collections.abc import Callable
 from pathlib import Path
@@ -407,6 +408,36 @@ def image_backend_eligible(_name: str, backend: str) -> bool:
     the task, exactly as the vision gate does for tower-less tags.
     """
     return backend == HF_TASK_BACKENDS["image_gen"]
+
+
+
+def mflux_binary(task: str, model_id: str) -> str:
+    return mflux_command(model_id)[0] if task == "image_gen" else mflux_edit_command(model_id).binary
+
+
+def mflux_installed(binary: str) -> bool:
+    # The servers run mflux with Homebrew's bin ahead of their own PATH.
+    return shutil.which(binary, path=f"/opt/homebrew/bin{os.pathsep}{os.environ.get('PATH', '')}") is not None
+
+
+def image_candidate_eligible(task: str) -> Callable[[str, str], bool]:
+    """The image pickers' gate: an mflux backend, and mflux's binary for
+    this model and task installed. A machine whose mflux upgrade failed still
+    downloads newer weights (FLUX 3, Ming) whose binaries only the pinned
+    mflux ships; picking them failed every call while klein would run."""
+    def eligible(name: str, backend: str) -> bool:
+        return image_backend_eligible(name, backend) and mflux_installed(mflux_binary(task, name))
+    return eligible
+
+
+def uninstalled_mflux_binary(task: str, candidates: list[str]) -> str | None:
+    """The first candidate's mflux binary that isn't installed: when the
+    gate leaves an image task nothing to pick, that's what to install."""
+    for model_id in candidates:
+        binary = mflux_binary(task, model_id)
+        if not mflux_installed(binary):
+            return binary
+    return None
 
 
 def resolve_pref_candidate(

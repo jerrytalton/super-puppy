@@ -60,7 +60,8 @@ from lib.models import (
     ds4_installed,
     ds4_live_context,
     hf_model_backend,
-    image_backend_eligible,
+    image_candidate_eligible,
+    uninstalled_mflux_binary,
     is_cohere_transcribe,
     MFLUX_VERSION,
     write_edit_source,
@@ -708,7 +709,7 @@ def pick_model(task: str, override: str | None = None,
     if task == "vision":
         is_eligible = lambda name, _backend: _models.get(name, {}).get("vision", False)
     elif task in ("image_gen", "image_edit"):
-        is_eligible = image_backend_eligible
+        is_eligible = image_candidate_eligible(task)
     elif task == "transcription":
         is_eligible = lambda name, _backend: transcription_model_handles(name, language)
 
@@ -1338,6 +1339,11 @@ async def local_computer_use(
 _ONE_IMAGE_AT_A_TIME = asyncio.Lock()
 
 
+def _image_candidates(task: str, override: str | None) -> list[str]:
+    prefs = load_mcp_prefs().get(task) or []
+    return ([override] if override else []) + ([prefs] if isinstance(prefs, str) else list(prefs))
+
+
 def _missing_mflux_error(binary: str) -> str:
     return (f"Error: {binary} is not installed, or this mflux predates it. Install with: "
             f"uv tool install --python 3.12 mflux=={MFLUX_VERSION}")
@@ -1386,6 +1392,9 @@ async def local_image(
     try:
         selected, backend = pick_model("image_gen", model)
     except ValueError:
+        binary = uninstalled_mflux_binary("image_gen", _image_candidates("image_gen", model))
+        if binary:
+            return _missing_mflux_error(binary)
         return "Error: no image generation model available. Need flux2 or similar."
 
     if not output_path:
@@ -1494,6 +1503,9 @@ async def local_image_edit(
     try:
         selected, backend = pick_model("image_edit", model)
     except ValueError:
+        binary = uninstalled_mflux_binary("image_edit", _image_candidates("image_edit", model))
+        if binary:
+            return _missing_mflux_error(binary)
         return "Error: no image editing model available."
 
     err = _validate_path(image_path, allowed_exts=_IMAGE_EXTS)
