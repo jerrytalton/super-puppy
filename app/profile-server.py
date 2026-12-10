@@ -1685,16 +1685,18 @@ def api_profiles_save():
     name = body.get("name", "")
     if not name:
         return jsonify({"error": "name required"}), 400
+    # Keep what the editor doesn't show (a preset's fallbacks and warm set):
+    # the pickers and the auto-downloader depend on them.
     profile = {
+        **data["profiles"].get(name, {}),
         "label": body.get("label", name),
         "description": body.get("description", ""),
         "keep_loaded": body.get("keep_loaded", []),
         "tasks": body.get("tasks", {}),
     }
-    if "thinking" in body:
-        profile["thinking"] = body["thinking"]
-    if "max_ram_gb" in body:
-        profile["max_ram_gb"] = body["max_ram_gb"]
+    for key in ("thinking", "max_ram_gb", "fallbacks", "warm"):
+        if key in body:
+            profile[key] = body[key]
     data["profiles"][name] = profile
     save_profiles(data)
     return jsonify({"ok": True})

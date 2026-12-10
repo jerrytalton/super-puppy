@@ -804,6 +804,28 @@ class TestRoutes:
         assert data["profiles"]["custom"]["max_ram_gb"] == 128
         assert data["profiles"]["custom"]["thinking"]["code"] is True
 
+    def test_activating_from_the_ui_keeps_the_presets_fallbacks(self, client, profiles_dir):
+        """profiles.html's Activate posts the whole profile, then activates
+        it. The save kept only the fields the editor shows, so the 32GB
+        tier lost klein-4B behind gated FLUX 3 and Whisper behind Cohere."""
+        from lib.models import FLUX2_KLEIN_4B_REPO
+        profile = client.get("/api/profiles").get_json()["profiles"]["32gb"]
+        with patch.object(ps, "get_all_models", return_value=FAKE_MODELS):
+            client.post("/api/profiles", json={"name": "32gb", **profile})
+            client.post("/api/profiles/32gb/activate")
+        saved = ps.load_profiles()["profiles"]["32gb"]
+        assert saved["fallbacks"] == profile["fallbacks"]
+        assert saved["warm"] == profile["warm"]
+        prefs = ps.load_default_prefs()
+        assert FLUX2_KLEIN_4B_REPO in prefs["image_gen"]
+        assert "whisper-v3-turbo" in prefs["transcription"]
+
+    def test_saving_from_the_editor_keeps_fields_it_does_not_show(self, client, profiles_dir):
+        client.post("/api/profiles", json={"name": "32gb", "label": "32 GB", "tasks": {"code": "qwen3:8b"}})
+        saved = ps.load_profiles()["profiles"]["32gb"]
+        assert saved["tasks"] == {"code": "qwen3:8b"}
+        assert "transcription" in saved["fallbacks"]
+
     def test_api_profiles_save_requires_name(self, client, profiles_dir):
         resp = client.post("/api/profiles", json={"label": "No name"})
         assert resp.status_code == 400
