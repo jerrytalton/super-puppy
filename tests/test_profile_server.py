@@ -245,7 +245,7 @@ class TestPlaygroundChatReplies:
         """Streaming ds4 dispatch must wire the same native thinking
         control as non-streaming: think=False → `"thinking": {"type":
         "disabled"}`, never the broken MLX chat_template_kwargs shim."""
-        lines = [b"data: [DONE]"]
+        lines = [b'data: {"choices":[{"delta":{"content":"hi"}}]}', b"data: [DONE]"]
         resp = MagicMock()
         resp.raise_for_status = MagicMock()
         resp.iter_lines.return_value = iter(lines)
@@ -263,7 +263,7 @@ class TestPlaygroundChatReplies:
         assert "chat_template_kwargs" not in captured["body"]
 
     def test_chat_stream_ds4_think_true_omits_thinking_key(self):
-        lines = [b"data: [DONE]"]
+        lines = [b'data: {"choices":[{"delta":{"content":"hi"}}]}', b"data: [DONE]"]
         resp = MagicMock()
         resp.raise_for_status = MagicMock()
         resp.iter_lines.return_value = iter(lines)
@@ -297,25 +297,6 @@ class TestPlaygroundChatReplies:
         assert "Hel\\u0001lo" in joined or "Hello" in joined.replace("\\u0001", "")
         assert '"done": true' in joined
 
-    def test_chat_stream_ds4_falls_back_to_reasoning_content(self):
-        """The streaming branch must read reasoning_content when content is empty.
-        glm-5.2 on ds4 always thinks, so deltas often have text only in reasoning_content."""
-        lines = [
-            b'data: {"choices":[{"delta":{"reasoning_content":"Think"}}]}',
-            b'data: {"choices":[{"delta":{"reasoning_content":"ing"}}]}',
-            b"data: [DONE]",
-        ]
-        resp = MagicMock()
-        resp.raise_for_status = MagicMock()
-        resp.iter_lines.return_value = iter(lines)
-        with patch.object(ps.requests, "post", return_value=resp):
-            events = list(ps._chat_stream(
-                "glm-5.2", "ds4", [{"role": "user", "content": "hi"}]))
-        joined = "".join(events)
-        assert '"token": "Think"' in joined
-        assert '"token": "ing"' in joined
-        assert '"done": true' in joined
-
     def test_chat_stream_ds4_timeout_is_600_not_300(self):
         """No SSE chunk flows during prefill, and a 131072-ctx prompt measured
         323s of prefill — a 300s first-chunk read timeout kills exactly the
@@ -323,7 +304,7 @@ class TestPlaygroundChatReplies:
         queueing adds to first-byte time). Pin 600 so a regression fails."""
         resp = MagicMock()
         resp.raise_for_status = MagicMock()
-        resp.iter_lines.return_value = iter([b"data: [DONE]"])
+        resp.iter_lines.return_value = iter([b'data: {"choices":[{"delta":{"content":"hi"}}]}', b"data: [DONE]"])
         with patch.object(ps.requests, "post", return_value=resp) as mock_post:
             list(ps._chat_stream(
                 "glm-5.2", "ds4", [{"role": "user", "content": "hi"}]))
@@ -2305,6 +2286,81 @@ class TestDiagnosticsDs4:
              patch.object(ps, "get_all_models", return_value={}):
             d = client.get("/api/diagnostics").get_json()
         assert d["services"]["ds4"] is None
+
+
+class TestStreamedChatReplies:
+    """The Playground's chat tools stream through _chat_stream, which read
+    replies its own way: ds4's reasoning and a Qwen model's reasoning on MLX
+    streamed as the answer, and an Ollama reply with no answer showed as a
+    blank result. It now judges a reply by lib/chat_replies.py, like _chat."""
+
+    MESSAGES = [{"role": "user", "content": "What is 17*23?"}]
+
+    @staticmethod
+    def _stream(model, backend, lines, think=True):
+        resp = MagicMock()
+        resp.iter_lines.return_value = iter(lines)
+        events = []
+        with patch.object(ps.requests, "post", return_value=resp):
+            try:
+                for event in ps._chat_stream(model, backend, TestStreamedChatReplies.MESSAGES, think=think):
+                    events.append(json.loads(event.removeprefix("data: ")))
+            except RuntimeError as e:
+                events.append({"error": str(e)})
+        return events
+
+    @staticmethod
+    def _answer(events):
+        return "".join(e.get("token", "") for e in events)
+
+    @staticmethod
+    def _sse(choice):
+        return b"data: " + json.dumps({"choices": [choice]}).encode()
+
+    def test_ds4_reasoning_is_thinking_not_the_answer(self):
+        events = self._stream("glm-5.2", "ds4", [
+            self._sse({"delta": {"reasoning_content": "17*23 = 340 + 51"}}),
+            self._sse({"delta": {"content": "391"}, "finish_reason": "stop"}),
+            b"data: [DONE]"])
+        assert self._answer(events) == "391"
+        assert {"thinking": True} in events
+        assert events[-1] == {"done": True}
+
+    def test_ds4_cut_off_mid_thought_is_an_error(self):
+        events = self._stream("glm-5.2", "ds4", [
+            self._sse({"delta": {"reasoning_content": "1. Identify the core question"}}),
+            self._sse({"delta": {}, "finish_reason": "length"}),
+            b"data: [DONE]"])
+        assert "never answered" in events[-1]["error"]
+        assert self._answer(events) == ""
+
+    def test_mlx_qwen_reasoning_is_thinking_not_the_answer(self):
+        events = self._stream("qwen3.5-small", "mlx", [
+            self._sse({"delta": {"content": "17*23 = 340 + 51\n</th"}}),
+            self._sse({"delta": {"content": "ink>\n\n39"}}),
+            self._sse({"delta": {"content": "1"}, "finish_reason": "stop"}),
+            b"data: [DONE]"])
+        assert self._answer(events) == "391"
+        assert {"thinking": True} in events
+
+    def test_mlx_qwen_with_thinking_off_streams_everything(self):
+        events = self._stream("qwen3.5-small", "mlx", [
+            self._sse({"delta": {"content": "391"}, "finish_reason": "stop"}),
+            b"data: [DONE]"], think=False)
+        assert self._answer(events) == "391"
+
+    def test_ollama_reply_with_no_answer_is_an_error(self):
+        lines = [json.dumps({"message": {"content": "", "thinking": "Let me multiply"}, "done": False}).encode(),
+                 json.dumps({"message": {"content": ""}, "done": True, "done_reason": "length"}).encode()]
+        events = self._stream("qwen3.8:27b", "ollama", lines)
+        assert "never answered" in events[-1]["error"]
+
+    def test_ollama_answer_cut_off_is_marked(self):
+        lines = [json.dumps({"message": {"content": "The answer is"}, "done": False}).encode(),
+                 json.dumps({"message": {"content": ""}, "done": True, "done_reason": "length"}).encode()]
+        answer = self._answer(self._stream("qwen3.8:27b", "ollama", lines))
+        assert answer.startswith("The answer is")
+        assert "[Cut off at the token limit: this answer is incomplete.]" in answer
 
 
 class TestStreamedChatLogging:

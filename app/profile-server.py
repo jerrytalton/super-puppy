@@ -36,7 +36,7 @@ from flask import (Flask, Response, after_this_request, jsonify, request,
 
 from lib import activity
 from lib import audit
-from lib.chat_replies import ds4_answer, mlx_answer, ollama_answer
+from lib.chat_replies import ds4_answer, marked_if_cut_off, mlx_answer, mlx_model_thinks_by_default, ollama_answer
 from lib.image_prompts import needs_prompt_upsampling, upsampled_prompt, upsampler_request
 from lib.media_jobs import one_media_job_at_a_time
 from lib.stt import transcribe_in_process
@@ -2395,13 +2395,28 @@ def _chat(model, backend, messages, timeout=600, tool="chat", image_b64=None, th
             raise RuntimeError(f"Chat ({model} via {backend}): {_requests_error_detail(e)}") from e
 
 
+def _rest_of_streamed_answer(streamed, judged):
+    """The part of the judged answer (lib/chat_replies.py) the stream hasn't
+    sent: all of it when nothing streamed as answer (a Qwen reply on MLX
+    that never closed its thinking is its answer, as in _chat), otherwise
+    the cut-off marker, if any."""
+    marker = marked_if_cut_off("", None, True)
+    if not streamed.strip():
+        rest = judged
+    else:
+        rest = marker if judged.endswith(marker) else ""
+    if rest:
+        yield f"data: {json.dumps({'token': rest})}\n\n"
+
+
 def _chat_stream(model, backend, messages, think=True, tool="chat"):
     """Stream chat tokens as SSE events. Yields 'data: {...}\\n\\n' strings.
 
     The whole body runs inside _track_playground, like every other
     Playground call, so the stream shows on /api/gpu while it runs and is
     logged to the activity DB when it ends: ok, error (a backend failure
-    mid-stream), or cancelled (the browser stopped it).
+    mid-stream, or a reply with no answer), or cancelled (the browser
+    stopped it). Reasoning streams as `thinking` events, never as tokens.
     """
     with _track_playground(tool, model, backend):
         if backend == "ds4":
@@ -2423,6 +2438,7 @@ def _chat_stream(model, backend, messages, think=True, tool="chat"):
                                      json=body, stream=True, timeout=600)
                 resp.raise_for_status()
                 yield f"data: {json.dumps({'model': model})}\n\n"
+                content, reasoning, finish_reason = "", "", None
                 for line in resp.iter_lines():
                     if not line:
                         continue
@@ -2433,25 +2449,42 @@ def _chat_stream(model, backend, messages, think=True, tool="chat"):
                         break
                     try:
                         chunk = json.loads(text, strict=False)
-                        delta = chunk.get("choices", [{}])[0].get("delta", {})
-                        token = delta.get("content") or delta.get("reasoning_content") or ""
-                        if token:
-                            yield f"data: {json.dumps({'token': token})}\n\n"
-                    except (json.JSONDecodeError, IndexError, KeyError):
-                        pass
+                    except json.JSONDecodeError:
+                        continue
+                    choice = (chunk.get("choices") or [{}])[0]
+                    delta = choice.get("delta") or {}
+                    finish_reason = choice.get("finish_reason") or finish_reason
+                    if delta.get("reasoning_content"):
+                        reasoning += delta["reasoning_content"]
+                        yield f"data: {json.dumps({'thinking': True})}\n\n"
+                    if delta.get("content"):
+                        content += delta["content"]
+                        yield f"data: {json.dumps({'token': delta['content']})}\n\n"
             except requests.RequestException as e:
                 raise RuntimeError(
                     f"Stream ({model} via {backend}): "
                     f"{_requests_error_detail(e)}") from e
+            reply = {"choices": [{"message": {"content": content, "reasoning_content": reasoning},
+                                  "finish_reason": finish_reason}]}
+            yield from _rest_of_streamed_answer(content, ds4_answer(model, reply, None, think))
         elif backend == "mlx":
             body = {"model": model, "messages": messages, "stream": True}
             if not think:
                 body["chat_template_kwargs"] = {"enable_thinking": False}
+
+            def answer_in(content):
+                # Qwen's reasoning streams first, closed by </think> (see mlx_answer).
+                if not (think and mlx_model_thinks_by_default(model)):
+                    return content
+                _reasoning, closed, after = content.partition("</think>")
+                return after.lstrip() if closed else ""
+
             try:
                 resp = requests.post(f"{MLX_URL}/v1/chat/completions",
                                      json=body, stream=True, timeout=300)
                 resp.raise_for_status()
                 yield f"data: {json.dumps({'model': model})}\n\n"
+                content, streamed, finish_reason = "", "", None
                 for line in resp.iter_lines():
                     if not line:
                         continue
@@ -2462,16 +2495,26 @@ def _chat_stream(model, backend, messages, think=True, tool="chat"):
                         break
                     try:
                         chunk = json.loads(text)
-                        delta = chunk.get("choices", [{}])[0].get("delta", {})
-                        token = delta.get("content", "")
-                        if token:
-                            yield f"data: {json.dumps({'token': token})}\n\n"
-                    except (json.JSONDecodeError, IndexError, KeyError):
-                        pass
+                    except json.JSONDecodeError:
+                        continue
+                    choice = (chunk.get("choices") or [{}])[0]
+                    finish_reason = choice.get("finish_reason") or finish_reason
+                    token = (choice.get("delta") or {}).get("content") or ""
+                    if not token:
+                        continue
+                    content += token
+                    answer_so_far = answer_in(content)
+                    if len(answer_so_far) > len(streamed):
+                        yield f"data: {json.dumps({'token': answer_so_far[len(streamed):]})}\n\n"
+                        streamed = answer_so_far
+                    else:
+                        yield f"data: {json.dumps({'thinking': True})}\n\n"
             except requests.RequestException as e:
                 raise RuntimeError(
                     f"Stream ({model} via {backend}): "
                     f"{_requests_error_detail(e)}") from e
+            reply = {"choices": [{"message": {"content": content}, "finish_reason": finish_reason}]}
+            yield from _rest_of_streamed_answer(streamed, mlx_answer(model, reply, None, think))
         else:
             body = {"model": model, "messages": messages, "stream": True,
                     "keep_alive": keep_alive_for(model)}
@@ -2485,6 +2528,7 @@ def _chat_stream(model, backend, messages, think=True, tool="chat"):
                                      stream=True, timeout=300)
                 resp.raise_for_status()
                 yield f"data: {json.dumps({'model': model})}\n\n"
+                content, done_reason = "", None
                 for line in resp.iter_lines():
                     if not line:
                         continue
@@ -2496,8 +2540,10 @@ def _chat_stream(model, backend, messages, think=True, tool="chat"):
                         if thinking:
                             yield f"data: {json.dumps({'thinking': True})}\n\n"
                         if token:
+                            content += token
                             yield f"data: {json.dumps({'token': token})}\n\n"
                         if chunk.get("done"):
+                            done_reason = chunk.get("done_reason")
                             break
                     except json.JSONDecodeError:
                         pass
@@ -2505,6 +2551,8 @@ def _chat_stream(model, backend, messages, think=True, tool="chat"):
                 raise RuntimeError(
                     f"Stream ({model} via {backend}): "
                     f"{_requests_error_detail(e)}") from e
+            reply = {"message": {"content": content}, "done_reason": done_reason}
+            yield from _rest_of_streamed_answer(content, ollama_answer(model, reply, None))
         yield "data: {\"done\": true}\n\n"
 
 
