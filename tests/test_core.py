@@ -2201,6 +2201,24 @@ def test_the_license_notice_returns_once_the_license_was_accepted_and_lost(fresh
     assert [title for title, _ in _gated_flux3_run(_flux3_app(), downloads=False)] == first_run
 
 
+def test_moving_off_32gb_turns_thinking_back_on():
+    """The 32GB preset turns thinking off for qwen3.5-small. The merge only
+    added thinking entries, so a Mac moved to a bigger tier kept them and
+    ran qwen3.8-27B without thinking on every task the small model had."""
+    from lib.models import DEFAULT_PROFILES, merge_profile_picks
+    presets = DEFAULT_PROFILES["profiles"]
+    prefs = merge_profile_picks(merge_profile_picks({}, presets["32gb"]), presets["64gb"])
+    turned_off = presets["32gb"]["thinking"]
+    assert {t: prefs.get("thinking", {}).get(t, True) for t in turned_off} == {t: True for t in turned_off}
+
+
+def test_a_thinking_setting_survives_a_merge_that_keeps_the_pick():
+    from lib.models import merge_profile_picks
+    prefs = {"code": ["qwen3.8:27b-mlx"], "thinking": {"code": False}}
+    merged = merge_profile_picks(prefs, {"tasks": {"code": "qwen3.8:27b-mlx"}})
+    assert merged["thinking"] == {"code": False}
+
+
 def test_32gb_text_tasks_run_qwen35_small_without_thinking():
     """Through the MCP's 4096-token cap, qwen3.5-small with thinking on
     ran out of budget on 95 of 135 bake-off prompts and returned only its

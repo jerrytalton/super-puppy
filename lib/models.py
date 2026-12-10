@@ -399,16 +399,21 @@ def merge_profile_picks(prefs: dict, profile: dict) -> dict:
     button performs, shared so the two can't drift.
     """
     merged = dict(prefs)
+    profile_thinking = profile.get("thinking") or {}
+    thinking = dict(merged.get("thinking") or {})
     for task, pick in (profile.get("tasks") or {}).items():
         existing = merged.get(task, [])
         if isinstance(existing, str):
             existing = [existing]
+        if existing[:1] != [pick] and task not in profile_thinking:
+            # A thinking setting belongs to the model it was chosen for: the
+            # 32GB preset's thinking-off outlived a move to a bigger tier.
+            thinking.pop(task, None)
         merged[task] = [pick] + [m for m in existing if m != pick]
     for task, fallbacks in (profile.get("fallbacks") or {}).items():
         merged[task] = merged.get(task, []) + [m for m in fallbacks if m not in merged.get(task, [])]
-    if profile.get("thinking"):
-        thinking = dict(merged.get("thinking") or {})
-        thinking.update(profile["thinking"])
+    thinking.update(profile_thinking)
+    if thinking or "thinking" in merged:
         merged["thinking"] = thinking
     return merged
 
