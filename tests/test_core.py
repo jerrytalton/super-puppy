@@ -2376,3 +2376,12 @@ def test_install_refuses_a_profile_that_does_not_exist(tmp_path, monkeypatch):
     with pytest.raises(ValueError, match="no profile named '512GB'"):
         models.activate_profile("512GB")
     assert json.loads(models.PROFILES_FILE.read_text())["active"] == "64gb"
+
+
+def test_moe_tag_without_expert_metadata_reads_its_active_size_from_the_name():
+    """Ollama's safetensors tags carry no expert counts, so
+    qwen4:35b-a3b-nvfp4 (3B active) counted as fully active and cleared
+    reasoning's 10B floor, which its GGUF twin, with expert counts, fails."""
+    from lib.models import active_params_b
+    assert active_params_b("qwen4:35b-a3b-nvfp4", 56.8, "qwen3_5", None, None) == 3.0
+    assert active_params_b("qwen3.8:27b-mlx", 27.8, "qwen3_5", None, None) == 27.8

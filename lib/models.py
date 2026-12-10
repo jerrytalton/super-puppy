@@ -1222,15 +1222,16 @@ def active_params_b(
 
     Returns total_b unchanged for non-MoE models.
     """
+    # Strategy 1: parse AXB from name. Before the metadata check: Ollama's
+    # safetensors tags (qwen4:35b-a3b-nvfp4) carry no expert counts.
+    match = _AXB_PATTERN.search(model_name)
+    if match:
+        return float(match.group(1))
+
     if not expert_count or not expert_used or expert_count <= 1:
         return total_b
 
     total_rounded = round(total_b)
-
-    # Strategy 1: parse AXB from name
-    match = _AXB_PATTERN.search(model_name)
-    if match:
-        return float(match.group(1))
 
     # Strategy 2: known hybrid lookup
     family_table = KNOWN_ACTIVE_PARAMS.get(family)
