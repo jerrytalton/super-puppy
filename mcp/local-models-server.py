@@ -1119,6 +1119,7 @@ async def local_vision(
     image_paths: list[str],
     prompt: str = "Describe what you see in this image.",
     model: str | None = None,
+    max_tokens: int = 4096,
 ) -> str:
     """Analyze images from disk using a local vision model.
 
@@ -1130,6 +1131,7 @@ async def local_vision(
         image_paths: List of absolute paths to image files (PNG, JPG, etc).
         prompt: What to analyze about the image(s).
         model: Optional model name override. Must be a vision-capable model.
+        max_tokens: Maximum tokens to generate, thinking included (default 4096).
     """
     model_name, backend = pick_model("vision", model)
     if not _models.get(model_name, {}).get("vision"):
@@ -1156,12 +1158,12 @@ async def local_vision(
                     messages = [{"role": "user", "content": prompt,
                                  "images": images_b64}]
                     body = {"model": model_name, "messages": messages,
-                            "stream": False}
+                            "stream": False, "options": {"num_predict": max_tokens}}
                     if not thinking_enabled("vision"):
                         body["think"] = False
                     resp = await client.post(f"{OLLAMA_URL}/api/chat", json=body)
                     resp.raise_for_status()
-                    result = ollama_answer(model_name, resp.json(), None)
+                    result = ollama_answer(model_name, resp.json(), max_tokens)
                 else:
                     content = [{"type": "text", "text": prompt}]
                     for b64 in images_b64:
@@ -1171,14 +1173,14 @@ async def local_vision(
                         })
                     body = {"model": model_name,
                             "messages": [{"role": "user", "content": content}],
-                            "max_tokens": 4096, "stream": False}
+                            "max_tokens": max_tokens, "stream": False}
                     think = thinking_enabled("vision")
                     if not think:
                         body["chat_template_kwargs"] = {"enable_thinking": False}
                     resp = await client.post(
                         f"{MLX_URL}/v1/chat/completions", json=body)
                     resp.raise_for_status()
-                    result = mlx_answer(model_name, resp.json(), 4096, think)
+                    result = mlx_answer(model_name, resp.json(), max_tokens, think)
     except RuntimeError as e:
         return f"Error: {e}"
     except httpx.HTTPStatusError as e:
@@ -1883,6 +1885,7 @@ async def local_translate(
     source_language: str | None = None,
     file_paths: list[str] | None = None,
     model: str | None = None,
+    max_tokens: int = 8192,
 ) -> str:
     """Translate text between languages using a local multilingual model.
 
@@ -1895,6 +1898,7 @@ async def local_translate(
         source_language: Optional source language. Auto-detected if omitted.
         file_paths: Optional list of file paths to translate instead of inline text.
         model: Optional model override.
+        max_tokens: Maximum tokens to generate, thinking included (default 8192).
     """
     model_name, backend = pick_model("translation", model)
 
@@ -1920,7 +1924,7 @@ async def local_translate(
         {"role": "user", "content": content},
     ]
 
-    result = await chat(model_name, backend, messages, 8192,
+    result = await chat(model_name, backend, messages, max_tokens,
                         think=thinking_enabled("translation"))
     return f"[{model_name} via {backend}]\n\n{result}"
 
@@ -2214,6 +2218,7 @@ async def local_dispatch(
     model: str | None = None,
     context_files: list[str] | None = None,
     task_type: str = "reasoning",
+    max_tokens: int = 8192,
 ) -> str:
     """Start a local model working on a task in the background. Returns immediately.
 
@@ -2230,6 +2235,7 @@ async def local_dispatch(
         model: Optional model override. Defaults to best reasoning model.
         context_files: Optional file paths to include as context.
         task_type: Task type for model selection (reasoning, code, general). Default: reasoning.
+        max_tokens: Maximum tokens to generate, thinking included (default 8192).
     """
     model_name, backend = pick_model(task_type, model)
     job_id = uuid.uuid4().hex[:8]
@@ -2270,7 +2276,7 @@ async def local_dispatch(
 
     async def _run():
         try:
-            result = await chat(model_name, backend, messages, 8192,
+            result = await chat(model_name, backend, messages, max_tokens,
                                 think=thinking_enabled(task_type))
             _jobs[job_id]["result"] = f"[{model_name} via {backend}]\n\n{result}"
             _jobs[job_id]["status"] = "done"

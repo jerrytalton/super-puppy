@@ -347,6 +347,31 @@ class TestVisionReplies:
         assert result.endswith("\n\nA red fox."), result
         assert "pointed ears" not in result
 
+    def test_max_tokens_caps_both_backends(self, tmp_path, monkeypatch):
+        """The out-of-budget error says to raise max_tokens; local_vision had
+        none, with MLX fixed at 4096 and Ollama uncapped."""
+        monkeypatch.setattr(server, "_ALLOWED_ROOTS", (*server._ALLOWED_ROOTS, tmp_path.resolve()))
+        image = tmp_path / "fox.png"
+        _png(image)
+        replies = {"mlx": {"choices": [{"message": {"content": "A red fox."}, "finish_reason": "stop"}],
+                           "usage": {"completion_tokens": 5}},
+                   "ollama": {"message": {"content": "A red fox."}, "done_reason": "stop"}}
+        sent = {}
+        for backend, reply in replies.items():
+            monkeypatch.setattr(server, "_models", {"qwen3.8:27b": {"backend": backend, "vision": True}})
+            for kwargs in ({}, {"max_tokens": 16384}):
+                captured = {}
+                with patch.object(server, "pick_model", return_value=("qwen3.8:27b", backend)), \
+                     patch.object(server, "thinking_enabled", return_value=False), \
+                     patch.object(server.httpx, "AsyncClient", _fake_async_client(json.dumps(reply), captured)):
+                    result = asyncio.run(server.local_vision([str(image)], "What animal?", **kwargs))
+                assert result.endswith("A red fox."), result
+                body = captured["body"]
+                sent[(backend, kwargs.get("max_tokens"))] = (
+                    body.get("max_tokens") if backend == "mlx" else body.get("options", {}).get("num_predict"))
+        assert sent == {("mlx", None): 4096, ("mlx", 16384): 16384,
+                        ("ollama", None): 4096, ("ollama", 16384): 16384}
+
     def test_an_empty_reply_is_an_error(self, tmp_path, monkeypatch):
         replies = {"mlx": {"choices": [{"message": {"content": ""}, "finish_reason": "stop"}],
                            "usage": {"completion_tokens": 0}},
@@ -495,6 +520,22 @@ class TestSecondOpinionBudget:
         assert self._budget(lambda: server.local_candidates("which?", models=["qwen3.8:27b"])) == 8192
         assert self._budget(lambda: server.local_candidates(
             "which?", models=["qwen3.8:27b"], max_tokens=16384)) == 16384
+
+    def test_translate(self):
+        assert self._budget(lambda: server.local_translate("Bonjour", "English")) == 8192
+        assert self._budget(lambda: server.local_translate("Bonjour", "English", max_tokens=16384)) == 16384
+
+    def test_dispatch(self):
+        async def dispatch_and_wait(**kwargs):
+            before = set(server._jobs)
+            await server.local_dispatch("which?", **kwargs)
+            (job_id,) = set(server._jobs) - before
+            while server._jobs[job_id]["status"] == "running":
+                await asyncio.sleep(0.01)
+            return server._jobs[job_id]["result"]
+
+        assert self._budget(lambda: dispatch_and_wait()) == 8192
+        assert self._budget(lambda: dispatch_and_wait(max_tokens=16384)) == 16384
 
 
 class TestChatDs4:
