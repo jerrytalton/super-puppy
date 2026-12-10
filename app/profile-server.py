@@ -920,20 +920,33 @@ def compute_active_params(model_name, total_b, mi, family):
     )
 
 
-_model_cache = {"data": None, "ts": 0}
 _MODEL_CACHE_TTL = 60  # seconds
+# This server starts before ds4 (~70s to load) and laya (~24s): a list
+# built in that window, kept a full minute, showed their models as gone.
+_MODEL_CACHE_TTL_WHILE_BACKENDS_START = 5
+_model_cache = {"data": None, "ts": 0, "ttl": _MODEL_CACHE_TTL}
+
+
+def _local_backend_still_starting(models) -> bool:
+    if _is_remote_ollama():
+        return False
+    backends = {info["backend"] for info in models.values()}
+    return (ds4_installed() and "ds4" not in backends) or "laya" not in backends
 
 
 def get_all_models(force_refresh: bool = False):
-    """Aggregate all Ollama + MLX models with metadata. Cached for 60s."""
+    """Aggregate all Ollama + MLX models with metadata. Cached for 60s, or
+    5s while ds4 or laya hasn't come up yet."""
     now = time.time()
     if (not force_refresh
             and _model_cache["data"] is not None
-            and now - _model_cache["ts"] < _MODEL_CACHE_TTL):
+            and now - _model_cache["ts"] < _model_cache["ttl"]):
         return _model_cache["data"]
     models = _fetch_all_models()
     _model_cache["data"] = models
     _model_cache["ts"] = now
+    _model_cache["ttl"] = (_MODEL_CACHE_TTL_WHILE_BACKENDS_START
+                           if _local_backend_still_starting(models) else _MODEL_CACHE_TTL)
     return models
 
 
@@ -1751,6 +1764,10 @@ def _check_missing_models(prefs):
             # ds4-served models are pre-provisioned by install.sh, not
             # pullable — prompting would dead-end in `ollama pull glm-5.2`.
             if c == DS4_MODEL_NAME:
+                continue
+            # A server still loading a repo (laya at startup) doesn't list
+            # it yet; offering to download what's on disk changes nothing.
+            if "/" in c and _hf_model_downloaded(c):
                 continue
             if not _model_exists(c) and c not in seen:
                 seen.add(c)

@@ -1656,6 +1656,69 @@ class TestFetchDs4Models:
         assert missing == []
 
 
+class TestMissingModelCheckReadsTheDisk:
+    def test_downloaded_laya_repo_is_not_missing_while_laya_loads(self, tmp_path):
+        """laya lists a model only once it has loaded it (~24s after startup;
+        the English model only after its first request). A model list built
+        before then made the Profiles page offer to download a repo already
+        on disk, and the download finished at once and changed nothing."""
+        snapshot = tmp_path / "models--convaiinnovations--laya-multilingual" / "snapshots" / "abc"
+        snapshot.mkdir(parents=True)
+        (snapshot / "model.safetensors").write_bytes(b"x")
+
+        def snapshot_dir(repo):
+            return tmp_path / f"models--{repo.replace('/', '--')}" / "snapshots"
+
+        with patch.object(ps, "get_all_models",
+                          return_value={"qwen3.6:27b": {"backend": "ollama"}}), \
+             patch.object(ps, "_hf_snapshot_dir", side_effect=snapshot_dir):
+            missing, _ = ps._check_missing_models(
+                {"decision": ["convaiinnovations/laya-multilingual", "convaiinnovations/laya"]})
+        assert missing == ["convaiinnovations/laya"]
+
+
+class TestModelListWhileBackendsStart:
+    """The Playground starts before ds4 (~70s to load) and laya (~24s). A
+    list built in that window was served for a full minute, so a page
+    opened right after a restart showed glm-5.2 as broken and laya's model
+    as needing a download."""
+
+    OLLAMA_ONLY = {"qwen3.6:27b": {"backend": "ollama"}}
+    EVERYTHING = {**OLLAMA_ONLY, "glm-5.2": {"backend": "ds4"},
+                  "convaiinnovations/laya-multilingual": {"backend": "laya"}}
+
+    def _lists_after(self, seconds, *fetched, ds4_here=True):
+        clock = [1000.0]
+        lists = iter(fetched)
+        with patch.object(ps, "_model_cache", {"data": None, "ts": 0, "ttl": ps._MODEL_CACHE_TTL}), \
+             patch.object(ps, "_fetch_all_models", side_effect=lambda: next(lists)), \
+             patch.object(ps, "ds4_installed", return_value=ds4_here), \
+             patch.object(ps, "OLLAMA_URL", "http://localhost:11434"), \
+             patch.object(ps.time, "time", side_effect=lambda: clock[0]):
+            first = ps.get_all_models()
+            clock[0] += seconds
+            return first, ps.get_all_models()
+
+    def test_list_without_ds4_is_rebuilt_within_seconds(self):
+        no_ds4 = {k: v for k, v in self.EVERYTHING.items() if v["backend"] != "ds4"}
+        _, later = self._lists_after(10, no_ds4, self.EVERYTHING)
+        assert "glm-5.2" in later
+
+    def test_list_without_laya_is_rebuilt_within_seconds(self):
+        no_laya = {k: v for k, v in self.EVERYTHING.items() if v["backend"] != "laya"}
+        _, later = self._lists_after(10, no_laya, self.EVERYTHING)
+        assert "convaiinnovations/laya-multilingual" in later
+
+    def test_complete_list_is_kept_for_a_minute(self):
+        first, later = self._lists_after(30, self.EVERYTHING, self.OLLAMA_ONLY)
+        assert later is first
+
+    def test_ds4_counts_only_where_it_is_installed(self):
+        no_ds4 = {k: v for k, v in self.EVERYTHING.items() if v["backend"] != "ds4"}
+        first, later = self._lists_after(30, no_ds4, self.OLLAMA_ONLY, ds4_here=False)
+        assert later is first
+
+
 class TestDs4InstalledGatesMlxGlm52Fallback:
     """When ds4 is provisioned on this machine, ds4 owns glm-5.2 outright:
     if ds4 is unreachable the model must be absent, never resurface as a
