@@ -2395,6 +2395,28 @@ def test_a_fresh_install_starts_on_the_profile_its_ram_fits(tmp_path):
     assert prefs["general"][0] == DEFAULT_PROFILES["profiles"]["32gb"]["tasks"]["general"]
 
 
+@pytest.mark.parametrize("switch", ["_select_remote", "_select_local"])
+def test_switching_modes_keeps_the_active_profile(tmp_path, switch):
+    """Each switch re-picked a profile by RAM. A saved Custom profile marked
+    128GB tied with the 128GB preset and won by name, so turning on Remote
+    replaced the code pick with Custom's."""
+    from lib.models import DEFAULT_PROFILES
+    prof_path, prefs_path = tmp_path / "profiles.json", tmp_path / "mcp_preferences.json"
+    prof_path.write_text(json.dumps({
+        **DEFAULT_PROFILES, "active": "128gb",
+        "profiles": {**DEFAULT_PROFILES["profiles"],
+                     "custom": {"label": "Custom", "max_ram_gb": 128,
+                                "tasks": {"code": "qwen3:8b"}}}}))
+    app = object.__new__(menubar.LocalModelsApp)
+    app.ram_gb, app.remote_reachable, app.servers_started = 128, True, True
+    with patch.object(menubar, "PROFILES_FILE", str(prof_path)), \
+         patch.object(menubar, "MCP_PREFS_FILE", str(prefs_path)), \
+         patch.object(menubar, "save_force_local"), \
+         patch.object(menubar.threading, "Thread"):
+        getattr(app, switch)(None)
+    assert json.loads(prof_path.read_text())["active"] == "128gb"
+
+
 def test_startup_keeps_the_profile_a_user_chose(tmp_path):
     from lib.models import DEFAULT_PROFILES
     chosen = {**DEFAULT_PROFILES, "active": "64gb"}

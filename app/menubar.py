@@ -2872,10 +2872,6 @@ class LocalModelsApp(rumps.App):
             return
         self.force_local = False
         save_force_local(False)
-        data = load_profiles()
-        best = pick_profile_for_ram(self.ram_gb, data.get("profiles", {}))
-        if best:
-            self._activate_profile(best)
         # _start_mcp_server handles the Remote-mode branch (stop local +
         # repoint Claude). The previous _restart_mcp wrapper added a
         # gratuitous stop+sleep+start cycle that just widened the
@@ -2889,10 +2885,6 @@ class LocalModelsApp(rumps.App):
         """User selected Local mode."""
         self.force_local = True
         save_force_local(True)
-        data = load_profiles()
-        best = pick_profile_for_ram(self.ram_gb, data.get("profiles", {}))
-        if best:
-            self._activate_profile(best)
         if not self.servers_started:
             self._start_local_servers()
         # _start_mcp_server adopts a healthy local MCP if one is already
