@@ -7,6 +7,8 @@ import contextlib
 import subprocess
 import json
 import sys
+import threading
+import types
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -323,6 +325,77 @@ class TestIsRemoteOllama:
     def test_remote(self):
         with patch.object(ps, "OLLAMA_URL", "http://100.64.0.2:11434"):
             assert ps._is_remote_ollama() is True
+
+
+class TestRemoteShowsTheDesktopsProfile:
+    """In Remote, Claude's tools use the desktop's picks, but the Models page
+    and the Playground read this Mac's own: a laptop on 128gb showed
+    qwen3.8 for General while the desktop was answering with glm-5.2."""
+
+    @pytest.fixture
+    def desktop(self):
+        """A desktop's settings API over real HTTP; change .active mid-test."""
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+        state = types.SimpleNamespace(active="512gb", writes=[])
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                general = {"512gb": "glm-5.2", "32gb": "qwen3.5-small"}[state.active]
+                body = {
+                    "/api/profiles": {"active": state.active, "profiles": {
+                        state.active: {"label": state.active, "tasks": {"general": general}}}},
+                    "/api/tasks": {"general": {"label": "General", "defaults": [general]}},
+                    "/api/system": {"total_ram_gb": 512, "mode": "server"},
+                }[self.path]
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(json.dumps(body).encode())
+
+            def do_POST(self):
+                state.writes.append(self.path)
+                self.send_response(200)
+                self.end_headers()
+
+            def log_message(self, *args):
+                pass
+
+        server = HTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        with patch.object(ps, "OLLAMA_URL", "https://super-puppy.tailnet.ts.net:11434"), \
+             patch.object(ps, "_desktop_profile_server_url",
+                          return_value=f"http://127.0.0.1:{server.server_port}"):
+            yield state
+        server.shutdown()
+        server.server_close()
+
+    def test_both_pages_follow_the_desktop_when_its_profile_changes(self, client, desktop):
+        for active, general in (("512gb", "glm-5.2"), ("32gb", "qwen3.5-small")):
+            desktop.active = active
+            profiles = client.get("/api/profiles").get_json()
+            assert profiles["active"] == active
+            assert profiles["profiles"][active]["tasks"]["general"] == general
+            assert client.get("/api/tasks").get_json()["general"]["defaults"] == [general]
+
+    def test_the_page_can_name_the_desktop(self, client, desktop):
+        info = client.get("/api/system").get_json()
+        assert (info["desktop"], info["total_ram_gb"], info["mode"]) == ("super-puppy", 512, "client")
+
+    @pytest.mark.parametrize("method, path", [
+        ("post", "/api/profiles"),
+        ("post", "/api/profiles/128gb/activate"),
+        ("delete", "/api/profiles/128gb"),
+    ])
+    def test_edits_change_neither_mac(self, client, desktop, method, path):
+        """The page shows the desktop's picks, so saving from it would write
+        them into this Mac's profiles, which it needs for Local."""
+        ps.save_profiles({"active": "128gb", "profiles": {"128gb": {"tasks": {"code": "mine"}}}})
+        before = ps.PROFILES_FILE.read_bytes(), ps.load_default_prefs()
+        resp = getattr(client, method)(path, json={"name": "128gb", "tasks": {"code": "theirs"}})
+        assert resp.status_code == 403
+        assert "super-puppy" in resp.get_json()["error"]
+        assert (ps.PROFILES_FILE.read_bytes(), ps.load_default_prefs()) == before
+        assert desktop.writes == []
 
 
 class TestDesktopRejectsOurToken:

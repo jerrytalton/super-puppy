@@ -135,7 +135,7 @@ The installer asks whether this machine is the model server or a client. The ser
 | Environment | What happens |
 |-------------|-------------|
 | **Server** | All models run locally. Tailscale exposes APIs to clients. |
-| **Client (server reachable)** | Routes to server via Tailscale. |
+| **Client (server reachable)** | Routes to server via Tailscale. The Models page and Playground show the server's settings; change them on the server. |
 | **Client (server unreachable)** | Falls back to local models. |
 
 All remote access uses Tailscale — services bind to localhost and are proxied with automatic TLS. Both the MCP server and the Playground require bearer token authentication for remote requests. Re-run `./install.sh --reconfigure` to change the role or server hostname.

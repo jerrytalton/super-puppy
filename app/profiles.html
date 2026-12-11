@@ -180,6 +180,7 @@ nav a.active { color: #fff; background: var(--accent); }
 .badge.active-badge { background: rgba(0,122,255,0.12); color: var(--accent); }
 .card.too-large { opacity: 0.35; cursor: not-allowed; }
 .card.too-large:hover { border-color: transparent; }
+.read-only .card, .read-only .think-toggle, .read-only .prof-btn { cursor: default; pointer-events: none; }
 .task-selected.stale { color: var(--red); }
 .task-selected.stale::before { content: '\26A0  '; }
 .think-toggle {
@@ -245,6 +246,7 @@ nav a.active { color: #fff; background: var(--accent); }
 
 <div class="header">
   <p id="subtitle">Loading...</p>
+  <p id="remote-note" hidden></p>
 </div>
 <div class="profiles" id="profiles"></div>
 <div class="pulls-box" id="pulls-box" style="display:none"></div>
@@ -390,22 +392,17 @@ async function init() {
     [sys,tasks,profiles] = await Promise.all([
       _fetch('/api/system'), _fetch('/api/tasks'), _fetch('/api/profiles'),
     ]);
-    Object.assign(S, {sys,tasks,profiles});
+    if (sys.mode === 'client') startDesktopSync();
+    if (profiles.error) {
+      showSettingsError(sys.error || profiles.error);
+      return;
+    }
     sub.innerHTML = '<span class="spinner"></span>Discovering models…';
-    S.models = await _fetch('/api/models');
+    applySettings({sys, tasks, profiles, models: await _fetch('/api/models')});
   } catch (err) {
     sub.innerHTML = `Error: ${err.name}: ${err.message} — <a href="#" onclick="init();return false" style="color:var(--accent)">retry</a>`;
     return;
   }
-  S.sel = profiles.active || Object.keys(profiles.profiles)[0] || null;
-  if (S.sel) {
-    const p = S.profiles.profiles[S.sel];
-    if (p?.tasks) S.picks = {...p.tasks};
-    if (p?.thinking) S.thinkPicks = {...p.thinking};
-  }
-  fillThinkDefaults();
-  fillDefaults();
-  render();
   pollPulls();  // picks up anything already running / stranded in the registry
   // Check for missing models (e.g. after a version bump updated defaults)
   // Skip if profile needs more RAM than this machine has — can't run them locally.
@@ -417,6 +414,53 @@ async function init() {
     if (!profileRAM || !ramGB || profileRAM <= ramGB) {
       showPullModal(profiles.missing);
     }
+  }
+}
+
+function applySettings(settings) {
+  Object.assign(S, settings);
+  S.sel = S.profiles.active || Object.keys(S.profiles.profiles)[0] || null;
+  const p = S.profiles.profiles[S.sel];
+  S.picks = {...p?.tasks};
+  S.thinkPicks = {...p?.thinking};
+  fillThinkDefaults();
+  fillDefaults();
+  render();
+}
+
+function showSettingsError(message) {
+  const sub = document.getElementById('subtitle');
+  sub.textContent = message;
+  sub.style.color = 'var(--red)';
+}
+
+// In Remote the desktop's settings are the ones in use, and they can change
+// there while this page is open.
+const DESKTOP_SYNC_MS = 10000;
+let _desktopSyncTimer = null;
+let _lastDesktopSettings = '';
+
+function startDesktopSync() {
+  if (_desktopSyncTimer) return;
+  _desktopSyncTimer = setInterval(syncWithDesktop, DESKTOP_SYNC_MS);
+  document.addEventListener('visibilitychange', syncWithDesktop);
+}
+
+async function syncWithDesktop() {
+  if (document.hidden) return;
+  try {
+    const [sys, tasks, profiles, models] = await Promise.all([
+      _fetch('/api/system'), _fetch('/api/tasks'), _fetch('/api/profiles'), _fetch('/api/models'),
+    ]);
+    if (profiles.error) throw new Error(sys.error || profiles.error);
+    const settings = {sys, tasks, profiles, models};
+    const signature = JSON.stringify(settings);
+    if (signature === _lastDesktopSettings) return;
+    _lastDesktopSettings = signature;
+    applySettings(settings);
+  } catch (err) {
+    _lastDesktopSettings = '';
+    showSettingsError(err.message);
   }
 }
 
@@ -692,7 +736,13 @@ function fillDefaults() {
 }
 
 function render() {
-  const modeLabel = {server: 'Server', client: 'Client', offline: 'Offline'}[S.sys?.mode] || '';
+  const isRemote = S.sys?.mode === 'client';
+  const modeLabel = isRemote ? S.sys.desktop : {server: 'Server', offline: 'Offline'}[S.sys?.mode] || '';
+  document.body.classList.toggle('read-only', isRemote);
+  const note = document.getElementById('remote-note');
+  note.hidden = !isRemote;
+  note.textContent = isRemote
+    ? `You're using ${S.sys.desktop}'s models and settings. Change them on ${S.sys.desktop}.` : '';
   const subtitle = document.getElementById('subtitle');
   subtitle.style.color = S.sys?.error ? 'var(--red)' : '';
   subtitle.textContent = S.sys?.error ||
@@ -713,7 +763,9 @@ function renderProfiles() {
     if (b === 'custom') return -1;
     return (profs[a].max_ram_gb || 0) - (profs[b].max_ram_gb || 0);
   });
+  const isRemote = S.sys?.mode === 'client';
   for (const name of order) {
+    if (isRemote && name !== S.sel) continue;
     const p = S.profiles.profiles[name];
     const b = document.createElement('button');
     b.className = 'prof-btn' + (S.sel===name?' active':'');
@@ -722,6 +774,7 @@ function renderProfiles() {
     b.onclick = () => { S.sel = name; S.dirty = false; S._warmed = false; S.picks = {...(p.tasks||{})}; S.thinkPicks = {...(p.thinking||{})}; fillThinkDefaults(); fillDefaults(); render(); };
     el.appendChild(b);
   }
+  if (isRemote) return;
   const isActive = S.sel === S.profiles.active;
   if (S.sel && (!isActive || S.dirty)) {
     const b = document.createElement('button');
