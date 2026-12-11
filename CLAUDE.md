@@ -45,7 +45,7 @@ The menu bar app (`app/menubar.py`) launches via `app/SuperPuppy.app` and spawns
 | Mode | When | What happens |
 |------|------|------|
 | **Server** | `IS_SERVER=true` in network.conf | Runs Ollama, MLX, ds4 (512GB tier), laya, MCP locally. Tailscale exposes ports when Remote Access is on. |
-| **Client** | Server reachable via Tailscale | Routes to server's MCP. Falls back to local if unreachable. |
+| **Client** | Server reachable via Tailscale and accepts this Mac's token | Routes to server's MCP. Falls back to local if unreachable or the token is rejected (`mcp_rejects_token`; `/api/mcp-models` needs no token, so it can't tell). |
 | **Offline** | Laptop, desktop unreachable | Runs local Ollama/MLX/laya as fallback. |
 
 ### Remote access (Tailscale)
@@ -179,7 +179,7 @@ Smoke tests intentionally **do not mock** `requests`/`subprocess` — they're th
 
 ## Menu Bar Features
 
-- **Remote / Local toggle** — switch between desktop and local models. "Local (override)" shown when user forced local but desktop is reachable.
+- **Remote / Local toggle** — switch between desktop and local models. "Local (override)" shown when user forced local but desktop is reachable; Remote is greyed out as "token rejected" when the desktop refuses this Mac's token. Switching keeps the active profile.
 - **Service status** — green/yellow/red dots for Ollama, MLX, ds4 (512GB tier only), MCP. Shows "restarting…" during auto-restart, "not shared" when MCP is unreachable in client mode.
 - **Copy Diagnostics** — dumps mode, versions, service status, recent log lines to clipboard for remote debugging.
 - **Version display** — from git tags (e.g. `v1.0.0`), shown in menu.

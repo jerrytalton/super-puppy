@@ -860,14 +860,20 @@ def _query_server_ram_gb():
 
 
 def get_system_info():
+    from urllib.parse import urlparse
     try:
         if _is_remote_ollama():
             try:
                 url = f"{_desktop_profile_server_url()}/api/system"
-                data = requests.get(
-                    url, headers=_remote_auth_headers(), timeout=5).json()
-                data["mode"] = "client"
-                return data
+                resp = requests.get(url, headers=_remote_auth_headers(), timeout=5)
+                if resp.status_code in (401, 403):
+                    desktop = urlparse(url).hostname.split(".")[0]
+                    return {"total_ram_bytes": 0, "total_ram_gb": 0, "mode": "client",
+                            "error": f"{desktop} rejected this Mac's token. Copy "
+                                     "~/.config/local-models/mcp_auth_token from it "
+                                     "to this Mac, then restart Super Puppy."}
+                resp.raise_for_status()
+                return {**resp.json(), "mode": "client"}
             except Exception:
                 pass
             gb = _read_server_ram_gb() or _query_server_ram_gb()

@@ -693,8 +693,10 @@ function fillDefaults() {
 
 function render() {
   const modeLabel = {server: 'Server', client: 'Client', offline: 'Offline'}[S.sys?.mode] || '';
-  document.getElementById('subtitle').textContent =
-    S.sys ? `${modeLabel} · ${S.sys.total_ram_gb}GB unified memory · ${S.models.length} models` : '';
+  const subtitle = document.getElementById('subtitle');
+  subtitle.style.color = S.sys?.error ? 'var(--red)' : '';
+  subtitle.textContent = S.sys?.error ||
+    (S.sys ? `${modeLabel} · ${S.sys.total_ram_gb}GB unified memory · ${S.models.length} models` : '');
   renderProfiles();
   renderMemory();
   renderTasks();

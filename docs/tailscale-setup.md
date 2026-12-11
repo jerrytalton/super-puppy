@@ -60,7 +60,9 @@ When Remote Access is toggled off, `tailscale serve reset` removes all proxies.
 
 ## Accessing from a laptop
 
-The laptop's Super Puppy app automatically detects the desktop via Tailscale and switches to Client mode. No manual configuration needed. The menu shows **Remote** (checked) when connected to the desktop.
+The laptop's Super Puppy app automatically detects the desktop via Tailscale and switches to Client mode. The menu shows **Remote** (checked) when connected to the desktop.
+
+The laptop needs the desktop's access token. The installer reads it from 1Password when you choose the client role; otherwise see [Remote is greyed out as "token rejected"](troubleshooting.md#remote-is-greyed-out-as-token-rejected).
 
 To force local mode: click **Local** in the menu. The desktop stays available — click **Remote** to switch back anytime.
 

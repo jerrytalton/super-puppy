@@ -325,6 +325,19 @@ class TestIsRemoteOllama:
             assert ps._is_remote_ollama() is True
 
 
+class TestDesktopRejectsOurToken:
+    def test_the_page_is_told_why_instead_of_getting_the_desktops_error_body(self, client):
+        """The desktop's {"error": "unauthorized"} was passed on as system
+        info, so the page read "undefinedGB unified memory"."""
+        rejected = MagicMock(status_code=403, json=lambda: {"error": "unauthorized"})
+        with patch.object(ps, "OLLAMA_URL", "https://super-puppy.tailnet.ts.net:11434"), \
+             patch.object(ps.requests, "get", return_value=rejected):
+            info = client.get("/api/system").get_json()
+        assert info["mode"] == "client"
+        assert info["total_ram_gb"] == 0
+        assert "super-puppy rejected this Mac's token" in info["error"]
+
+
 class TestRemoteFetchAuth:
     """Client-mode fetches against the desktop must forward the bearer
     token — otherwise the desktop's auth-required profile server 403s."""
