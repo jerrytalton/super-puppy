@@ -1,4 +1,4 @@
-const CACHE_VERSION = 'sp-v1';
+const CACHE_VERSION = 'sp-v2';
 const SHELL_ASSETS = [
   '/tools',
   '/manifest.json',
@@ -27,6 +27,12 @@ self.addEventListener('fetch', (event) => {
 
   // API calls and streaming — always network, never cache
   if (url.pathname.startsWith('/api/')) {
+    return;
+  }
+
+  // Older share links open /tools?token=…, and the cache is keyed by full
+  // URL: caching one would store the token in the key.
+  if (url.search) {
     return;
   }
 

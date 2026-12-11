@@ -43,6 +43,7 @@ nav {
 @media (min-width: 601px) and (display-mode: browser) {
   nav { display: flex; }
   nav a:not(#share-link) { display: none; }
+  body.needs-link nav { display: none; }
 }
 nav a {
   padding: 6px 16px; border-radius: 20px; text-decoration: none;
@@ -103,6 +104,17 @@ h2 { font-size: 13px; font-weight: 600; color: var(--text2); text-transform: upp
   word-break: break-word; color: var(--text);
 }
 .output-box.error { border-color: var(--red); color: var(--red); }
+body.needs-link > :not(nav, #connect, script), body.needs-link #share-link { display: none; }
+.connect h1 { font-size: 20px; font-weight: 600; margin-bottom: 8px; }
+.connect p { color: var(--text2); margin-bottom: 16px; }
+.connect form { display: flex; gap: 8px; flex-wrap: wrap; }
+.connect input {
+  flex: 1; min-width: 0; padding: 8px 12px; border-radius: 8px;
+  border: 1.5px solid var(--border); background: var(--surface); color: var(--text);
+  font: inherit; font-size: 16px;
+}
+.connect input:focus { outline: none; border-color: var(--accent); }
+.connect .connect-problem { color: var(--red); margin-top: 12px; min-height: 1.5em; }
 .output-box img { max-width: 100%; border-radius: 8px; margin-top: 8px; }
 .download-btn {
   display: inline-block; margin-top: 8px; padding: 6px 14px; border-radius: 8px;
@@ -194,6 +206,16 @@ h2 { font-size: 13px; font-weight: 600; color: var(--text2); text-transform: upp
   <a href="#" id="share-link" onclick="copyPageUrl();return false" style="margin-left:auto" title="Get a phone-ready link (auth included) — share sheet on mobile, clipboard on desktop">📱 Share</a>
 </nav>
 
+<section class="connect" id="connect" hidden>
+  <h1>Connect this device</h1>
+  <p>Paste your Super Puppy link. To get one on your Mac, click <b>📱 Share</b> in the Playground, or choose <b>Tools → Copy Phone Link</b> in the Super Puppy menu.</p>
+  <form id="connect-form" onsubmit="connectWithPastedLink(event)" novalidate>
+    <input id="connect-link" type="url" inputmode="url" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="https://…/tools#token=…" aria-label="Super Puppy link">
+    <button class="run-btn" type="submit">Connect</button>
+  </form>
+  <p class="connect-problem" id="connect-problem" role="alert"></p>
+</section>
+
 <h2>Tool</h2>
 <div class="tool-grid" id="tool-grid"></div>
 <div id="fields"></div>
@@ -217,9 +239,9 @@ h2 { font-size: 13px; font-weight: 600; color: var(--text2); text-transform: upp
 
 <script>
 async function copyPageUrl() {
-  // The tokened URL comes from the server: the page strips ?token= from the
-  // address bar, so location.href is a guaranteed-403 bookmark. /api/share-url
-  // returns the canonical FQDN link with auth included.
+  // The tokened URL comes from the server: the page strips the token from
+  // the address bar, so location.href carries none. /api/share-url returns
+  // the canonical FQDN link with auth included.
   const link = document.getElementById('share-link');
   let url;
   try {
@@ -366,32 +388,81 @@ const fmtP = (t,a) => t===a||!a ? t+'B' : t+'B/'+a+'B';
 const fmtC = c => c>=1e6?Math.round(c/1e6)+'M':c>=1024?Math.floor(c/1024)+'K':c>0?''+c:'';
 
 let _authToken = '';
+let _authTokenSource = '';  // 'app', 'link' or 'saved'
+
+function _tokenInLink(url) {
+  // Share links carry it in the fragment, which never reaches the server;
+  // links made before that carry ?token=.
+  return new URLSearchParams(url.hash.slice(1)).get('token')
+      || url.searchParams.get('token') || '';
+}
 
 async function _initAuth() {
   // Preferred: WKWebView userScript injects window.__SP_TOKEN__ before any
-  // page JS runs (see menubar.py _open_webview).
+  // page JS runs (see menubar.py _open_webview). It comes on every load, so
+  // it is never stored.
   if (typeof window.__SP_TOKEN__ === 'string' && window.__SP_TOKEN__) {
     _authToken = window.__SP_TOKEN__;
-    sessionStorage.setItem('sp_token', _authToken);
+    _authTokenSource = 'app';
     return;
   }
-  // URL token param (paste-link path)
-  const params = new URLSearchParams(location.search);
-  if (params.has('token')) {
-    _authToken = params.get('token');
-    sessionStorage.setItem('sp_token', _authToken);
+  // Stored by init() only once the server accepts it, so a bad link can't
+  // replace a good saved token.
+  const linked = _tokenInLink(new URL(location.href));
+  if (linked) {
+    _authToken = linked;
+    _authTokenSource = 'link';
+    const params = new URLSearchParams(location.search);
     params.delete('token');
     const clean = params.toString();
     history.replaceState(null, '', location.pathname + (clean ? '?' + clean : ''));
     return;
   }
-  // sessionStorage from a prior load
-  const stored = sessionStorage.getItem('sp_token');
-  if (stored) { _authToken = stored; }
-  // No /api/auth-token fallback: every API call requires the bearer token,
-  // and there's no public path to bootstrap it from the browser.  Fetches
-  // will 401 if we got here without a token — which is correct for tabs
-  // opened outside the menu bar app.
+  // localStorage, not sessionStorage: a reload, a tab iOS restores and a
+  // bookmark all arrive without the token, and a home-screen app has only
+  // the token pasted into it (its storage is separate from Safari's).
+  const stored = localStorage.getItem('sp_token');
+  if (stored) { _authToken = stored; _authTokenSource = 'saved'; }
+}
+
+function showConnectPrompt(problem) {
+  document.body.classList.add('needs-link');
+  document.getElementById('connect').hidden = false;
+  document.getElementById('connect-problem').textContent = problem;
+}
+
+async function connectWithPastedLink(event) {
+  event.preventDefault();
+  const problem = document.getElementById('connect-problem');
+  const pasted = document.getElementById('connect-link').value.trim();
+  let token = '';
+  try {
+    token = _tokenInLink(new URL(pasted));
+  } catch (e) {
+    // Not a URL at all: reported the same way as a link with no token.
+  }
+  if (!token) {
+    problem.textContent = "That isn't a Super Puppy link: it should end in #token=…";
+    return;
+  }
+  problem.textContent = 'Checking…';
+  let resp;
+  try {
+    resp = await fetch('/api/system', {headers: {Authorization: 'Bearer ' + token}});
+  } catch (e) {
+    problem.textContent = "Couldn't reach Super Puppy: " + e.message;
+    return;
+  }
+  if (resp.status === 403) {
+    problem.textContent = 'Super Puppy rejected that link. Copy a fresh one from your Mac.';
+    return;
+  }
+  if (!resp.ok) {
+    problem.textContent = `Super Puppy answered HTTP ${resp.status}.`;
+    return;
+  }
+  localStorage.setItem('sp_token', token);
+  location.reload();
 }
 
 function _authHeaders(opts = {}) {
@@ -419,6 +490,10 @@ function _fetch(url) {
 
 async function init() {
   await _initAuth();
+  if (!_authToken) {
+    showConnectPrompt('');
+    return;
+  }
   let models, tasks, profiles;
   const status = document.getElementById('model-picker-selected');
   try {
@@ -426,6 +501,17 @@ async function init() {
     const [sys, tasksR, profilesR] = await Promise.all([
       _fetch('/api/system'), _fetch('/api/tasks'), _fetch('/api/profiles'),
     ]);
+    // Only /api/system answers for this server's token. In client mode the
+    // others come from the desktop, whose refusal means the desktop rejects
+    // this Mac's token, which a pasted link can't fix.
+    if (sys.error === 'unauthorized') {
+      if (_authTokenSource === 'saved') localStorage.removeItem('sp_token');
+      showConnectPrompt(_authTokenSource === 'link'
+        ? 'Super Puppy rejected that link. Copy a fresh one from your Mac.'
+        : 'The saved link no longer works. Paste a fresh one.');
+      return;
+    }
+    if (_authTokenSource === 'link') localStorage.setItem('sp_token', _authToken);
     tasks = tasksR; profiles = profilesR;
     if (profiles.error) throw new Error(sys.error || profiles.error);
     if (sys.mode === 'client') startDesktopSync();
@@ -1202,6 +1288,12 @@ async function toggleRecord(id) {
     time.textContent = e.message;
   }
 }
+
+// Opening a share link in a tab already showing /tools changes only the
+// fragment, which doesn't reload the page.
+window.addEventListener('hashchange', () => {
+  if (_tokenInLink(new URL(location.href))) location.reload();
+});
 
 init().catch(e => {
   document.getElementById('model-picker-selected').textContent = 'Error: ' + e.message;
