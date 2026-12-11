@@ -4251,11 +4251,12 @@ class LocalModelsApp(rumps.App):
         os._exit(1)
 
     def _mcp_code_changed(self, target_ref="origin/main"):
-        """Check if mcp/ files differ between HEAD and the target ref."""
+        """Check if the code the MCP server runs (mcp/, and lib/, which it
+        imports) differs between HEAD and the target ref."""
         try:
             result = subprocess.run(
                 ["git", "-C", REPO_DIR, "diff", "--name-only",
-                 "HEAD", target_ref, "--", "mcp/"],
+                 "HEAD", target_ref, "--", "mcp/", "lib/"],
                 capture_output=True, text=True, encoding='utf-8', timeout=5)
             return bool(result.stdout.strip())
         except Exception:
