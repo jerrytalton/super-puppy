@@ -49,7 +49,7 @@ No manual cert management needed — Tailscale handles TLS automatically.
 
 All services bind to `127.0.0.1` (localhost only). `tailscale serve` intercepts incoming Tailscale traffic and proxies it to localhost with TLS termination. Remote clients use `https://{fqdn}:{port}`.
 
-When Remote Access is toggled off, `tailscale serve reset` removes all proxies.
+When Remote Access is toggled off, Super Puppy removes its own proxies. Entries other apps added with `tailscale serve` stay.
 
 ## Accessing from iPhone/iPad
 
