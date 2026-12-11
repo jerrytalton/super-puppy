@@ -703,6 +703,20 @@ class TestAutopull:
         (d / "blobs" / "bbbb.incomplete").write_bytes(b"x")
         assert not menubar.hf_repo_cached(repo, hub_dir=tmp_path)
 
+    def test_hf_repo_cached_ignores_partials_of_finished_files(self, tmp_path):
+        """hf 2.x never resumes or deletes the partial a killed download
+        leaves, so auto-pull judged a complete FLUX 3 missing and would
+        have pulled it again every hour."""
+        import app.menubar as menubar
+        d = tmp_path / "models--org--model-9B"
+        (d / "blobs").mkdir(parents=True)
+        (d / "snapshots" / "abc").mkdir(parents=True)
+        (d / "blobs" / "aaaa").write_bytes(b"xx")
+        (d / "blobs" / "aaaa.4c4a7166.incomplete").write_bytes(b"x")
+        assert menubar.hf_repo_cached("org/model-9B", hub_dir=tmp_path)
+        (d / "blobs" / "bbbb.1626966c.incomplete").write_bytes(b"x")
+        assert not menubar.hf_repo_cached("org/model-9B", hub_dir=tmp_path)
+
     def test_autopull_stream_handles_error_junk_and_success(self):
         """A full-disk error line must return False without raising (it
         feeds the retry cooldown), junk lines must be skipped, and only
@@ -1494,6 +1508,20 @@ class TestVideoTask:
             # Restore whatever was there so other tests aren't affected
             if saved is not None:
                 sys.modules["lib.hf_scanner"] = saved
+
+    def test_hf_scanner_lists_a_model_with_a_finished_files_partial(self, tmp_path):
+        """A partial left by a killed download hid the complete model from
+        the Profiles page, the Playground and the MCP server."""
+        from lib.hf_scanner import scan_hf_model
+        repo = tmp_path / "models--org--whisper"
+        (repo / "blobs").mkdir(parents=True)
+        (repo / "snapshots" / "abc").mkdir(parents=True)
+        (repo / "blobs" / "cfg").write_text('{"model_type": "whisper"}')
+        (repo / "snapshots" / "abc" / "config.json").symlink_to(repo / "blobs" / "cfg")
+        (repo / "blobs" / "cfg.4c4a7166.incomplete").write_text("{")
+        assert scan_hf_model(repo)["name"] == "org/whisper"
+        (repo / "blobs" / "weights.1626966c.incomplete").write_text("x")
+        assert scan_hf_model(repo) is None
 
     def test_hf_scanner_classifies_wan_video(self):
         classify = self._real_classify_model()

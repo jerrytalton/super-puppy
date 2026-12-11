@@ -13,6 +13,7 @@ import os
 import shutil
 import re
 from collections.abc import Callable
+from fnmatch import fnmatch
 from pathlib import Path
 from typing import Any, NamedTuple
 
@@ -1097,6 +1098,21 @@ def hf_download_args(repo: str) -> list[str]:
     for repos scoped to what their runtime reads, nothing otherwise."""
     return [arg for pattern in _HF_DOWNLOAD_INCLUDES.get(repo, ())
             for arg in ("--include", pattern)]
+
+
+def hf_download_fetches(repo: str, path: str) -> bool:
+    """Whether `hf download` with hf_download_args(repo) fetches `path`."""
+    patterns = _HF_DOWNLOAD_INCLUDES.get(repo, ())
+    return not patterns or any(fnmatch(path, pattern) for pattern in patterns)
+
+
+def hf_unfinished_partials(blobs_dir: Path) -> list[Path]:
+    """The `.incomplete` files in an HF repo's blobs/ whose blob is still
+    missing. hf 2.x names a partial <blob>.<random>.incomplete and neither
+    resumes nor deletes one left by a killed download, so a partial beside
+    its finished blob says nothing about what's missing."""
+    return [partial for partial in blobs_dir.glob("*.incomplete")
+            if not (blobs_dir / partial.name.split(".")[0]).exists()]
 
 
 def _is_hf_repo(model: str) -> bool:

@@ -2597,3 +2597,252 @@ class TestStreamedChatLogging:
         rows = self._logged()
         assert [r["status"] for r in rows] == ["cancelled"]
         assert ps.activity.query_activity(3600)["errors"] == 0
+
+
+GB = 10**9
+SCOPED_REPO = "sp-test/scoped"
+SCOPED_REPO_FILES = {
+    "README.md": 1_000,
+    "model.safetensors": 11 * GB,
+    "variants/nvfp4/model.safetensors": 5 * GB,
+    "text_encoder/config.json": 1_000,
+    "text_encoder/model.safetensors": 9 * GB,
+    "transformer/model.safetensors": 10 * GB,
+}
+SCOPED_BYTES = 19 * GB + 1_000
+
+FAKE_HF = '''#!{python}
+"""Stands in for `hf download`, writing sparse files of the real sizes in
+hf 2.x's cache layout: a partial is <blob>.<random>.incomplete, and one left
+by a killed download is neither resumed nor deleted."""
+import fnmatch, json, sys, uuid
+from pathlib import Path
+
+repo, args = sys.argv[2], sys.argv[3:]
+patterns = [args[i + 1] for i, a in enumerate(args) if a == "--include"]
+files, hub, failures = json.loads({files!r}), Path({hub!r}), Path({failures!r})
+root = hub / ("models--" + repo.replace("/", "--"))
+blobs, snapshot = root / "blobs", root / "snapshots" / "rev1"
+for d in (blobs, snapshot, root / "refs"):
+    d.mkdir(parents=True, exist_ok=True)
+(root / "refs" / "main").write_text("rev1")
+wanted = [p for p in files if not patterns or any(fnmatch.fnmatch(p, x) for x in patterns)]
+failures_left = int(failures.read_text())
+for path in wanted:
+    blob, link = blobs / path.replace("/", "-").replace(".", "-"), snapshot / path
+    if link.exists():
+        continue
+    partial = blob.with_name(f"{{blob.name}}.{{uuid.uuid4().hex[:8]}}.incomplete")
+    with partial.open("wb") as f:
+        f.truncate(files[path] // 2)
+        if failures_left and files[path] >= 10**9:
+            failures.write_text(str(failures_left - 1))
+            sys.exit("connection reset")
+        f.truncate(files[path])
+    partial.rename(blob)
+    link.parent.mkdir(parents=True, exist_ok=True)
+    link.symlink_to(blob)
+'''
+
+
+def _hub_tree_api(files, page_size=1000):
+    """requests.get for the Hub's tree endpoint: without `recursive` it
+    lists only the root, and long listings are paged through a Link header."""
+    from urllib.parse import parse_qs, urlsplit
+
+    def get(url, params=None, **_kwargs):
+        query = {k: v[0] for k, v in parse_qs(urlsplit(url).query).items()} | (params or {})
+        listed = [{"type": "file", "path": p, "size": s} for p, s in files.items()
+                  if "recursive" in query or "/" not in p]
+        start = int(query.get("cursor", 0))
+        resp = MagicMock(ok=True, links={})
+        resp.json.return_value = listed[start:start + page_size]
+        if start + page_size < len(listed):
+            resp.links = {"next": {"url": f"{url.split('?')[0]}?recursive=true&cursor={start + page_size}"}}
+        return resp
+
+    return get
+
+
+@pytest.fixture()
+def hf_downloads(tmp_path, monkeypatch):
+    """A private HF cache and pull registry, a fake Hub, and a fake `hf`.
+
+    The worker puts /opt/homebrew/bin first on PATH, so the fake is swapped
+    in where the process is started rather than found on PATH."""
+    import lib.models
+    hub, pulls, failures = tmp_path / "hub", tmp_path / "pulls", tmp_path / "failures"
+    failures.write_text("0")
+    hf = tmp_path / "hf"
+    hf.write_text(FAKE_HF.format(python=sys.executable, files=json.dumps(SCOPED_REPO_FILES),
+                                 hub=str(hub), failures=str(failures)))
+    hf.chmod(0o755)
+    real_popen = subprocess.Popen
+
+    def popen(cmd, *args, **kwargs):
+        return real_popen([str(hf), *cmd[1:]] if cmd[0] == "hf" else cmd, *args, **kwargs)
+
+    monkeypatch.setattr(ps, "HF_CACHE", hub)
+    monkeypatch.setattr(ps, "PULLS_DIR", pulls)
+    monkeypatch.setattr(ps, "PULLS_FILE", pulls / "registry.json")
+    monkeypatch.setattr(ps, "PULLS_LOCK", pulls / "registry.lock")
+    monkeypatch.setattr(ps, "_HF_RETRY_BASE_DELAY", 0)
+    monkeypatch.setattr(ps, "_model_size_cache", {})
+    monkeypatch.setattr(ps, "_referenced_hf_models", lambda: {SCOPED_REPO})
+    monkeypatch.setattr(ps.requests, "get", _hub_tree_api(SCOPED_REPO_FILES))
+    monkeypatch.setattr(ps.subprocess, "Popen", popen)
+    monkeypatch.setitem(lib.models._HF_DOWNLOAD_INCLUDES, SCOPED_REPO,
+                        ("text_encoder/*", "transformer/*"))
+    root = hub / "models--sp-test--scoped"
+    return MagicMock(
+        blobs=root / "blobs", snapshot=root / "snapshots" / "rev1",
+        fail_times=lambda n: failures.write_text(str(n)))
+
+
+@contextlib.contextmanager
+def _running_hf_download(tmp_path, repo, stray=False):
+    """A live process whose command line reads `hf download <repo>`: our
+    child, as the menu bar's downloads are its children, or a stray whose
+    parent has exited."""
+    script = tmp_path / "live" / "hf"
+    script.parent.mkdir(exist_ok=True)
+    script.write_text(f"#!{sys.executable}\nimport time\ntime.sleep(60)\n")
+    script.chmod(0o755)
+    if stray:
+        pid = int(subprocess.run(
+            ["sh", "-c", f"'{script}' download {repo} >/dev/null 2>&1 & echo $!"],
+            capture_output=True, text=True, check=True).stdout)
+    else:
+        child = subprocess.Popen([str(script), "download", repo])
+        pid = child.pid
+    try:
+        _wait_until(lambda: f"hf download {repo}" in subprocess.run(
+            ["ps", "-o", "command=", "-p", str(pid)], capture_output=True, text=True).stdout)
+        yield pid
+    finally:
+        if stray:
+            with contextlib.suppress(ProcessLookupError):
+                os.kill(pid, 9)
+        else:
+            child.kill()
+            child.wait()
+
+
+def _wait_until(condition, timeout=5):
+    import time
+    deadline = time.monotonic() + timeout
+    while not condition():
+        assert time.monotonic() < deadline, "timed out"
+        time.sleep(0.02)
+
+
+def _is_running(pid):
+    state = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)],
+                           capture_output=True, text=True).stdout.strip()
+    return bool(state) and not state.startswith("Z")
+
+
+class TestHfDownloadSize:
+    """The Downloads page read "13.55 GB of 11.44 GB" for FLUX 3: the size
+    counted only the repo's root files, and the download wasn't scoped."""
+
+    def test_size_is_what_the_scoped_download_fetches(self, hf_downloads):
+        assert ps._get_hf_model_size(SCOPED_REPO) == 19.0
+
+    def test_size_of_an_unscoped_repo_counts_its_subfolders(self, hf_downloads):
+        assert ps._get_hf_model_size("sp-test/unscoped") == 35.0
+
+    def test_size_counts_every_page_of_a_long_listing(self, hf_downloads, monkeypatch):
+        monkeypatch.setattr(ps.requests, "get", _hub_tree_api(SCOPED_REPO_FILES, page_size=2))
+        assert ps._get_hf_model_size("sp-test/unscoped") == 35.0
+
+
+class TestHfPullWorker:
+    def _needed_files_present(self, hf_downloads):
+        return all((hf_downloads.snapshot / p).exists() for p in SCOPED_REPO_FILES
+                   if p.startswith(("text_encoder/", "transformer/")))
+
+    def test_downloads_only_the_files_the_runtime_reads(self, hf_downloads):
+        assert ps._pull_worker_hf(SCOPED_REPO, None) == 0
+        assert self._needed_files_present(hf_downloads)
+        assert not (hf_downloads.snapshot / "model.safetensors").exists()
+        assert not (hf_downloads.snapshot / "variants").exists()
+
+    def test_files_outside_the_download_do_not_make_it_done(self, hf_downloads):
+        """A Mac that pulled the whole FLUX 3 repo holds more bytes than
+        the download needs, even with a needed file missing."""
+        hf_downloads.blobs.mkdir(parents=True)
+        with (hf_downloads.blobs / "unneeded").open("wb") as f:
+            f.truncate(40 * GB)
+        assert ps._pull_worker_hf(SCOPED_REPO, None) == 0
+        assert self._needed_files_present(hf_downloads)
+
+    def test_a_retried_download_finishes_and_leaves_the_page(self, hf_downloads, client):
+        hf_downloads.fail_times(2)
+        assert ps._pull_worker_hf(SCOPED_REPO, None) == 0
+        assert self._needed_files_present(hf_downloads)
+        assert list(hf_downloads.blobs.glob("*.incomplete")), "no leftovers: the test proves nothing"
+        (ps._progress_path(SCOPED_REPO)).unlink()
+        assert client.get("/api/models/pulls").get_json() == {"pulls": []}
+
+    def test_progress_counts_each_file_once(self, hf_downloads):
+        """Two killed attempts left two partials of one file beside its
+        finished copy, and the bar ran past the total."""
+        hf_downloads.fail_times(2)
+        ps._pull_worker_hf(SCOPED_REPO, None)
+        assert ps._hf_download_bytes(SCOPED_REPO) == SCOPED_BYTES
+
+    def test_a_live_worker_between_files_is_still_running(self, hf_downloads, client):
+        """With its small files done and no partial open yet, the pull read
+        as finished, and the page then dismissed it, killing the worker."""
+        hf_downloads.blobs.mkdir(parents=True)
+        (hf_downloads.blobs / "config").write_text("{}")
+        ps._pulls_write({"pulls": {SCOPED_REPO: {
+            "kind": "hf", "pid": os.getpid(), "total_bytes": 19 * GB, "status": "running"}}})
+        ps._write_progress_file(SCOPED_REPO, {"completed": 2, "status": "running"})
+        [row] = client.get("/api/models/pulls").get_json()["pulls"]
+        assert row["status"] == "running"
+
+
+class TestDownloadsStartedElsewhere:
+    """The page listed the menu bar's own download as interrupted, and
+    its Resume button killed that download and started a second one."""
+
+    def _partial(self, hf_downloads, size):
+        hf_downloads.blobs.mkdir(parents=True)
+        with (hf_downloads.blobs / "weights.1a2b3c4d.incomplete").open("wb") as f:
+            f.truncate(size)
+
+    def test_it_is_listed_as_running_and_not_cancelable(self, hf_downloads, client, tmp_path):
+        self._partial(hf_downloads, 4 * GB)
+        with _running_hf_download(tmp_path, SCOPED_REPO):
+            [row] = client.get("/api/models/pulls").get_json()["pulls"]
+            assert (row["status"], row["cancelable"]) == ("running", False)
+            assert (row["completed"], row["total"]) == (4 * GB, 19 * GB)
+        [row] = client.get("/api/models/pulls").get_json()["pulls"]
+        assert (row["status"], row["cancelable"]) == ("interrupted", True)
+
+    def test_a_row_already_marked_interrupted_turns_back_to_running(
+            self, hf_downloads, client, tmp_path):
+        self._partial(hf_downloads, 4 * GB)
+        client.get("/api/models/pulls")
+        with _running_hf_download(tmp_path, SCOPED_REPO):
+            [row] = client.get("/api/models/pulls").get_json()["pulls"]
+        assert row["status"] == "running"
+
+    def test_pulling_it_again_is_skipped(self, hf_downloads, client, tmp_path, monkeypatch):
+        # A real worker is detached and uses the real registry and Hub.
+        monkeypatch.setattr(ps, "_start_pull_worker", MagicMock(return_value=0))
+        with _running_hf_download(tmp_path, SCOPED_REPO) as pid:
+            resp = client.post("/api/models/pull", json={"models": [SCOPED_REPO]})
+            assert resp.get_json() == {"started": [], "skipped": [SCOPED_REPO]}
+            assert _is_running(pid)
+
+    def test_only_this_repos_abandoned_downloads_are_killed(self, hf_downloads, tmp_path):
+        with _running_hf_download(tmp_path, SCOPED_REPO, stray=True) as stray, \
+             _running_hf_download(tmp_path, SCOPED_REPO) as someone_elses, \
+             _running_hf_download(tmp_path, f"{SCOPED_REPO}-9B", stray=True) as longer_name:
+            ps._kill_stray_hf_downloads(SCOPED_REPO)
+            _wait_until(lambda: not _is_running(stray))
+            assert _is_running(someone_elses)
+            assert _is_running(longer_name)

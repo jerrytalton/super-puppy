@@ -9,6 +9,8 @@ import json
 import struct
 from pathlib import Path
 
+from lib.models import hf_unfinished_partials
+
 HF_CACHE = Path.home() / ".cache" / "huggingface" / "hub"
 
 # model_type → task mapping (from HuggingFace config.json)
@@ -289,15 +291,12 @@ def scan_hf_model(model_dir: Path) -> dict | None:
 
     Returns dict with: name, task, model_type, total_params, total_params_b,
     dtypes, quant_bits, disk_bytes, vram_bytes. Returns None if unclassifiable
-    or still downloading (any .incomplete blob means some snapshot symlinks
+    or still downloading (an unfinished blob means some snapshot symlinks
     are unresolved — treating the repo as installed would mark a partially-
     downloaded model as 'active' in the UI and let the task-dispatch layer
     pick a model that can't actually run)."""
-    blobs_dir = model_dir / "blobs"
-    if blobs_dir.exists():
-        for b in blobs_dir.iterdir():
-            if b.name.endswith(".incomplete"):
-                return None
+    if hf_unfinished_partials(model_dir / "blobs"):
+        return None
 
     snap = _latest_snapshot(model_dir)
     if not snap:

@@ -633,7 +633,7 @@ from lib.models import (
     MLX_SUBFOLDER_REPOS, SP_MODELS_DIR, mlx_subfolder_present,
     profile_mlx_subfolder_models,
     set_network_conf_value,
-    MFLUX_VERSION, mflux_installed_version, hf_download_args, HF_GATED_REPOS,
+    MFLUX_VERSION, mflux_installed_version, hf_download_args, hf_unfinished_partials, HF_GATED_REPOS,
     LICENSE_NOTICES_FILE,
 )
 MCP_PREFS_FILE = str(_MCP_PREFS_PATH)
@@ -1000,15 +1000,15 @@ def hf_repo_cached(repo, hub_dir=None):
     """True when the repo's snapshot is fully on disk.
 
     A killed `hf download` leaves blobs/*.incomplete behind (and hf only
-    links snapshot files on completion), so any .incomplete means "not
-    cached" — treating it as cached would skip the re-pull forever and
-    the task would die at dispatch instead.
+    links snapshot files on completion), so an .incomplete whose blob never
+    arrived means "not cached" — treating it as cached would skip the
+    re-pull forever and the task would die at dispatch instead.
     """
     base = Path(hub_dir) if hub_dir else HF_HUB_DIR
     d = base / ("models--" + repo.replace("/", "--"))
     if not (d / "snapshots").is_dir() or not (d / "blobs").is_dir():
         return False
-    return not any((d / "blobs").glob("*.incomplete"))
+    return not hf_unfinished_partials(d / "blobs")
 
 
 def autopull_due(needed, installed, failed_at, now, retry_s=AUTOPULL_RETRY_S):

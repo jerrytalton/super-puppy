@@ -86,7 +86,7 @@ launchctl setenv OLLAMA_LIBRARY_PATH /Applications/Ollama.app/Contents/Resources
 
 **2026-04 — observed on `mlx-community/Qwen3.5-397B-A17B-8bit-gs32`, ~400 GB.**
 
-Resume works: `.incomplete` files plus the content cache let `hf download` pick up wherever it stopped. For multi-hour downloads the minimum viable wrapper is:
+Rerunning `hf download` skips the files that finished. Since hf 2.x (checked on 2.4.0) it starts an unfinished file over: each attempt writes its own `<blob>.<random>.incomplete` and never reads or deletes an earlier one. Leftovers beside a finished blob are safe to delete once no `hf download` is running. For multi-hour downloads the minimum viable wrapper is:
 
 ```bash
 caffeinate -i bash -c 'until hf download <ORG>/<REPO> --max-workers 4; do sleep 30; done'
