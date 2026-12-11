@@ -1616,6 +1616,27 @@ class TestSuiteConfigIsolation:
                      lib.models.NETWORK_CONF, lib.models.MODEL_PREFS_FILE):
             assert real not in path.parents, path
 
+    def test_menubar_config_paths_point_away_from_the_real_config_dir(self):
+        """The menu bar built its own profiles.json path from the home dir,
+        so a test reaching its load_profiles or save_profiles unpatched used
+        the live file."""
+        real = Path("~/.config/local-models").expanduser()
+        for path in (menubar.PROFILES_FILE, menubar.MCP_PREFS_FILE):
+            assert real not in Path(path).parents, path
+
+    def test_a_test_may_rewrite_the_suite_config(self):
+        """With the next test: the suite shares one copy of the config, and
+        test_seed_migrates_stale_version rewrote its preferences with the 64gb
+        picks, so the live tests at the end of a release run sent 512gb
+        glm-5.2 requests to qwen3.8:27b-mlx."""
+        import lib.models
+        lib.models.MCP_PREFS_FILE.write_text('{"general": ["leaked-by-an-earlier-test"]}')
+
+    def test_the_next_test_starts_from_the_copied_config(self):
+        import lib.models
+        prefs = lib.models.MCP_PREFS_FILE
+        assert not prefs.exists() or "leaked-by-an-earlier-test" not in prefs.read_text()
+
 
 class TestTtsReferenceVoices:
     """Fish Audio Drama 3 has no built-in voices: without a reference clip

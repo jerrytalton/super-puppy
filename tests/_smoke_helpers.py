@@ -28,6 +28,8 @@ from unittest.mock import MagicMock
 import pytest
 import requests
 
+from lib.models import thinking_default
+
 REPO = Path(__file__).resolve().parent.parent
 
 
@@ -456,11 +458,15 @@ FIXTURE_CASES = (
 )
 
 
-def run_chat_case(client, profile: dict, tool: str, profile_task: str, build_body, tmp: Path):
+def run_chat_case(client, profile: dict, tool: str, profile_task: str, build_body, tmp: Path,
+                  thinking: dict | None = None):
+    """thinking is the preset's per-task setting, sent as the Playground UI
+    sends it: the 32gb preset turns qwen3.5-small's off because it loops."""
     model = profile.get(profile_task)
     if not model:
         pytest.skip(f"profile has no {profile_task!r} entry")
-    assert_tool_produces_output(client, tool=tool, model=model, **build_body(tmp))
+    think = (thinking or {}).get(profile_task, thinking_default(profile_task))
+    assert_tool_produces_output(client, tool=tool, model=model, think=think, **build_body(tmp))
 
 
 def run_decision_case(client, profile: dict):

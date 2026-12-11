@@ -33,6 +33,7 @@ require_ds4()
 # Derived from the shipped preset so the map can't drift when the tier
 # changes (it did, twice — vision and tts both went stale after 0e3fefb).
 TIER_512GB = dict(DEFAULT_PROFILES["profiles"]["512gb"]["tasks"])
+TIER_512GB_THINKING = dict(DEFAULT_PROFILES["profiles"]["512gb"].get("thinking", {}))
 
 
 pytestmark = [pytest.mark.smoke, pytest.mark.slow]
@@ -44,7 +45,7 @@ pytestmark = [pytest.mark.smoke, pytest.mark.slow]
     ids=[c[0] for c in CHAT_CASES],
 )
 def test_everyday_chat(client, smoke_tmp, tool, profile_task, build_body):
-    run_chat_case(client, TIER_512GB, tool, profile_task, build_body, smoke_tmp)
+    run_chat_case(client, TIER_512GB, tool, profile_task, build_body, smoke_tmp, TIER_512GB_THINKING)
 
 
 @pytest.mark.parametrize(
