@@ -331,7 +331,7 @@ super-puppy/
 ├── bin/
 │   ├── start-local-models       # Service manager
 │   ├── local-models-menubar     # App launcher
-│   ├── local-models-mcp-detect  # MCP wrapper with Tailscale discovery
+│   ├── local-models-mcp-detect  # launches this Mac's MCP server
 │   ├── local-models-mcp-auth    # MCP auth token management
 │   ├── tailscale-status         # Tailscale connectivity check
 │   ├── post-update.sh           # Post-update hook for auto-update

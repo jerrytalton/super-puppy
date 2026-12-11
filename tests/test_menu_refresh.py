@@ -14,6 +14,7 @@ fails loudly in CI instead of silently piling up in macOS unified logs.
 
 import io
 import json
+import logging
 import sys
 import urllib.error
 from unittest.mock import MagicMock, patch
@@ -437,5 +438,45 @@ class TestTailscaleServeExcludesInternalPorts:
 
         assert "8003" not in served, "laya (8003) must never be tailscale-served"
         assert "8002" not in served, "ds4 (8002) must never be tailscale-served"
-        # sanity: the public ports ARE served
-        assert {"8100", "8101", "11434", "8000"} <= set(served)
+
+    def test_only_the_token_checking_servers_are_served(self):
+        """MLX and Ollama check no token, so serving them let any tailnet
+        device run models without one."""
+        app = _bare_app()
+        app._profile_fixed_port = 8101
+        app.ollama_port = "11434"
+        app.mlx_port = "8000"
+        served = []
+
+        def fake_run(argv, **kwargs):
+            if "serve" in argv and "--https" in argv:
+                served.append(argv[argv.index("--https") + 1])
+            m = MagicMock()
+            m.returncode = 0
+            return m
+
+        with patch("app.menubar.subprocess.run", side_effect=fake_run):
+            app._start_tailscale_serve()
+
+        assert sorted(served) == ["8100", "8101"]
+
+    def test_old_entries_are_reset_first_and_a_failed_reset_says_so(self, caplog):
+        """The reset is what removes 11434 and 8000 from a desktop that
+        served them before upgrading."""
+        app = _bare_app()
+        app._profile_fixed_port = 8101
+        calls = []
+
+        def fake_run(argv, **kwargs):
+            calls.append(argv)
+            m = MagicMock()
+            m.returncode = 1 if argv == ["tailscale", "serve", "reset"] else 0
+            m.stderr = "failed to connect to local tailscaled"
+            return m
+
+        with patch("app.menubar.subprocess.run", side_effect=fake_run), \
+             caplog.at_level(logging.WARNING):
+            app._start_tailscale_serve()
+
+        assert calls[0] == ["tailscale", "serve", "reset"]
+        assert "failed to connect to local tailscaled" in caplog.text

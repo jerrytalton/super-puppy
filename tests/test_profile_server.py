@@ -447,7 +447,8 @@ class TestRemoteFetchAuth:
     def test_fetch_all_models_skips_local_hf_cache_in_remote_mode(self):
         """The laptop's HF cache is for the laptop, not the desktop. When
         we're routing to the desktop, surfacing local-only HF models as if
-        they were available on the desktop misleads the user."""
+        they were available on the desktop misleads the user. Nor does it
+        call the desktop's Ollama or MLX directly: they aren't served."""
         ollama_called = []
         mlx_called = []
         hf_called = []
@@ -460,9 +461,37 @@ class TestRemoteFetchAuth:
              patch.object(ps, "_fetch_hf_cache_models",
                           side_effect=lambda existing: (hf_called.append(1) or {})):
             ps._fetch_all_models()
-        assert ollama_called and mlx_called
-        assert not hf_called, (
-            "Remote-mode fallback must not scan the local HF cache.")
+        assert not (ollama_called or mlx_called or hf_called)
+
+    def test_a_refused_desktop_lists_nothing_and_skips_its_backends(self, client):
+        """The laptop gets the desktop's models only from the desktop's
+        profile server. Its fallback called the desktop's MLX and Ollama
+        directly, which check no token, so a laptop whose token the desktop
+        rejected still listed its MLX models."""
+        refused = MagicMock(status_code=403)
+        refused.json.return_value = {"error": "unauthorized"}
+        with patch.object(ps, "OLLAMA_URL", "https://desk.tail.ts.net:11434"), \
+             patch.object(ps, "MLX_URL", "https://desk.tail.ts.net:8000"), \
+             patch.object(ps.requests, "get", return_value=refused) as get, \
+             patch.object(ps.requests, "post", return_value=refused) as post:
+            resp = client.get("/api/models?refresh=1")
+        assert resp.get_json() == []
+        called = [c.args[0] for c in get.call_args_list + post.call_args_list]
+        assert called == ["https://desk.tail.ts.net:8101/api/models"]
+
+    def test_a_failed_desktop_fetch_is_retried_within_seconds(self):
+        """An empty list, from a desktop that refused or was unreachable, is
+        kept 5s instead of a real list's minute, so one blip doesn't blank
+        the laptop's Playground and Models page for a minute."""
+        answers = iter([None, {"qwen3.8:27b": {"name": "qwen3.8:27b"}}])
+        clock = [1000.0]
+        with patch.object(ps, "OLLAMA_URL", "https://desk.tail.ts.net:11434"), \
+             patch.object(ps, "_fetch_remote_models", side_effect=lambda: next(answers)), \
+             patch.dict(ps._model_cache, {"data": None, "ts": 0, "ttl": ps._MODEL_CACHE_TTL}), \
+             patch.object(ps.time, "time", side_effect=lambda: clock[0]):
+            assert ps.get_all_models() == {}
+            clock[0] += 10
+            assert ps.get_all_models() == {"qwen3.8:27b": {"name": "qwen3.8:27b"}}
 
     def test_fetch_all_models_includes_local_hf_in_offline_mode(self):
         called = []

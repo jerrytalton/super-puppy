@@ -934,7 +934,8 @@ def _local_backend_still_starting(models) -> bool:
 
 def get_all_models(force_refresh: bool = False):
     """Aggregate all Ollama + MLX models with metadata. Cached for 60s, or
-    5s while ds4 or laya hasn't come up yet."""
+    5s while ds4 or laya hasn't come up yet or the list is empty (in client
+    mode, a desktop that refused or was unreachable)."""
     now = time.time()
     if (not force_refresh
             and _model_cache["data"] is not None
@@ -944,7 +945,8 @@ def get_all_models(force_refresh: bool = False):
     _model_cache["data"] = models
     _model_cache["ts"] = now
     _model_cache["ttl"] = (_MODEL_CACHE_TTL_WHILE_BACKENDS_START
-                           if _local_backend_still_starting(models) else _MODEL_CACHE_TTL)
+                           if not models or _local_backend_still_starting(models)
+                           else _MODEL_CACHE_TTL)
     return models
 
 
@@ -1348,26 +1350,18 @@ def _fetch_hf_cache_models(existing):
 
 
 def _fetch_all_models():
-    remote_mode = _is_remote_ollama()
-    if remote_mode:
-        remote = _fetch_remote_models()
-        if remote is not None:
-            return remote
-        # Remote profile server unreachable.  Fall through to a direct fetch
-        # against remote Ollama/MLX (still useful for tags), but DO NOT scan
-        # our local HF cache — those files live on this machine, not the
-        # desktop, and surfacing them as "available" would be a lie.
+    if _is_remote_ollama():
+        # Only through the desktop's profile server, which checks the token:
+        # its MLX and Ollama check none and aren't tailscale-served.
+        return _fetch_remote_models() or {}
     models = _fetch_ollama_models()
-    if not remote_mode:
-        # ds4 before MLX: an unmigrated user yaml may still list glm-5.2 as
-        # an MLX served-name; when ds4 answers, ds4 is the backend that
-        # actually serves it. Never scanned in remote mode — DS4_URL is
-        # localhost and the desktop's registry already includes it.
-        models.update(_fetch_ds4_models(existing=models))
+    # ds4 before MLX: an unmigrated user yaml may still list glm-5.2 as an
+    # MLX served-name; when ds4 answers, ds4 is the backend that actually
+    # serves it.
+    models.update(_fetch_ds4_models(existing=models))
     models.update(_fetch_mlx_models(existing=models))
-    if not remote_mode:
-        models.update(_fetch_laya_models(existing=models))
-        models.update(_fetch_hf_cache_models(existing=models))
+    models.update(_fetch_laya_models(existing=models))
+    models.update(_fetch_hf_cache_models(existing=models))
     return models
 
 

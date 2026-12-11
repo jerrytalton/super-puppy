@@ -2469,7 +2469,9 @@ class LocalModelsApp(rumps.App):
         if reachable:
             self.desktop_ip = ts_ip
             self.desktop_fqdn = ts_fqdn
-            # Use HTTPS via Tailscale FQDN (tailscale serve proxies these ports)
+            # Not reachable: these ports aren't tailscale-served. The profile
+            # server reads OLLAMA_URL's host as the desktop's, and as the
+            # sign that it is in client mode.
             fqdn = self.desktop_fqdn or ts_ip
             self.ollama_remote = f"https://{fqdn}:{self.ollama_port}"
             self.mlx_remote = f"https://{fqdn}:{self.mlx_port}"
@@ -2742,16 +2744,24 @@ class LocalModelsApp(rumps.App):
         self._update_menu()
 
     def _start_tailscale_serve(self):
-        """Expose MCP and profile server ports via Tailscale serve."""
-        # Reset any stale proxies first
+        """Expose the MCP and profile servers via Tailscale serve.
+
+        Only those two: they check the token. MLX and Ollama check none, so
+        serving them let any tailnet device run models without it; client
+        mode reaches them through these two instead.
+        """
+        # Reset any stale proxies first: this is also what removes Ollama
+        # and MLX from a desktop that served them before upgrading.
         try:
-            subprocess.run(
+            reset = subprocess.run(
                 ["tailscale", "serve", "reset"],
-                capture_output=True, timeout=10)
+                capture_output=True, text=True, encoding='utf-8', timeout=10)
+            if reset.returncode != 0:
+                logging.warning("tailscale serve reset failed: %s",
+                                reset.stderr.strip())
         except Exception as e:
             logging.warning("tailscale serve reset failed: %s", e)
-        for port in (8100, self._profile_fixed_port,
-                     int(self.ollama_port), int(self.mlx_port)):
+        for port in (8100, self._profile_fixed_port):
             try:
                 result = subprocess.run(
                     ["tailscale", "serve", "--bg", "--https",

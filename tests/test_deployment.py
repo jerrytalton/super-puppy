@@ -1564,3 +1564,36 @@ class TestLiveCoverageGate:
         result = self._run(bad)
         assert result.returncode == 1
         assert "unreadable" in result.stderr
+
+
+class TestMcpDetectWrapper:
+    """bin/local-models-mcp-detect launches this Mac's own MCP server, which
+    runs only when this Mac isn't using the desktop's: offline, forced local,
+    or with its token rejected. Pointing it at the desktop's MLX and Ollama
+    reached them with no token."""
+
+    def test_a_reachable_desktop_backend_is_not_used(self, tmp_path):
+        bin_dir = tmp_path / "bin"
+        bin_dir.mkdir()
+
+        def stub(name, body):
+            path = bin_dir / name
+            path.write_text(f"#!/bin/bash\n{body}\n")
+            path.chmod(0o755)
+
+        stub("tailscale", """echo '{"BackendState": "Running", "Peer": {"p": """
+                          """{"HostName": "desk", "DNSName": "desk.tail.ts.net."}}}'""")
+        stub("curl", "exit 0")
+        stub("uv", 'echo "OLLAMA_URL=$OLLAMA_URL"; echo "MLX_URL=$MLX_URL"')
+        conf = tmp_path / ".config" / "local-models"
+        conf.mkdir(parents=True)
+        (conf / "network.conf").write_text("TAILSCALE_HOSTNAME=desk\n")
+        (conf / "mcp_auth_token").write_text("placeholder-token\n")
+
+        out = subprocess.run(
+            [str(Path(__file__).parent.parent / "bin" / "local-models-mcp-detect")],
+            env={"HOME": str(tmp_path), "PATH": f"{bin_dir}:/usr/bin:/bin"},
+            capture_output=True, text=True, check=True).stdout
+
+        assert "OLLAMA_URL=http://localhost:11434" in out
+        assert "MLX_URL=http://localhost:8000" in out
