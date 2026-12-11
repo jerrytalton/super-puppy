@@ -2736,7 +2736,7 @@ def _handle_test_code(body, pick):
         model, backend = pick("general" if task == "code" else "code")
     result = _chat(model, backend,
                    [{"role": "user", "content": body["prompt"]}],
-                   tool=tool)
+                   tool=tool, think=body.get("think", True))
     return jsonify({"result": result, "model": model})
 
 
@@ -2745,7 +2745,7 @@ def _handle_test_review(body, pick):
     result = _chat(model, backend, [
         {"role": "system", "content": "Review this code. Be concise."},
         {"role": "user", "content": body["code"]},
-    ], tool="review")
+    ], tool="review", think=body.get("think", True))
     return jsonify({"result": result, "model": model})
 
 
@@ -3073,7 +3073,7 @@ def _handle_test_summarize(body, pick):
     result = _chat(model, backend, [
         {"role": "system", "content": "Summarize this content concisely."},
         {"role": "user", "content": text},
-    ], tool="summarize")
+    ], tool="summarize", think=body.get("think", True))
     return jsonify({"result": result, "model": model})
 
 

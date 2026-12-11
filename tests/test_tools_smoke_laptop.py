@@ -34,6 +34,7 @@ pytestmark = pytest.mark.smoke
 # changes (it did, twice). Tasks absent from the tier skip cleanly via
 # run_chat_case/run_fixture_case.
 TIER_32GB = dict(DEFAULT_PROFILES["profiles"]["32gb"]["tasks"])
+TIER_32GB_THINKING = dict(DEFAULT_PROFILES["profiles"]["32gb"].get("thinking", {}))
 
 
 @pytest.mark.parametrize(
@@ -42,7 +43,7 @@ TIER_32GB = dict(DEFAULT_PROFILES["profiles"]["32gb"]["tasks"])
     ids=[c[0] for c in CHAT_CASES],
 )
 def test_laptop_chat(client, smoke_tmp, tool, profile_task, build_body):
-    run_chat_case(client, TIER_32GB, tool, profile_task, build_body, smoke_tmp)
+    run_chat_case(client, TIER_32GB, tool, profile_task, build_body, smoke_tmp, TIER_32GB_THINKING)
 
 
 @pytest.mark.parametrize(

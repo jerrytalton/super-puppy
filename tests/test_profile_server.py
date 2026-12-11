@@ -2513,6 +2513,34 @@ class TestPlaygroundChatsAreCapped:
         assert post.call_args.kwargs["json"]["stream_options"] == {"include_usage": True}
 
 
+class TestApiTestFollowsTheRequestsThinking:
+    """/api/test's chat tools always thought, whatever the request said, so
+    the 32gb smoke cases ran qwen3.5-small thinking, which the 32gb preset
+    turns off because it loops. The streamed route already read `think`."""
+
+    @pytest.mark.parametrize("tool,body", [
+        ("general", {"prompt": "Reply with: OK."}),
+        ("code", {"prompt": "Say OK."}),
+        ("review", {"code": "def f(): return 1"}),
+        ("summarize", {}),
+    ])
+    def test_thinking_off_reaches_the_backend(self, client, tmp_path, tool, body):
+        if tool == "summarize":
+            source = tmp_path / "source.txt"
+            source.write_text("The cat sat on the mat.")
+            body = {"file_path": str(source)}
+        prefs = {task: ["qwen3:8b"] for task in ("code", "general", "reasoning", "long_context")}
+        resp = MagicMock()
+        resp.json.return_value = {"message": {"content": "OK."}}
+        with patch.object(ps, "get_all_models", return_value=FAKE_MODELS), \
+             patch.object(ps, "load_default_prefs", return_value=prefs), \
+             patch.object(ps, "_is_safe_test_path", return_value=True), \
+             patch.object(ps.requests, "post", return_value=resp) as post:
+            answer = client.post("/api/test", json={"tool": tool, "model": "qwen3:8b", "think": False, **body})
+        assert answer.status_code == 200, answer.get_json()
+        assert post.call_args.kwargs["json"]["think"] is False
+
+
 class TestStreamedChatLogging:
     """Interactive Playground chat streams through _chat_stream, which kept
     its own copy of the in-flight bookkeeping and never wrote to the
