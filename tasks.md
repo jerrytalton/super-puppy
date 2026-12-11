@@ -17,6 +17,14 @@ Unit suite 933 passed / 1 skipped; panel rendered at 1100px and 390px; sizes and
 
 **Next Step:** Push, PR, release.
 
+## Checkpoint (2026-12-10) — Remote mode with a wrong token (branch `fix/remote-mode`; not released)
+
+**Last Known Good State:** A laptop whose token didn't match the desktop's was offered Remote, because the reachability check fell back to `/api/mcp-models`, which needs no token. Claude was then pointed at a server that refused every call, and the Models page read "undefinedGB". The menu bar now asks `/mcp`, stays local and says "token rejected"; the page names the problem. Switching modes no longer re-picks a profile by RAM (a Custom profile marked 128GB beat the 128GB preset).
+
+**Known, not changed:** `https://{fqdn}:11434` answers 403 to every request: Ollama, bound to localhost, refuses the Tailscale name as Host. SP's own tools don't need it (they go through 8100/8101), but direct API use does. `start-local-models`' `server_is_reachable` probes the same port over plain http, which always fails, so a client never skips its own servers. Don't just repair that probe: the menu bar's token-rejected fallback runs the same script, and would then start nothing (it would need `--local`).
+
+**Next Step:** Ships with the next release.
+
 ## Checkpoint (2026-12-09) — media model upgrades + model scan follow-ups (branch `feat/media-model-upgrades`, PROFILES_VERSION 40; unreleased, not pushed)
 
 **Last Known Good State:** The 2026-12-08 model scan's items, worked in the user's order 6, 3, 4, 2, 1:

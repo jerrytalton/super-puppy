@@ -12,7 +12,10 @@ These tests pin `_update_menu` so that any future missing-attribute regression
 fails loudly in CI instead of silently piling up in macOS unified logs.
 """
 
+import io
+import json
 import sys
+import urllib.error
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -35,6 +38,10 @@ import importlib
 if "app.menubar" in sys.modules:
     importlib.reload(sys.modules["app.menubar"])
 import app.menubar as menubar
+
+
+def _json_response(body):
+    return io.BytesIO(json.dumps(body).encode())
 
 
 def _bare_app(**overrides):
@@ -61,6 +68,7 @@ def _bare_app(**overrides):
     inst.laya_ready = False
     inst.laya_present = False
     inst.remote_reachable = False
+    inst.remote_rejects_token = False
     inst._mcp_proc = None
     inst._last_restart_attempt = 0
     inst.desktop_ip = ""
@@ -192,6 +200,7 @@ class TestRemoteReachabilityRequiresLiveBackend:
                           return_value=True), \
              patch("app.menubar.http_get_json", return_value=None), \
              patch("app.menubar.get_mcp_models", return_value=[]), \
+             patch("app.menubar.mcp_rejects_token", return_value=False), \
              patch("app.menubar.probe_service", return_value=False), \
              patch.object(menubar.LocalModelsApp, "_notify_connection",
                           lambda *a, **kw: None):
@@ -229,6 +238,75 @@ class TestRemoteReachabilityRequiresLiveBackend:
         assert app.remote_reachable is True
         assert app.mode == "client"
         assert app.mcp_models == ["qwen3.6:27b", "tinyllama"]
+
+
+class TestDesktopRejectsOurToken:
+    """A desktop with a different token still lists models at
+    /api/mcp-models, which needs no token. Counting that as reachable
+    offered Remote and pointed Claude at a server that answered every
+    call with 403, while this Mac's own MCP server was stopped."""
+
+    DESKTOP_TOKEN = "desktop-token"
+
+    def _desktop(self, req, timeout=None):
+        url = req.full_url
+        authorized = req.get_header("Authorization") == f"Bearer {self.DESKTOP_TOKEN}"
+        if url.endswith("/api/mcp-models"):
+            return _json_response({"models": ["FLUX.2-klein-4B"]})
+        if not authorized:
+            raise urllib.error.HTTPError(url, 403, "Forbidden", {}, None)
+        if url.endswith("/mcp"):
+            raise urllib.error.HTTPError(url, 400, "Missing session", {}, None)
+        raise urllib.error.HTTPError(url, 502, "Profile server down", {}, None)
+
+    def _laptop(self, **overrides):
+        return _bare_app(**{
+            "desktop": False, "ts_hostname": "super-puppy", "mode": "offline",
+            "laya_url": "http://localhost:8003", "desktop_ip": "100.64.0.1",
+            "desktop_fqdn": "super-puppy.tailnet.ts.net", **overrides})
+
+    def _refresh(self, app, token):
+        with patch.object(menubar.LocalModelsApp, "_resolve_desktop", return_value=True), \
+             patch.object(menubar, "_AUTH_TOKEN", token), \
+             patch("app.menubar.urllib.request.urlopen", self._desktop), \
+             patch("app.menubar.probe_service", return_value=False), \
+             patch.object(menubar.LocalModelsApp, "_notify_connection") as notify:
+            app._refresh_client_mode()
+        return notify
+
+    def test_remote_is_not_offered(self):
+        app = self._laptop()
+        self._refresh(app, "our-own-token")
+        assert app.remote_reachable is False
+        assert app.mode == "offline"
+        assert app.remote_rejects_token is True
+
+    def test_losing_access_while_connected_names_the_token(self):
+        app = self._laptop(mode="client", remote_reachable=True)
+        notify = self._refresh(app, "our-own-token")
+        assert "token" in notify.call_args.args[0]
+
+    def test_a_matching_token_stays_remote_while_the_page_server_is_down(self):
+        app = self._laptop()
+        self._refresh(app, self.DESKTOP_TOKEN)
+        assert app.remote_reachable is True
+        assert app.mode == "client"
+
+    def test_startup_runs_this_macs_servers(self):
+        app = self._laptop(mode="starting")
+        started = []
+        with patch.object(menubar.LocalModelsApp, "_resolve_desktop", return_value=True), \
+             patch.object(menubar, "_AUTH_TOKEN", "our-own-token"), \
+             patch("app.menubar.urllib.request.urlopen", self._desktop), \
+             patch.object(menubar.LocalModelsApp, "_start_local_servers",
+                          lambda self: started.append("local")), \
+             patch.object(menubar.LocalModelsApp, "_start_mcp_server"), \
+             patch.object(menubar.LocalModelsApp, "_ensure_active_profile"), \
+             patch("app.menubar.threading.Thread"), \
+             patch.object(menubar.LocalModelsApp, "refresh"):
+            app.start_services()
+        assert started == ["local"]
+        assert app.remote_reachable is False
 
 
 class TestForceLocalDoesNotTrapTheUser:

@@ -344,6 +344,26 @@ step 1 that's harmless (the binary-presence gate means it no-ops), but if
 you ever restore `ds4-server` without also removing the MLX entry
 yourself, the next update will strip it again.
 
+## Remote is greyed out as "token rejected"
+
+The desktop is up, but this Mac's `~/.config/local-models/mcp_auth_token`
+isn't the desktop's. It happens when the laptop was installed in the server
+role, which generates its own token, or when the desktop's was rotated
+(`install.sh --rotate-token`). Until it's fixed, the laptop uses its own
+models. If the token stops working while connected, the Models page says so
+too.
+
+On the laptop, copy the desktop's token and restart Super Puppy:
+
+```bash
+scp super-puppy:.config/local-models/mcp_auth_token ~/.config/local-models/mcp_auth_token
+```
+
+If `IS_SERVER=true` in the laptop's `~/.config/local-models/network.conf`, set
+it to `false`. Otherwise its usage reports go to itself, not the desktop.
+Terminals opened before the change keep the old `SP_MCP_TOKEN`, so restart
+Claude Code from a new one.
+
 ## Menu bar log spams `resolve_desktop_tailscale exception: No such file or directory: 'tailscale'`
 
 Remote-access features shell out to the `tailscale` CLI by name. The macOS

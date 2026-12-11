@@ -619,6 +619,29 @@ def mcp_accepts_host(host_header: str, timeout: int = 2) -> bool:
         return True
 
 
+def mcp_rejects_token(mcp_url: str, timeout: int = 5) -> bool:
+    """True if the MCP server at *mcp_url* refuses our bearer token.
+
+    /api/mcp-models can't reveal this: it needs no token. /mcp checks the
+    token before anything else, so a session-free ping is enough. Only a
+    definite refusal counts; a server that is down is found by other probes.
+    """
+    req = urllib.request.Request(
+        f"{mcp_url}/mcp", data=b'{"jsonrpc":"2.0","id":0,"method":"ping"}',
+        headers={"Content-Type": "application/json",
+                 "Accept": "application/json, text/event-stream"})
+    if _AUTH_TOKEN:
+        req.add_header("Authorization", f"Bearer {_AUTH_TOKEN}")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout):
+            return False
+    except urllib.error.HTTPError as e:
+        return e.code in (401, 403)
+    except OSError as e:
+        logging.warning("MCP token probe of %s failed: %s", mcp_url, e)
+        return False
+
+
 # ---------------------------------------------------------------------------
 # MCP tool preferences
 # ---------------------------------------------------------------------------
@@ -1783,6 +1806,7 @@ class LocalModelsApp(rumps.App):
         # the desktop is reachable.  On startup, if not forced, prefer remote.
         self.force_local = load_force_local() if not self.desktop else False
         self.remote_reachable = False  # tracked every poll for greying out
+        self.remote_rejects_token = False
 
         # State (protected by _lock for cross-thread access)
         self._lock = threading.Lock()
@@ -2445,6 +2469,10 @@ class LocalModelsApp(rumps.App):
             return True
         return False
 
+    def _desktop_mcp_url(self):
+        return (f"https://{self.desktop_fqdn}:8100" if self.desktop_fqdn
+                else f"http://{self.desktop_ip}:8100")
+
     def start_services(self):
         """Start local servers (or detect desktop)."""
         if self.desktop:
@@ -2452,7 +2480,8 @@ class LocalModelsApp(rumps.App):
         else:
             found = (not self.force_local
                      and self.ts_hostname
-                     and self._resolve_desktop())
+                     and self._resolve_desktop()
+                     and not mcp_rejects_token(self._desktop_mcp_url()))
             if found:
                 self.mode = "client"
                 self.remote_reachable = True
@@ -2551,10 +2580,7 @@ class LocalModelsApp(rumps.App):
         if not self.desktop and not self.force_local and self.remote_reachable:
             # Remote mode: don't run a local server, point at the desktop
             self._stop_mcp_server()
-            mcp_base = (f"https://{self.desktop_fqdn}:8100"
-                        if self.desktop_fqdn
-                        else f"http://{self.desktop_ip}:8100")
-            self._configure_claude_mcp(f"{mcp_base}/mcp")
+            self._configure_claude_mcp(f"{self._desktop_mcp_url()}/mcp")
             return
         if getattr(self, '_mcp_proc', None) is not None:
             if self._mcp_proc.poll() is None:
@@ -2750,7 +2776,8 @@ class LocalModelsApp(rumps.App):
             f"Mode: {self.mode}",
             f"Desktop: {self.desktop}",
             f"Force local: {self.force_local}",
-            f"Remote reachable: {self.remote_reachable}",
+            f"Remote reachable: {self.remote_reachable}"
+            f"{' (token rejected)' if self.remote_rejects_token else ''}",
             f"Desktop IP: {self.desktop_ip}",
             f"Desktop FQDN: {getattr(self, 'desktop_fqdn', '')}",
             f"Ollama: {'up' if self.ollama_ok else 'down'}",
@@ -3244,6 +3271,7 @@ class LocalModelsApp(rumps.App):
         # override with no escape.
         desktop_up = self.ts_hostname and self._resolve_desktop()
         was_remote = self.remote_reachable
+        self.remote_rejects_token = False
         mcp_models = []
 
         if desktop_up:
@@ -3253,11 +3281,11 @@ class LocalModelsApp(rumps.App):
                                        auth_token=_AUTH_TOKEN)
             if all_models and isinstance(all_models, list):
                 mcp_models = [m["name"] for m in all_models]
+            elif mcp_rejects_token(self._desktop_mcp_url()):
+                self.remote_rejects_token = True
             else:
-                mcp_models = get_mcp_models(
-                    f"https://{desktop_host}:8100" if self.desktop_fqdn
-                    else f"http://{self.desktop_ip}:8100",
-                    auth_token=_AUTH_TOKEN)
+                mcp_models = get_mcp_models(self._desktop_mcp_url(),
+                                            auth_token=_AUTH_TOKEN)
 
         self.remote_reachable = bool(mcp_models)
 
@@ -3278,7 +3306,12 @@ class LocalModelsApp(rumps.App):
             return
 
         if was_remote and not self.force_local:
-            if desktop_up and not mcp_models:
+            if self.remote_rejects_token:
+                self._notify_connection(
+                    "Desktop rejected this Mac's token",
+                    "Using local models. Copy the desktop's mcp_auth_token "
+                    "here, then restart Super Puppy.")
+            elif desktop_up and not mcp_models:
                 self._notify_connection(
                     "Desktop MCP unavailable",
                     "Backend not responding — using local models")
@@ -3396,8 +3429,9 @@ class LocalModelsApp(rumps.App):
                 self._styled_menu(self.menu_mode_remote, "", "Remote")
                 self.menu_mode_remote.set_callback(self._select_remote)
             else:
-                self._styled_menu(self.menu_mode_remote, "", "Remote",
-                                  "unavailable")
+                self._styled_menu(
+                    self.menu_mode_remote, "", "Remote",
+                    "token rejected" if self.remote_rejects_token else "unavailable")
                 self.menu_mode_remote.set_callback(None)
             local_detail = "override" if self.force_local and self.remote_reachable else ""
             self._styled_menu(self.menu_mode_local, "", "Local", local_detail)
