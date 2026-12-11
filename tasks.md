@@ -17,6 +17,14 @@ Unit suite 933 passed / 1 skipped; panel rendered at 1100px and 390px; sizes and
 
 **Next Step:** Push, PR, release.
 
+## Checkpoint (2026-12-10) — Remote shows the desktop's profile (branch `feat/remote-shows-desktop-profile`, on top of `fix/remote-mode`; not released)
+
+**Last Known Good State:** In Remote, the Models page and the Playground used this Mac's profile while Claude's tools used the desktop's (General: qwen3.8 shown, glm-5.2 in use). Both pages and the menu now read the desktop's profile live and follow changes within about 10s. Checked in Chrome against two real profile servers and, read-only, against the 512GB desktop.
+
+**Known, not changed:** Pre-load Models doesn't work from the page: `warm()` in `profiles.html` sends no token, gets a 403 and says "Already loaded". It's hidden in Remote.
+
+**Next Step:** Ships with the next release, after `fix/remote-mode`.
+
 ## Checkpoint (2026-12-10) — Remote mode with a wrong token (branch `fix/remote-mode`; not released)
 
 **Last Known Good State:** A laptop whose token didn't match the desktop's was offered Remote, because the reachability check fell back to `/api/mcp-models`, which needs no token. Claude was then pointed at a server that refused every call, and the Models page read "undefinedGB". The menu bar now asks `/mcp`, stays local and says "token rejected"; the page names the problem. Switching modes no longer re-picks a profile by RAM (a Custom profile marked 128GB beat the 128GB preset).

@@ -860,26 +860,25 @@ def _query_server_ram_gb():
 
 
 def get_system_info():
-    from urllib.parse import urlparse
     try:
         if _is_remote_ollama():
             try:
                 url = f"{_desktop_profile_server_url()}/api/system"
                 resp = requests.get(url, headers=_remote_auth_headers(), timeout=5)
                 if resp.status_code in (401, 403):
-                    desktop = urlparse(url).hostname.split(".")[0]
                     return {"total_ram_bytes": 0, "total_ram_gb": 0, "mode": "client",
-                            "error": f"{desktop} rejected this Mac's token. Copy "
+                            "desktop": _desktop_name(),
+                            "error": f"{_desktop_name()} rejected this Mac's token. Copy "
                                      "~/.config/local-models/mcp_auth_token from it "
                                      "to this Mac, then restart Super Puppy."}
                 resp.raise_for_status()
-                return {**resp.json(), "mode": "client"}
+                return {**resp.json(), "mode": "client", "desktop": _desktop_name()}
             except Exception:
                 pass
             gb = _read_server_ram_gb() or _query_server_ram_gb()
             if gb:
                 return {"total_ram_bytes": gb << 30, "total_ram_gb": gb,
-                        "mode": "client"}
+                        "mode": "client", "desktop": _desktop_name()}
         raw = int(subprocess.check_output(["sysctl", "-n", "hw.memsize"]).strip())
         gb = raw >> 30
         mode = "server" if gb >= 256 else "offline"
@@ -947,6 +946,11 @@ def get_all_models(force_refresh: bool = False):
     _model_cache["ttl"] = (_MODEL_CACHE_TTL_WHILE_BACKENDS_START
                            if _local_backend_still_starting(models) else _MODEL_CACHE_TTL)
     return models
+
+
+def _desktop_name():
+    from urllib.parse import urlparse
+    return (urlparse(OLLAMA_URL).hostname or "").split(".")[0]
 
 
 def _desktop_profile_server_url():
@@ -1645,6 +1649,9 @@ def api_models():
 
 @app.route("/api/tasks")
 def api_tasks():
+    proxied = _proxy_to_desktop("/api/tasks", method="GET")
+    if proxied is not None:
+        return proxied
     prefs = load_default_prefs()
     thinking = prefs.get("thinking", {})
     all_tasks = {}
@@ -1662,8 +1669,22 @@ def api_tasks():
     return jsonify(all_tasks)
 
 
+def _refuse_profile_edit_if_client():
+    """In client mode the page shows the desktop's profiles, so saving from
+    it would write the desktop's picks into this Mac's own file."""
+    if _is_remote_ollama():
+        return jsonify({"error": f"These are {_desktop_name()}'s profiles. "
+                                 f"Change them on {_desktop_name()}."}), 403
+    return None
+
+
 @app.route("/api/profiles", methods=["GET"])
 def api_profiles_get():
+    # In client mode the desktop's picks are the ones in use. Read live, so
+    # this Mac follows every change made there and keeps no copy.
+    proxied = _proxy_to_desktop("/api/profiles", method="GET")
+    if proxied is not None:
+        return proxied
     data = load_profiles()
     # Surface models that the active profile references but aren't installed,
     # so the UI can prompt the user to pull them.  Respect the pulls
@@ -1688,6 +1709,9 @@ def api_profiles_get():
 
 @app.route("/api/profiles", methods=["POST"])
 def api_profiles_save():
+    err = _refuse_profile_edit_if_client()
+    if err:
+        return err
     data = load_profiles()
     body = request.json
     name = body.get("name", "")
@@ -1712,6 +1736,9 @@ def api_profiles_save():
 
 @app.route("/api/profiles/<name>", methods=["DELETE"])
 def api_profiles_delete(name):
+    err = _refuse_profile_edit_if_client()
+    if err:
+        return err
     data = load_profiles()
     data["profiles"].pop(name, None)
     if data["active"] == name:
@@ -1873,6 +1900,9 @@ def api_profiles_activate(name):
     Returns missing models (Ollama or HuggingFace, pullable) separately from
     truly stale references so the UI can offer to download them.
     """
+    err = _refuse_profile_edit_if_client()
+    if err:
+        return err
     data = load_profiles()
     profile = data["profiles"].get(name)
     if not profile:

@@ -69,6 +69,8 @@ def _bare_app(**overrides):
     inst.laya_present = False
     inst.remote_reachable = False
     inst.remote_rejects_token = False
+    inst.desktop_profile = ""
+    inst.ts_hostname = ""
     inst._mcp_proc = None
     inst._last_restart_attempt = 0
     inst.desktop_ip = ""
@@ -238,6 +240,35 @@ class TestRemoteReachabilityRequiresLiveBackend:
         assert app.remote_reachable is True
         assert app.mode == "client"
         assert app.mcp_models == ["qwen3.6:27b", "tinyllama"]
+
+
+def test_the_menu_names_the_desktops_profile_in_remote():
+    """The Models row named this Mac's profile while the desktop's was in use."""
+    desktop_profile = {"active": "512gb", "profiles": {"512gb": {"label": "512 GB"}}}
+
+    def desktop(url, **_):
+        return desktop_profile if url.endswith("/api/profiles") else [{"name": "glm-5.2"}]
+
+    app = _bare_app(desktop=False, ts_hostname="super-puppy", mode="offline",
+                    laya_url="http://localhost:8003", desktop_ip="100.64.0.1",
+                    desktop_fqdn="super-puppy.tailnet.ts.net")
+    rows = {}
+    with patch.object(menubar.LocalModelsApp, "_resolve_desktop", return_value=True), \
+         patch("app.menubar.http_get_json", side_effect=desktop), \
+         patch("app.menubar.load_profiles", return_value={
+             "active": "128gb", "profiles": {"128gb": {"label": "128 GB"}}}), \
+         patch("app.menubar.probe_port", return_value=True), \
+         patch.object(menubar.LocalModelsApp, "_notify_connection"), \
+         patch.object(menubar.LocalModelsApp, "_styled_menu", staticmethod(
+             lambda item, dot, label, detail="", bold=False: rows.update({label: detail}))):
+        app._refresh_client_mode()
+        app._update_menu()
+        assert rows["Models"] == "super-puppy: 512 GB"
+        desktop_profile["active"] = "32gb"
+        desktop_profile["profiles"]["32gb"] = {"label": "32 GB"}
+        app._refresh_client_mode()
+        app._update_menu()
+        assert rows["Models"] == "super-puppy: 32 GB"
 
 
 class TestDesktopRejectsOurToken:

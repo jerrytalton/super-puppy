@@ -1217,6 +1217,12 @@ def seed_profiles_if_missing():
     return False
 
 
+def active_profile_label(data):
+    active = data.get("active")
+    profile = data.get("profiles", {}).get(active)
+    return profile.get("label", active) if profile else "No Profile"
+
+
 def pick_profile_for_ram(ram_gb, profiles):
     """Pick the best profile for the given RAM.
 
@@ -1807,6 +1813,7 @@ class LocalModelsApp(rumps.App):
         self.force_local = load_force_local() if not self.desktop else False
         self.remote_reachable = False  # tracked every poll for greying out
         self.remote_rejects_token = False
+        self.desktop_profile = ""
 
         # State (protected by _lock for cross-thread access)
         self._lock = threading.Lock()
@@ -3296,6 +3303,10 @@ class LocalModelsApp(rumps.App):
             self.ollama_models = []
             self.mlx_models = []
             self.mcp_models = mcp_models
+            desktop_profiles = http_get_json(f"{desktop_ps}/api/profiles", timeout=5,
+                                             auth_token=_AUTH_TOKEN)
+            self.desktop_profile = (active_profile_label(desktop_profiles)
+                                    if isinstance(desktop_profiles, dict) else "")
             # Client mode: decisions route to the desktop's laya; the local
             # row is hidden, so keep the flags clean rather than stale.
             self.laya_ok = False
@@ -3408,12 +3419,7 @@ class LocalModelsApp(rumps.App):
         # ── Top line ──
         ollama_n = len(self.ollama_models)
         mlx_n = len(self.mlx_models)
-        profiles_data = load_profiles()
-        active = profiles_data.get("active")
-        if active and active in profiles_data.get("profiles", {}):
-            profile = profiles_data["profiles"][active].get("label", active)
-        else:
-            profile = "No Profile"
+        profile = active_profile_label(load_profiles())
 
         GRN, YEL, RED = "\U0001f7e2", "\U0001f7e1", "\U0001f534"
 
@@ -3448,6 +3454,10 @@ class LocalModelsApp(rumps.App):
             self._styled_menu(
                 self.menu_profiles, "", "Models",
                 f"{profile} — downloading {hf_pull[0].split('/')[-1]}…")
+        elif self.mode == "client":
+            self._styled_menu(
+                self.menu_profiles, "", "Models",
+                ": ".join(filter(None, (self.ts_hostname, self.desktop_profile))))
         else:
             self._styled_menu(self.menu_profiles, "", "Models", profile)
         self.menu_autopull_toggle.state = (

@@ -335,6 +335,9 @@ let selected = null;
 let selectedModel = null;
 let pickerOpen = false;
 let thinkEnabled = true;
+// What the user picked for the current tool; null follows the active profile.
+let chosenModel = null;
+let chosenThink = null;
 let taskThinkDefaults = {};
 const toolState = {};  // per-tool saved state: {fields, model, think, decision, output, outputClass, log}
 const _PERSIST_KEY = 'sp_playground_v1';
@@ -347,7 +350,7 @@ function persistToolState() {
   try {
     const slim = {};
     for (const [k, v] of Object.entries(toolState)) {
-      slim[k] = {fields: v.fields, model: v.model, think: v.think, decision: v.decision};
+      slim[k] = {fields: v.fields, chosenModel: v.chosenModel, chosenThink: v.chosenThink, decision: v.decision};
     }
     localStorage.setItem(_PERSIST_KEY, JSON.stringify(slim));
   } catch (e) { /* non-fatal */ }
@@ -420,43 +423,31 @@ async function init() {
   const status = document.getElementById('model-picker-selected');
   try {
     status.innerHTML = '<span class="spinner"></span>Loading tasks…';
-    const [tasksR, profilesR] = await Promise.all([
-      _fetch('/api/tasks'), _fetch('/api/profiles'),
+    const [sys, tasksR, profilesR] = await Promise.all([
+      _fetch('/api/system'), _fetch('/api/tasks'), _fetch('/api/profiles'),
     ]);
     tasks = tasksR; profiles = profilesR;
+    if (profiles.error) throw new Error(sys.error || profiles.error);
+    if (sys.mode === 'client') startDesktopSync();
     status.innerHTML = '<span class="spinner"></span>Discovering models…';
     models = await _fetch('/api/models');
   } catch (err) {
     document.getElementById('output').innerHTML =
       `<div style="color:#e55;padding:2em;text-align:center">
-        Cannot connect to server<br>
+        Cannot connect to server<br><span id="connect-error"></span><br>
         <button onclick="init()" style="margin-top:1em;padding:.5em 1.5em;cursor:pointer">Retry</button>
       </div>`;
+    document.getElementById('connect-error').textContent = err.message;
     return;
   }
-  allModels = models.sort((a, b) => (b.total_params_b || 0) - (a.total_params_b || 0));
-
-  // Active profile picks
-  const active = profiles.active;
-  if (active && profiles.profiles[active]?.tasks) {
-    profilePicks = profiles.profiles[active].tasks;
-  }
-
-  // Build task→default model and thinking defaults
-  for (const [task, info] of Object.entries(tasks)) {
-    taskThinkDefaults[task] = info.thinking !== undefined ? info.thinking : true;
-    for (const pref of (info.defaults || [])) {
-      const found = allModels.find(m => m.name === pref || m.name.startsWith(pref + ':'));
-      if (found) { taskDefaults[task] = found.name; break; }
-    }
-  }
+  applySettings(tasks, profiles, models);
   document.getElementById('model-picker-header').onclick = () => {
     pickerOpen = !pickerOpen;
     document.getElementById('model-picker').className = 'model-picker' + (pickerOpen ? ' open' : '');
   };
   document.getElementById('think-toggle').onclick = (e) => {
     e.stopPropagation();
-    thinkEnabled = !thinkEnabled;
+    chosenThink = thinkEnabled = !thinkEnabled;
     const el = document.getElementById('think-toggle');
     el.className = 'think-toggle' + (thinkEnabled ? ' on' : '');
   };
@@ -472,6 +463,62 @@ async function init() {
   selectTool('code');
 }
 
+function applySettings(tasks, profiles, models) {
+  allModels = models.sort((a, b) => (b.total_params_b || 0) - (a.total_params_b || 0));
+  profilePicks = profiles.profiles[profiles.active]?.tasks || {};
+  taskDefaults = {};
+  taskThinkDefaults = {};
+  for (const [task, info] of Object.entries(tasks)) {
+    taskThinkDefaults[task] = info.thinking !== undefined ? info.thinking : true;
+    for (const pref of (info.defaults || [])) {
+      const found = allModels.find(m => m.name === pref || m.name.startsWith(pref + ':'));
+      if (found) { taskDefaults[task] = found.name; break; }
+    }
+  }
+}
+
+function defaultModelFor(task) {
+  return profilePicks[task] || taskDefaults[task]
+    || allModels.find(m => m.eligible_tasks?.includes(task))?.name || null;
+}
+
+function showModelForTask(task) {
+  selectedModel = chosenModel ?? defaultModelFor(task);
+  thinkEnabled = chosenThink ?? (taskThinkDefaults[task] !== false);
+  renderModelPicker(task, taskDefaults[task] || '', profilePicks[task] || '');
+}
+
+// In Remote the desktop's picks are the ones in use, and they can change
+// there while this page is open. A model the user picked here stays.
+const DESKTOP_SYNC_MS = 10000;
+let _desktopSyncTimer = null;
+let _lastDesktopSettings = '';
+
+function startDesktopSync() {
+  if (_desktopSyncTimer) return;
+  _desktopSyncTimer = setInterval(syncWithDesktop, DESKTOP_SYNC_MS);
+  document.addEventListener('visibilitychange', syncWithDesktop);
+}
+
+async function syncWithDesktop() {
+  if (document.hidden || !selected) return;
+  try {
+    const [tasks, profiles, models] = await Promise.all([
+      _fetch('/api/tasks'), _fetch('/api/profiles'), _fetch('/api/models'),
+    ]);
+    if (profiles.error) throw new Error(profiles.error);
+    const signature = JSON.stringify([tasks, profiles, models]);
+    if (signature === _lastDesktopSettings) return;
+    _lastDesktopSettings = signature;
+    applySettings(tasks, profiles, models);
+    showModelForTask(TOOLS[selected].task);
+  } catch (err) {
+    _lastDesktopSettings = '';
+    document.getElementById('model-picker-selected').textContent =
+      `Can't read the desktop's settings: ${err.message}`;
+  }
+}
+
 function saveToolState() {
   if (!selected) return;
   const fields = {};
@@ -481,7 +528,7 @@ function saveToolState() {
   }
   const out = document.getElementById('output');
   const state = {
-    fields, model: selectedModel, think: thinkEnabled,
+    fields, chosenModel, chosenThink,
     output: out.innerHTML, outputClass: out.className,
     log: document.getElementById('log').textContent,
     status: document.getElementById('status').innerHTML,
@@ -572,13 +619,10 @@ function selectTool(key) {
   if (key === 'decide') restoreOrSeedDecision(saved);  // restore edits, else example
   // Populate model card picker
   const task = TOOLS[key].task;
-  const defaultModel = taskDefaults[task] || '';
-  const profileModel = profilePicks[task] || '';
-  const firstEligible = allModels.find(m => m.eligible_tasks?.includes(task))?.name || null;
-  selectedModel = saved?.model ?? (profileModel || defaultModel || firstEligible || null);
-  thinkEnabled = saved?.think ?? (taskThinkDefaults[task] !== false);
+  chosenModel = saved?.chosenModel ?? null;
+  chosenThink = saved?.chosenThink ?? null;
   pickerOpen = false;
-  renderModelPicker(task, defaultModel, profileModel);
+  showModelForTask(task);
 
   const out = document.getElementById('output');
   const isRunning = !!_running[key];
@@ -637,9 +681,9 @@ function renderModelPicker(task, defaultModel, profileModel) {
     card.className = 'card' + (isSelected ? ' selected' : '') + (isLoaded ? ' loaded' : '');
 
     card.onclick = () => {
-      selectedModel = m.name;
+      chosenModel = m.name === defaultModelFor(task) ? null : m.name;
       pickerOpen = false;
-      renderModelPicker(task, defaultModel, profileModel);
+      showModelForTask(task);
     };
 
     const meta = [];
