@@ -1,6 +1,12 @@
 # Super Puppy — Tasks
 
-## Checkpoint (2026-12-10) — Profiles page downloads (branch `fix/hf-download-scope`; not pushed, not released)
+## Checkpoint (2026-12-10) — MCP restart on lib/ changes (branch `fix/mcp-restart-on-lib-changes`; not released)
+
+**Last Known Good State:** An update restarted the MCP server only when `mcp/` changed, so v1.12.1 (only `lib/` and `app/`) left every updated machine serving v1.12.0's model discovery. `_mcp_code_changed` now checks `lib/` too, tested against a real git repo.
+
+**Next Step:** Ships with the next release, and works from the update after it. Until then, Tools → Restart on each machine moves its MCP server to v1.12.1.
+
+## Checkpoint (2026-12-10) — Profiles page downloads (released in v1.12.1, PR #52)
 
 **Last Known Good State:** On a 128GB Mac updating to v1.12.0, the Downloads panel read "13.55 GB of 11.44 GB" for FLUX 3. Fixed, test-first:
 - The size listed only the repo root (the tree API needs `recursive`), and the page's pull ignored `hf_download_args`, so it fetched 43GB instead of 20GB.
@@ -15,7 +21,7 @@ Unit suite 933 passed / 1 skipped; panel rendered at 1100px and 390px; sizes and
 - The pull worker's 180s stall watchdog assumes a restart resumes mid-file; with hf 2.x it restarts the file. Its comment in `_pull_worker_hf` is out of date too.
 - `test_api_test_media_jobs_wait_for_one_running_in_another_process` fails when `tests/test_profile_server.py` runs alone (also on v1.12.0) and passes in the full suite.
 
-**Next Step:** Push, PR, release.
+**Next Step:** None; the items above are open.
 
 ## Checkpoint (2026-12-10) — Remote shows the desktop's profile (branch `feat/remote-shows-desktop-profile`, on top of `fix/remote-mode`; not released)
 

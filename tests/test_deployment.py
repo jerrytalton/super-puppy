@@ -854,15 +854,31 @@ class TestRestartApp:
 # ---------------------------------------------------------------------------
 
 class TestMcpCodeChanged:
-    def test_detects_changes(self, app_instance):
-        with patch("app.menubar.subprocess.run",
-                    return_value=_mock_run(stdout="mcp/server.py\n")):
-            assert app_instance._mcp_code_changed("v2.0.0") is True
+    @pytest.mark.parametrize("changed_file, restart_needed", [
+        ("mcp/local-models-server.py", True),
+        ("lib/hf_scanner.py", True),
+        ("app/profiles.html", False),
+    ])
+    def test_the_server_restarts_when_code_it_runs_changed(
+            self, app_instance, tmp_path, changed_file, restart_needed):
+        """v1.12.1 changed only lib/, so the update kept a v1.12.0 MCP
+        server running, without the release's model discovery fix."""
+        def git(*args):
+            subprocess.run(["git", "-C", str(tmp_path), "-c", "user.name=t", "-c", "user.email=t@t",
+                            "-c", "commit.gpgsign=false", *args], check=True, capture_output=True)
 
-    def test_no_changes(self, app_instance):
-        with patch("app.menubar.subprocess.run",
-                    return_value=_mock_run(stdout="")):
-            assert app_instance._mcp_code_changed("v2.0.0") is False
+        git("init", "-b", "running")
+        for path in ("mcp/local-models-server.py", "lib/hf_scanner.py", "app/profiles.html"):
+            (tmp_path / path).parent.mkdir()
+            (tmp_path / path).write_text("old")
+        git("add", ".")
+        git("commit", "-m", "running version")
+        git("checkout", "-b", "release")
+        (tmp_path / changed_file).write_text("new")
+        git("commit", "-am", "release")
+        git("checkout", "running")
+        with patch.object(menubar, "REPO_DIR", str(tmp_path)):
+            assert app_instance._mcp_code_changed("release") is restart_needed
 
     def test_error_assumes_changed(self, app_instance):
         with patch("app.menubar.subprocess.run", side_effect=OSError("fail")):
