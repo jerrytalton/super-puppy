@@ -5,7 +5,7 @@ reasoning, or the backend put reasoning where the answer goes. Returning
 that as the answer hands the caller a wrong answer that looks like a right
 one, so it is an error. An answer cut off at the cap is returned, marked.
 
-max_tokens is None when the caller sent no cap (the Playground), which
+max_tokens is None when the caller sent no cap, which
 leaves the backend's own limit and no token count to compare against.
 """
 

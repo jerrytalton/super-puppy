@@ -2344,6 +2344,12 @@ def _attach_image(messages, image_b64, backend):
     return messages
 
 
+# mlx-openai-server allows 1,000,000 tokens to a request with no cap, and
+# its timeout ends only the HTTP call: a qwen3.5-small thinking loop held
+# the model's one inference thread for 20 minutes. local_generate's default.
+PLAYGROUND_MAX_TOKENS = 8192
+
+
 def _chat(model, backend, messages, timeout=600, tool="chat", image_b64=None, think=True):
     """Send a chat request to the appropriate backend.
 
@@ -2370,7 +2376,8 @@ def _chat(model, backend, messages, timeout=600, tool="chat", image_b64=None, th
                 # NATIVE thinking control instead (verified live
                 # 2026-07-23): thinking is default-on; think=False disables
                 # it via `"thinking": {"type": "disabled"}`.
-                body = {"model": model, "messages": messages, "stream": False}
+                body = {"model": model, "messages": messages, "stream": False,
+                        "max_tokens": PLAYGROUND_MAX_TOKENS}
                 if not think:
                     body["thinking"] = {"type": "disabled"}
                 resp = requests.post(f"{DS4_URL}/v1/chat/completions",
@@ -2378,27 +2385,26 @@ def _chat(model, backend, messages, timeout=600, tool="chat", image_b64=None, th
                 resp.raise_for_status()
                 # strict=False: ds4 emits unescaped control chars in long
                 # reasoning_content; resp.json() intermittently raises.
-                return ds4_answer(model, json.loads(resp.text, strict=False), None, think)
+                return ds4_answer(model, json.loads(resp.text, strict=False), PLAYGROUND_MAX_TOKENS, think)
             elif backend == "mlx":
-                body = {"model": model, "messages": messages, "stream": False}
+                body = {"model": model, "messages": messages, "stream": False,
+                        "max_tokens": PLAYGROUND_MAX_TOKENS}
                 if not think:
                     body["chat_template_kwargs"] = {"enable_thinking": False}
                 resp = requests.post(f"{MLX_URL}/v1/chat/completions",
                                      json=body, timeout=timeout)
                 resp.raise_for_status()
-                return mlx_answer(model, resp.json(), None, think)
+                return mlx_answer(model, resp.json(), PLAYGROUND_MAX_TOKENS, think)
             else:
                 body = {"model": model, "messages": messages, "stream": False,
-                        "keep_alive": keep_alive_for(model)}
-                sampling = ollama_sampling(model)
-                if sampling:
-                    body["options"] = sampling
+                        "keep_alive": keep_alive_for(model),
+                        "options": {"num_predict": PLAYGROUND_MAX_TOKENS, **ollama_sampling(model)}}
                 if not think:
                     body["think"] = False
                 resp = requests.post(f"{OLLAMA_URL}/api/chat", json=body,
                                      timeout=timeout)
                 resp.raise_for_status()
-                return ollama_answer(model, resp.json(), None)
+                return ollama_answer(model, resp.json(), PLAYGROUND_MAX_TOKENS)
         except requests.RequestException as e:
             raise RuntimeError(f"Chat ({model} via {backend}): {_requests_error_detail(e)}") from e
 
@@ -2408,7 +2414,7 @@ def _rest_of_streamed_answer(streamed, judged):
     sent: all of it when nothing streamed as answer (a Qwen reply on MLX
     that never closed its thinking is its answer, as in _chat), otherwise
     the cut-off marker, if any."""
-    marker = marked_if_cut_off("", None, True)
+    marker = marked_if_cut_off("", PLAYGROUND_MAX_TOKENS, True)
     if not streamed.strip():
         rest = judged
     else:
@@ -2433,7 +2439,8 @@ def _chat_stream(model, backend, messages, think=True, tool="chat"):
             # on ds4 — use ds4's native `thinking` field instead), and
             # parse chunks with strict=False (unescaped control chars in
             # streamed reasoning/content).
-            body = {"model": model, "messages": messages, "stream": True}
+            body = {"model": model, "messages": messages, "stream": True,
+                    "max_tokens": PLAYGROUND_MAX_TOKENS}
             if not think:
                 body["thinking"] = {"type": "disabled"}
             try:
@@ -2474,9 +2481,11 @@ def _chat_stream(model, backend, messages, think=True, tool="chat"):
                     f"{_requests_error_detail(e)}") from e
             reply = {"choices": [{"message": {"content": content, "reasoning_content": reasoning},
                                   "finish_reason": finish_reason}]}
-            yield from _rest_of_streamed_answer(content, ds4_answer(model, reply, None, think))
+            yield from _rest_of_streamed_answer(content, ds4_answer(model, reply, PLAYGROUND_MAX_TOKENS, think))
         elif backend == "mlx":
-            body = {"model": model, "messages": messages, "stream": True}
+            # The usage chunk is how mlx_answer tells a reply cut off at the cap.
+            body = {"model": model, "messages": messages, "stream": True,
+                    "max_tokens": PLAYGROUND_MAX_TOKENS, "stream_options": {"include_usage": True}}
             if not think:
                 body["chat_template_kwargs"] = {"enable_thinking": False}
 
@@ -2492,7 +2501,7 @@ def _chat_stream(model, backend, messages, think=True, tool="chat"):
                                      json=body, stream=True, timeout=300)
                 resp.raise_for_status()
                 yield f"data: {json.dumps({'model': model})}\n\n"
-                content, streamed, finish_reason = "", "", None
+                content, streamed, finish_reason, usage = "", "", None, {}
                 for line in resp.iter_lines():
                     if not line:
                         continue
@@ -2505,6 +2514,7 @@ def _chat_stream(model, backend, messages, think=True, tool="chat"):
                         chunk = json.loads(text)
                     except json.JSONDecodeError:
                         continue
+                    usage = chunk.get("usage") or usage
                     choice = (chunk.get("choices") or [{}])[0]
                     finish_reason = choice.get("finish_reason") or finish_reason
                     token = (choice.get("delta") or {}).get("content") or ""
@@ -2521,14 +2531,13 @@ def _chat_stream(model, backend, messages, think=True, tool="chat"):
                 raise RuntimeError(
                     f"Stream ({model} via {backend}): "
                     f"{_requests_error_detail(e)}") from e
-            reply = {"choices": [{"message": {"content": content}, "finish_reason": finish_reason}]}
-            yield from _rest_of_streamed_answer(streamed, mlx_answer(model, reply, None, think))
+            reply = {"choices": [{"message": {"content": content}, "finish_reason": finish_reason}],
+                     "usage": usage}
+            yield from _rest_of_streamed_answer(streamed, mlx_answer(model, reply, PLAYGROUND_MAX_TOKENS, think))
         else:
             body = {"model": model, "messages": messages, "stream": True,
-                    "keep_alive": keep_alive_for(model)}
-            sampling = ollama_sampling(model)
-            if sampling:
-                body["options"] = sampling
+                    "keep_alive": keep_alive_for(model),
+                    "options": {"num_predict": PLAYGROUND_MAX_TOKENS, **ollama_sampling(model)}}
             if not think:
                 body["think"] = False
             try:
@@ -2560,7 +2569,7 @@ def _chat_stream(model, backend, messages, think=True, tool="chat"):
                     f"Stream ({model} via {backend}): "
                     f"{_requests_error_detail(e)}") from e
             reply = {"message": {"content": content}, "done_reason": done_reason}
-            yield from _rest_of_streamed_answer(content, ollama_answer(model, reply, None))
+            yield from _rest_of_streamed_answer(content, ollama_answer(model, reply, PLAYGROUND_MAX_TOKENS))
         yield "data: {\"done\": true}\n\n"
 
 

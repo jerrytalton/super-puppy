@@ -489,7 +489,7 @@ class TestGetEligibleTasks:
 
     def test_chat_sends_qwen_temperature_override_to_ollama(self):
         """A qwen Ollama chat request carries the temperature override in
-        options; a non-qwen model sends no options (unchanged behavior)."""
+        options; a non-qwen model sends only the token cap."""
         captured = {}
         def fake_post(url, json=None, **kw):
             captured["body"] = json
@@ -500,10 +500,10 @@ class TestGetEligibleTasks:
             return resp
         with patch.object(ps.requests, "post", side_effect=fake_post):
             ps._chat("qwen3.8:27b-mlx", "ollama", [{"role": "user", "content": "hi"}])
-            assert captured["body"]["options"] == {"temperature": 0.7}
+            assert captured["body"]["options"] == {"num_predict": 8192, "temperature": 0.7}
             captured.clear()
             ps._chat("glm-5.2", "ollama", [{"role": "user", "content": "hi"}])
-            assert "options" not in captured["body"]
+            assert captured["body"]["options"] == {"num_predict": 8192}
 
     def test_laya_model_is_decision_only(self):
         """A laya-backed model qualifies for `decision` and NOTHING else —
@@ -2450,7 +2450,67 @@ class TestStreamedChatReplies:
                  json.dumps({"message": {"content": ""}, "done": True, "done_reason": "length"}).encode()]
         answer = self._answer(self._stream("qwen3.8:27b", "ollama", lines))
         assert answer.startswith("The answer is")
-        assert "[Cut off at the token limit: this answer is incomplete.]" in answer
+        assert "[Cut off at the 8192-token limit: this answer is incomplete.]" in answer
+
+
+class TestPlaygroundChatsAreCapped:
+    """The Playground sent chats no token cap. mlx-openai-server then allows
+    1,000,000 tokens, and its 300s timeout ends only the HTTP call, not the
+    generation: a qwen3.5-small thinking loop ("Reply with: OK." loops about
+    1 run in 12) held the model's one inference thread for 20 minutes, and
+    every request after it timed out, the MCP's included."""
+
+    MESSAGES = [{"role": "user", "content": "Reply with: OK."}]
+
+    @staticmethod
+    def _reply(backend):
+        if backend == "ollama":
+            return {"message": {"content": "OK."}, "done_reason": "stop"}
+        return {"choices": [{"message": {"content": "</think>\n\nOK."}, "finish_reason": "stop"}]}
+
+    @staticmethod
+    def _stream_lines(backend):
+        if backend == "ollama":
+            return [json.dumps({"message": {"content": "OK."}, "done": True, "done_reason": "stop"}).encode()]
+        return [b"data: " + json.dumps({"choices": [{"delta": {"content": "</think>\n\nOK."},
+                                                     "finish_reason": "stop"}]}).encode(),
+                b"data: [DONE]"]
+
+    @pytest.mark.parametrize("backend", ["mlx", "ds4", "ollama"])
+    @pytest.mark.parametrize("streamed", [False, True])
+    def test_every_backend_is_sent_the_cap(self, backend, streamed):
+        resp = MagicMock()
+        resp.json.return_value = self._reply(backend)
+        resp.text = json.dumps(self._reply(backend))
+        resp.iter_lines.return_value = iter(self._stream_lines(backend))
+        with patch.object(ps.requests, "post", return_value=resp) as post:
+            if streamed:
+                list(ps._chat_stream("qwen3.5-small", backend, self.MESSAGES))
+            else:
+                ps._chat("qwen3.5-small", backend, self.MESSAGES)
+        sent = post.call_args.kwargs["json"]
+        cap = sent.get("options", {}).get("num_predict") if backend == "ollama" else sent.get("max_tokens")
+        assert cap == ps.PLAYGROUND_MAX_TOKENS == 8192
+
+    def test_an_mlx_reply_that_spent_the_cap_thinking_is_an_error(self):
+        resp = MagicMock()
+        resp.json.return_value = {
+            "choices": [{"message": {"content": "I'll output OK. Wait, OK."}, "finish_reason": "stop"}],
+            "usage": {"completion_tokens": 8192}}
+        with patch.object(ps.requests, "post", return_value=resp), \
+             pytest.raises(RuntimeError, match="used all 8192 tokens thinking"):
+            ps._chat("qwen3.5-small", "mlx", self.MESSAGES)
+
+    def test_a_streamed_mlx_reply_that_spent_the_cap_thinking_is_an_error(self):
+        resp = MagicMock()
+        resp.iter_lines.return_value = iter([
+            b"data: " + json.dumps({"choices": [{"delta": {"content": "I'll output OK. Wait, OK."}}]}).encode(),
+            b"data: " + json.dumps({"choices": [], "usage": {"completion_tokens": 8192}}).encode(),
+            b"data: [DONE]"])
+        with patch.object(ps.requests, "post", return_value=resp) as post, \
+             pytest.raises(RuntimeError, match="used all 8192 tokens thinking"):
+            list(ps._chat_stream("qwen3.5-small", "mlx", self.MESSAGES))
+        assert post.call_args.kwargs["json"]["stream_options"] == {"include_usage": True}
 
 
 class TestStreamedChatLogging:
