@@ -80,7 +80,10 @@ from lib.models import (
     cohere_language,
     ds4_installed,
     ds4_live_context,
+    hf_download_args,
+    hf_download_fetches,
     hf_model_backend,
+    hf_unfinished_partials,
     image_candidate_eligible,
     mflux_binary,
     mflux_installed,
@@ -239,6 +242,31 @@ def _hf_cache_bytes(name: str) -> int:
     return total
 
 
+def _hf_download_bytes(name: str) -> int:
+    """How much of `name`'s download is on disk, for the progress bar: the
+    finished files it fetches, plus the newest partial of each unfinished
+    one. The cache can hold more than that (files outside the download,
+    partials of killed attempts), so _hf_cache_bytes can exceed the total."""
+    root = HF_CACHE / f"models--{name.replace('/', '--')}"
+    main_ref = root / "refs" / "main"
+    fetched = 0
+    if main_ref.exists():
+        snapshot = root / "snapshots" / main_ref.read_text().strip()
+        blobs = {f.resolve() for f in snapshot.rglob("*")
+                 if f.is_file() and hf_download_fetches(name, f.relative_to(snapshot).as_posix())}
+        fetched = sum(blob.stat().st_size for blob in blobs)
+    newest_partials: dict[str, os.stat_result] = {}
+    for partial in hf_unfinished_partials(root / "blobs"):
+        try:
+            stat = partial.stat()
+        except FileNotFoundError:  # finished since the listing
+            continue
+        blob = partial.name.split(".")[0]
+        if blob not in newest_partials or stat.st_mtime > newest_partials[blob].st_mtime:
+            newest_partials[blob] = stat
+    return fetched + sum(stat.st_size for stat in newest_partials.values())
+
+
 def _read_progress_file(name: str) -> dict:
     try:
         return json.loads(_progress_path(name).read_text())
@@ -290,27 +318,37 @@ def _pulls_read_profiles_safe() -> dict:
 
 
 def _hf_has_incomplete_blobs(name: str) -> bool:
-    blobs = HF_CACHE / f"models--{name.replace('/', '--')}" / "blobs"
-    if not blobs.exists():
-        return False
-    try:
-        for b in blobs.iterdir():
-            if b.name.endswith(".incomplete"):
-                return True
-    except OSError:
-        pass
-    return False
+    return bool(hf_unfinished_partials(
+        HF_CACHE / f"models--{name.replace('/', '--')}" / "blobs"))
 
 
-def _scan_orphan_partials():
+def _hf_download_processes() -> list[tuple[int, int, str]]:
+    """(pid, parent pid, repo) of every `hf download` into the HF cache."""
+    listing = subprocess.check_output(
+        ["ps", "-axo", "pid=,ppid=,command="], text=True, timeout=5)
+    found = []
+    for line in listing.splitlines():
+        # `hf` is a script, so one word (its interpreter) may precede it.
+        match = re.match(r"\s*(\d+)\s+(\d+)\s+(?:\S+\s+)?(?:\S*/)?hf download (\S+)", line)
+        if match and "--local-dir" not in line:
+            found.append((int(match[1]), int(match[2]), match[3]))
+    return found
+
+
+def _hf_downloads_with_a_parent() -> set[str]:
+    """Repos some live program is downloading: the menu bar's auto-pull,
+    install.sh, a terminal, or one of our own pull workers."""
+    return {repo for _pid, ppid, repo in _hf_download_processes() if ppid != 1}
+
+
+def _scan_orphan_partials(downloading: set[str]):
     """Surface partial HF downloads that have no registry entry.  The UI then
     shows them as 'interrupted' with a Resume button so the user isn't left
-    wondering why `du` says 15 GB but nothing is happening.
+    wondering why `du` says 15 GB but nothing is happening.  Repos in
+    `downloading` aren't interrupted: another program has them.
 
     Also cleans up registry entries for repos that are actually done (no
-    .incomplete blobs on disk) but got stuck as 'interrupted' because
-    /api/models/<id>/tree/main returned no total and the size-based
-    completion check couldn't fire."""
+    unfinished blobs on disk) but got stuck as 'interrupted'."""
     with _pulls_lock():
         data = _pulls_read()
         pulls = data.setdefault("pulls", {})
@@ -320,37 +358,23 @@ def _scan_orphan_partials():
         for name in _referenced_hf_models():
             if name in existing_live or name in dismissed:
                 continue
-            bytes_on_disk = _hf_cache_bytes(name)
-            if bytes_on_disk <= 0:
+            if _hf_cache_bytes(name) <= 0:
                 continue
-            total = 0
-            try:
-                gb = _get_hf_model_size(name)
-                if gb:
-                    total = int(gb * 1e9)
-            except Exception as e:
-                logging.debug("HF size lookup for %s failed: %s", name, e)
-            # Absence of .incomplete blobs is the strongest "done" signal
+            # Absence of unfinished blobs is the strongest "done" signal
             # we have: if huggingface_hub finished materializing every
             # blob, it atomically renamed the .incomplete file to its
             # content hash.  This check doesn't need a network size oracle
             # and covers the case where the HF API is unreachable or
             # temporarily rate-limiting us.
             fully_cached = not _hf_has_incomplete_blobs(name)
-            if fully_cached:
+            if fully_cached or name in downloading:
                 if name in pulls:
                     del pulls[name]
                     _remove_progress_file(name)
                     changed = True
                 continue
-            # Size-based fallback for the edge case where .incomplete is
-            # still there but bytes are effectively done (rare).
-            if total and bytes_on_disk >= int(total * 0.995):
-                if name in pulls:
-                    del pulls[name]
-                    _remove_progress_file(name)
-                    changed = True
-                continue
+            bytes_on_disk = _hf_download_bytes(name)
+            total = _estimate_model_bytes(name)
             entry = pulls.get(name, {})
             entry.update({
                 "kind": "hf",
@@ -394,10 +418,12 @@ def _reconcile_pulls() -> dict:
             # actually exits, so a live PID + success progress file means
             # "just finished, about to exit" — we should respect the terminal
             # state rather than clobbering it back to 'running'.  Same for
-            # error.  Absence of .incomplete blobs is another reliable done
-            # signal when the in-process flag hasn't been written yet.
+            # error.  Absence of unfinished blobs is a done signal for a
+            # worker that died before writing one; a live worker has none
+            # either while it's between files.
             fully_cached = (entry.get("kind") == "hf"
                             and completed > 0
+                            and not _pid_alive(pid)
                             and not _hf_has_incomplete_blobs(name))
             if prog_status == "success" or fully_cached:
                 entry["status"] = "success"
@@ -414,8 +440,9 @@ def _reconcile_pulls() -> dict:
             if _pid_alive(pid):
                 entry["status"] = "running"
                 continue
-            # Worker exited without a terminal progress marker.
-            if total and completed >= int(total * 0.99):
+            # Worker exited without a terminal progress marker.  An HF pull
+            # that got here has unfinished blobs, whatever its byte count.
+            if entry.get("kind") != "hf" and total and completed >= int(total * 0.99):
                 entry["status"] = "success"
                 entry["completed"] = total
                 entry["total_bytes"] = total
@@ -434,7 +461,7 @@ def _start_pull_worker(name: str, kind: str, total_bytes: int | None) -> int:
     so SIGTERM on the profile server does not propagate."""
     _pulls_prepare_dir()
     # Seed the progress file so the UI has something to read immediately.
-    seed = {"completed": _hf_cache_bytes(name) if kind == "hf" else 0,
+    seed = {"completed": _hf_download_bytes(name) if kind == "hf" else 0,
             "status": "starting"}
     if total_bytes:
         seed["total"] = int(total_bytes)
@@ -478,27 +505,13 @@ def _cancel_pull_entry(name: str) -> bool:
 
 
 def _kill_stray_hf_downloads(name: str):
-    """Kill any `hf download <name>` processes we don't own.  The old SSE
-    pull handler spawned `hf` as a child of Flask request threads without
-    `start_new_session`, so on profile-server restart they were reparented
-    to init and kept holding file locks on `.incomplete` blobs.  A new
-    worker's `hf` then blocks forever waiting on those locks."""
-    try:
-        out = subprocess.check_output(
-            ["ps", "-axo", "pid=,command="], text=True, timeout=5)
-    except Exception:
-        return
-    needle = f"hf download {name}"
-    for line in out.splitlines():
-        line = line.strip()
-        if needle not in line:
-            continue
-        pid_str, _, _cmd = line.partition(" ")
-        try:
-            pid = int(pid_str)
-        except ValueError:
-            continue
-        if pid == os.getpid():
+    """Kill any `hf download <name>` whose parent has exited (its parent is
+    then launchd, pid 1).  One left by a dead worker keeps holding file locks
+    on `.incomplete` blobs, and a new worker's `hf` then blocks forever
+    waiting on them.  One with a live parent, such as the menu bar's
+    auto-pull, is that program's to stop."""
+    for pid, ppid, repo in _hf_download_processes():
+        if repo != name or ppid != 1:
             continue
         try:
             os.kill(pid, signal.SIGTERM)
@@ -521,9 +534,7 @@ def _pull_worker_hf(name: str, total_bytes: int | None):
     time.sleep(0.5)
 
     # The registry's total_bytes was captured at pull-start time and may be
-    # wrong (e.g. an earlier version used usedStorage, which overestimates).
-    # Re-query the authoritative per-file total now so the completion check
-    # below doesn't loop forever on an already-finished repo.
+    # missing or wrong.  It only feeds the progress bar.
     try:
         gb = _get_hf_model_size(name)
         if gb:
@@ -532,25 +543,15 @@ def _pull_worker_hf(name: str, total_bytes: int | None):
         logging.debug("HF size re-query for %s failed, using cached total: %s", name, e)
 
     def _snapshot(status="running", extra=None):
-        evt = {"completed": _hf_cache_bytes(name), "status": status}
+        evt = {"completed": _hf_download_bytes(name), "status": status}
         if total_bytes:
             evt["total"] = int(total_bytes)
         if extra:
             evt.update(extra)
         _write_progress_file(name, evt)
 
-    def _done():
-        cache_now = _hf_cache_bytes(name)
-        return total_bytes and cache_now >= int(total_bytes * 0.99)
-
     last_err_tail = ""
     for attempt in range(_HF_MAX_RETRIES):
-        if _done():
-            _write_progress_file(name, {"completed": total_bytes,
-                                        "total": total_bytes,
-                                        "status": "success"})
-            return 0
-
         # Force the legacy LFS download path in huggingface_hub.  hf_xet
         # (the Rust-based Xet client that newer HF repos ship through by
         # default) doesn't preserve partial-file state across subprocess
@@ -581,7 +582,7 @@ def _pull_worker_hf(name: str, total_bytes: int | None):
                 pass
         try:
             proc = subprocess.Popen(
-                ["hf", "download", name],
+                ["hf", "download", name, *hf_download_args(name)],
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.PIPE,
@@ -620,7 +621,6 @@ def _pull_worker_hf(name: str, total_bytes: int | None):
                 break
 
         rc = proc.poll() if proc.poll() is not None else proc.wait()
-        cache_now = _hf_cache_bytes(name)
 
         if proc.stderr:
             try:
@@ -635,21 +635,13 @@ def _pull_worker_hf(name: str, total_bytes: int | None):
             except Exception as e:
                 logging.warning("pull worker %s: failed to read stderr tail: %s", name, e)
 
-        # Clean success.  Trust the filesystem over the flaky HF size oracle:
-        # if `hf` exited 0 and no .incomplete blobs remain, the download is
-        # done regardless of whether cache_now matches our total_bytes
-        # estimate (which can be off when the repo has been re-uploaded or
-        # the tree/main endpoint times out).
-        no_incomplete = not _hf_has_incomplete_blobs(name)
-        if rc == 0 and no_incomplete:
-            final_total = total_bytes or cache_now
+        # Only hf knows which files the download needs, so its exit code is
+        # the one signal that they're all there.  Byte counts can't say: the
+        # cache also holds files outside the download.
+        if rc == 0:
+            final_total = total_bytes or _hf_download_bytes(name)
             _write_progress_file(name, {"completed": final_total,
                                         "total": final_total,
-                                        "status": "success"})
-            return 0
-        if rc == 0 and total_bytes and cache_now >= int(total_bytes * 0.99):
-            _write_progress_file(name, {"completed": total_bytes,
-                                        "total": total_bytes,
                                         "status": "success"})
             return 0
 
@@ -666,7 +658,7 @@ def _pull_worker_hf(name: str, total_bytes: int | None):
 
         # Out of retries.
         status = "error" if rc != 0 and not stalled else "interrupted"
-        payload = {"completed": cache_now, "status": status}
+        payload = {"completed": _hf_download_bytes(name), "status": status}
         if total_bytes:
             payload["total"] = int(total_bytes)
         if status == "error":
@@ -1795,23 +1787,26 @@ def _get_hf_model_size(name):
     """Resolve a HuggingFace model's on-disk size in GB.
 
     The /tree/main endpoint is authoritative — it sums the exact files that
-    `hf download` will write.  The /api/models/{id} endpoint's `usedStorage`
-    field is HF's *storage-side* metric and includes historical revisions
-    and LFS dedup accounting, so for something like Voxtral-bf16 it reports
-    19.5GB when the main-branch files total 8.0GB.  Prefer tree; fall back
-    to the weaker signals only if the tree API is unreachable."""
+    `hf download` will write, given `recursive` (without it, only the root's
+    files are listed) and the repo's download scope.  The /api/models/{id}
+    endpoint's `usedStorage` field is HF's *storage-side* metric and includes
+    historical revisions and LFS dedup accounting, so for something like
+    Voxtral-bf16 it reports 19.5GB when the main-branch files total 8.0GB.
+    Prefer tree; fall back to the weaker signals only if the tree API is
+    unreachable."""
     try:
-        resp = requests.get(
-            f"https://huggingface.co/api/models/{name}/tree/main",
-            timeout=10)
-        if resp.ok:
-            tree = resp.json()
-            if isinstance(tree, list):
-                total = sum((f.get("size") or 0) for f in tree)
-                if total > 0:
-                    return round(total / 1e9, 2)
-    except Exception:
-        pass
+        total = 0
+        page = f"https://huggingface.co/api/models/{name}/tree/main?recursive=true"
+        while page:
+            resp = requests.get(page, timeout=10)
+            resp.raise_for_status()
+            total += sum(f["size"] for f in resp.json()
+                         if f["type"] == "file" and hf_download_fetches(name, f["path"]))
+            page = resp.links.get("next", {}).get("url")
+        if total > 0:
+            return round(total / 1e9, 2)
+    except (requests.RequestException, ValueError) as e:
+        logging.info("HF file listing for %s failed, using its summary: %s", name, e)
     try:
         resp = requests.get(
             f"https://huggingface.co/api/models/{name}",
@@ -1925,6 +1920,7 @@ def api_models_pull():
         return jsonify({"error": "No models specified"}), 400
 
     started, skipped = [], []
+    downloading = _hf_downloads_with_a_parent()
     with _pulls_lock():
         data = _pulls_read()
         pulls = data.setdefault("pulls", {})
@@ -1943,7 +1939,7 @@ def api_models_pull():
                 if resolved:
                     name = resolved
             entry = pulls.get(name)
-            if entry and _pid_alive(entry.get("pid", 0)):
+            if name in downloading or (entry and _pid_alive(entry.get("pid", 0))):
                 skipped.append(name)
                 continue
             kind = "hf" if _is_hf_repo_id(name) else "ollama"
@@ -1972,13 +1968,27 @@ def api_models_pull():
 @app.route("/api/models/pulls", methods=["GET"])
 def api_models_pulls():
     """Return all known pulls with live byte counts merged in from the
-    per-repo progress files."""
+    per-repo progress files, plus the downloads other programs are running,
+    which the page can show but not cancel."""
     err = _refuse_if_client()
     if err is not None:
         return err
-    _scan_orphan_partials()
+    downloading = _hf_downloads_with_a_parent()
+    _scan_orphan_partials(downloading)
     data = _reconcile_pulls()
-    out = []
+    out = [{
+        "name": name,
+        "kind": "hf",
+        "status": "running",
+        "completed": _hf_download_bytes(name),
+        "total": _estimate_model_bytes(name),
+        "started_at": None,
+        "error": None,
+        "message": None,
+        "pid": None,
+        "alive": True,
+        "cancelable": False,
+    } for name in sorted((downloading & _referenced_hf_models()) - set(data.get("pulls", {})))]
     for name, entry in data.get("pulls", {}).items():
         prog = _read_progress_file(name)
         completed = prog.get("completed", entry.get("completed", 0))
@@ -2004,6 +2014,7 @@ def api_models_pulls():
             "message": prog.get("message"),
             "pid": entry.get("pid"),
             "alive": _pid_alive(entry.get("pid", 0)),
+            "cancelable": True,
         })
     out.sort(key=lambda e: e.get("started_at") or 0, reverse=True)
     return jsonify({"pulls": out})
@@ -3713,7 +3724,7 @@ if __name__ == "__main__":
     # before we start serving requests, so the UI never sees stale "running"
     # entries pointing at dead PIDs.
     try:
-        _scan_orphan_partials()
+        _scan_orphan_partials(_hf_downloads_with_a_parent())
         _reconcile_pulls()
     except Exception:
         logging.exception("pull registry reconcile failed")

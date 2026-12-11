@@ -140,6 +140,7 @@ nav a.active { color: #fff; background: var(--accent); }
   color: var(--text2); font-size: 11px; padding: 2px 10px; cursor: pointer;
 }
 .pull-actions-row button:hover { color: var(--text); border-color: var(--text2); }
+.pull-note { color: var(--text2); font-size: 11px; }
 
 /* Task rows (collapsible) */
 .task-list { display: flex; flex-direction: column; gap: 8px; margin-bottom: 24px; }
@@ -572,10 +573,11 @@ function _patchPullRow(p) {
   fill.style.width = (p.status === 'success' ? 100 : pctFloat).toFixed(3) + '%';
   // Only rebuild the action row when the set of visible buttons changes,
   // otherwise an in-flight click on one of them gets clobbered.
-  const showCancel = p.status === 'running';
+  const showCancel = p.status === 'running' && p.cancelable;
   const showResume = p.status === 'interrupted' || p.status === 'error';
   const showDismiss = p.status === 'success' || p.status === 'error' || p.status === 'interrupted';
-  const wantedBtns = [showResume && 'resume', showCancel && 'cancel', showDismiss && 'dismiss']
+  const showNote = p.status === 'running' && !p.cancelable;
+  const wantedBtns = [showResume && 'resume', showCancel && 'cancel', showDismiss && 'dismiss', showNote && 'note']
     .filter(Boolean).join(',');
   const actions = row.querySelector('.pull-actions-row');
   if (actions.dataset.btns !== wantedBtns) {
@@ -584,6 +586,7 @@ function _patchPullRow(p) {
       showResume ? `<button data-act="resume">Resume</button>` : '',
       showCancel ? `<button data-act="cancel">Cancel</button>` : '',
       showDismiss ? `<button data-act="dismiss">Dismiss</button>` : '',
+      showNote ? `<span class="pull-note">Started outside this page</span>` : '',
     ].join('');
     for (const btn of actions.querySelectorAll('button')) {
       btn.onclick = (ev) => {

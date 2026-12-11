@@ -1,5 +1,22 @@
 # Super Puppy — Tasks
 
+## Checkpoint (2026-12-10) — Profiles page downloads (branch `fix/hf-download-scope`; not pushed, not released)
+
+**Last Known Good State:** On a 128GB Mac updating to v1.12.0, the Downloads panel read "13.55 GB of 11.44 GB" for FLUX 3. Fixed, test-first:
+- The size listed only the repo root (the tree API needs `recursive`), and the page's pull ignored `hf_download_args`, so it fetched 43GB instead of 20GB.
+- The page listed the auto-puller's running download as "interrupted"; Resume killed it and started a second one. It now shows as running with no buttons, and a second pull is skipped.
+- A pull counted as done by cache size, so files outside its scope could finish it with a needed file missing. Now only `hf` exiting 0 does.
+- A partial left by a killed download (hf 2.x never resumes or deletes them) made the auto-puller retry a complete model hourly and hid it from model discovery. Partials beside a finished blob are now ignored.
+
+Unit suite 933 passed / 1 skipped; panel rendered at 1100px and 390px; sizes and progress checked against the real cache.
+
+**Found, not fixed:**
+- hf 2.x stores xet downloads in a shared `hub/blobs/` and symlinks to it from the repo. `_hf_cache_bytes` skips symlinks, so an MLX model downloaded that way would show as ~0 GB. None on the 128GB Mac are yet.
+- The pull worker's 180s stall watchdog assumes a restart resumes mid-file; with hf 2.x it restarts the file. Its comment in `_pull_worker_hf` is out of date too.
+- `test_api_test_media_jobs_wait_for_one_running_in_another_process` fails when `tests/test_profile_server.py` runs alone (also on v1.12.0) and passes in the full suite.
+
+**Next Step:** Push, PR, release.
+
 ## Checkpoint (2026-12-09) — media model upgrades + model scan follow-ups (branch `feat/media-model-upgrades`, PROFILES_VERSION 40; unreleased, not pushed)
 
 **Last Known Good State:** The 2026-12-08 model scan's items, worked in the user's order 6, 3, 4, 2, 1:

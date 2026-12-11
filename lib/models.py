@@ -13,6 +13,7 @@ import os
 import shutil
 import re
 from collections.abc import Callable
+from fnmatch import fnmatch
 from pathlib import Path
 from typing import Any, NamedTuple
 
@@ -1097,6 +1098,12 @@ def hf_download_args(repo: str) -> list[str]:
     for repos scoped to what their runtime reads, nothing otherwise."""
     return [arg for pattern in _HF_DOWNLOAD_INCLUDES.get(repo, ())
             for arg in ("--include", pattern)]
+
+
+def hf_download_fetches(repo: str, path: str) -> bool:
+    """Whether `hf download` with hf_download_args(repo) fetches `path`."""
+    patterns = _HF_DOWNLOAD_INCLUDES.get(repo, ())
+    return not patterns or any(fnmatch(path, pattern) for pattern in patterns)
 
 
 def hf_unfinished_partials(blobs_dir: Path) -> list[Path]:
