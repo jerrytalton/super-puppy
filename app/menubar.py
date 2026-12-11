@@ -626,7 +626,7 @@ def mcp_accepts_host(host_header: str, timeout: int = 2) -> bool:
 from lib.models import (
     STANDARD_TASKS, SPECIAL_TASKS, TASK_FILTERS, KNOWN_ACTIVE_PARAMS,
     ALWAYS_EXCLUDE, active_params_b, model_matches_filter, model_has_vision,
-    MCP_PREFS_FILE as _MCP_PREFS_PATH, CLAUDE_CONFIG_FILE,
+    MCP_PREFS_FILE as _MCP_PREFS_PATH, PROFILES_FILE as _PROFILES_PATH, CLAUDE_CONFIG_FILE,
     validate_network_conf, DEFAULT_PROFILES, PROFILES_VERSION, migrate_profiles,
     merge_profile_picks,
     warm_model_names, profile_ollama_models, profile_hf_models,
@@ -903,7 +903,7 @@ def load_mcp_prefs():
     return {}
 
 
-PROFILES_FILE = os.path.expanduser("~/.config/local-models/profiles.json")
+PROFILES_FILE = str(_PROFILES_PATH)
 
 
 def load_profiles():

@@ -24,6 +24,24 @@ for _name in ("profiles.json", "mcp_preferences.json", "model_preferences.json",
         shutil.copy2(_REAL_CONFIG_DIR / _name, _TEST_CONFIG_DIR / _name)
 os.environ["SP_CONFIG_DIR"] = str(_TEST_CONFIG_DIR)
 atexit.register(shutil.rmtree, _TEST_CONFIG_DIR, ignore_errors=True)
+_COPIED_CONFIG = {path.name: path.read_bytes() for path in _TEST_CONFIG_DIR.iterdir()}
+
+
+@pytest.fixture(autouse=True)
+def _restore_copied_config():
+    """Every test starts from the copied config. Tests, and the code they
+    drive, write it (a version-bump migration rewrites the preferences),
+    and the live tests that run last read it as the Mac's own setup: a
+    leaked 64gb merge sent the 512gb glm-5.2 case to qwen3.8:27b-mlx."""
+    for path in _TEST_CONFIG_DIR.iterdir():
+        if path.name in _COPIED_CONFIG:
+            continue
+        if path.is_dir():
+            shutil.rmtree(path)
+        else:
+            path.unlink()
+    for name, content in _COPIED_CONFIG.items():
+        (_TEST_CONFIG_DIR / name).write_bytes(content)
 
 
 @pytest.fixture(autouse=True)
