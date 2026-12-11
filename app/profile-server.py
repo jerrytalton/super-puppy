@@ -114,6 +114,23 @@ logging.basicConfig(
     stream=sys.stderr,
 )
 
+
+class _RedactTokens(logging.Filter):
+    """Werkzeug logs every request line, query string included, and media
+    URLs carry ?token= because an <img> can't send a header. The log is
+    readable by every account on the Mac."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        message = record.getMessage()
+        if "token=" in message:
+            record.msg = re.sub(r"token=[^&\s\"']+", "token=REDACTED", message)
+            record.args = ()
+        return True
+
+
+for _logger_name in ("", "werkzeug"):
+    logging.getLogger(_logger_name).addFilter(_RedactTokens())
+
 # ── Config ───────────────────────────────────────────────────────────
 
 OLLAMA_URL = os.environ.get("OLLAMA_URL", "http://localhost:11434")

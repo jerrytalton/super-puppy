@@ -4,6 +4,7 @@ Tests use Flask's test client — no live Ollama/MLX needed.
 """
 
 import contextlib
+import logging
 import subprocess
 import json
 import sys
@@ -2050,6 +2051,23 @@ class TestProfileServerAuth:
             resp = client.get("/api/system",
                               environ_base={"REMOTE_ADDR": "100.64.0.5"})
         assert resp.status_code == 200
+
+
+class TestLogsRedactTokens:
+    """Werkzeug logs every request line, query string included, and media
+    URLs carry ?token= because an <img> can't send a header: the profile
+    server's log, readable by every account on the Mac, held the token."""
+
+    def test_logged_request_lines_and_errors_carry_no_token(self, caplog):
+        with caplog.at_level(logging.INFO):
+            logging.getLogger("werkzeug").info(
+                '%s - - [%s] "%s" %s %s', "127.0.0.1", "11/Dec/2026 09:33:16",
+                "GET /api/test/image?path=/tmp/a.png&token=s3cret-value HTTP/1.1",
+                "200", "-")
+            logging.warning("Desktop unreachable: https://desk.tail.ts.net:8101"
+                            "/api/test/image?token=s3cret-value&path=x")
+        assert "s3cret-value" not in caplog.text
+        assert caplog.text.count("token=REDACTED") == 2
 
 
 class TestClientModeMediaProxy:
