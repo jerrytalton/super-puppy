@@ -635,11 +635,15 @@ if ! command -v mlx-openai-server > /dev/null; then
         || echo "  Warning: mlx-openai-server install failed (MLX models will be unavailable)"
 fi
 
-# mflux for image generation/editing (optional, needs 32GB+ RAM)
+# mflux for image generation/editing (optional, needs 32GB+ RAM). Pinned:
+# the dispatch tables in lib/models.py name binaries only that version
+# ships, so an mflux that's present but different is reinstalled too.
 RAM_CHECK=$(sysctl -n hw.memsize | awk '{printf "%d", $1 / 1073741824}')
-if [ "$RAM_CHECK" -ge 32 ] && ! command -v mflux-generate > /dev/null; then
-    echo "  Installing mflux (image generation)..."
-    uv tool install --python 3.12 mflux || echo "  Warning: mflux install failed (image gen/edit will be unavailable)"
+MFLUX_VERSION=$(python3 -c "import sys; sys.path.insert(0, sys.argv[1]); from lib.models import MFLUX_VERSION; print(MFLUX_VERSION)" "$REPO_DIR")
+MFLUX_INSTALLED=$(uv tool list 2>/dev/null | awk '$1 == "mflux" {sub(/^v/, "", $2); print $2}')
+if [ "$RAM_CHECK" -ge 32 ] && [ "$MFLUX_INSTALLED" != "$MFLUX_VERSION" ]; then
+    echo "  Installing mflux $MFLUX_VERSION (image generation)..."
+    uv tool install --python 3.12 "mflux==$MFLUX_VERSION" || echo "  Warning: mflux install failed (image gen/edit will be unavailable)"
 fi
 
 # mlx-vlm for computer_use / MLX vision grounding. Dispatched as a one-shot
@@ -847,12 +851,13 @@ echo "This machine has ${RAM_GB}GB RAM."
 echo "  Suggested profile: $SUGGESTED_LABEL"
 echo ""
 echo "  Available profiles: 32gb, 64gb, 128gb, 512gb, skip"
-printf "  Pull models for which profile? [%s] " "$SUGGESTED_PROFILE"
+printf "  Use which profile? Its models download now. [%s] " "$SUGGESTED_PROFILE"
 read -r chosen_profile
 PROFILE_NAME="${chosen_profile:-$SUGGESTED_PROFILE}"
 
 if [ "$PROFILE_NAME" = "skip" ]; then
-    echo "  Skipping model pull. Pull models later with ollama pull or the menu bar app."
+    echo "  Skipping. The menu bar picks the profile this Mac's RAM fits and, with"
+    echo "  Auto-Download Models on, downloads its models in the background."
 else
     echo ""
     echo "Pulling models for '$PROFILE_NAME' profile..."
@@ -898,18 +903,18 @@ PROFILES_FILE.write_text(json.dumps(DEFAULT_PROFILES, indent=2))
         printf "\n"
     fi
     if [ -f "$PROFILES_FILE" ]; then
+        # The profile's HF picks, plus the fallbacks of gated picks (FLUX 3
+        # 401s until this machine's HF login accepts its license).
         while IFS= read -r model; do
             HF_MODELS+=("$model")
         done < <(python3 -c "
-import json, pathlib
-data = json.loads(pathlib.Path('$PROFILES_FILE').read_text())
-profile = data.get('profiles', {}).get('$PROFILE_NAME', {})
-seen = set()
-for model in profile.get('tasks', {}).values():
-    if model and '/' in model and ':' not in model and model not in seen:
-        seen.add(model)
-        print(model)
-")
+import json, pathlib, sys
+sys.path.insert(0, sys.argv[1])
+from lib.models import profile_hf_models
+data = json.loads(pathlib.Path(sys.argv[2]).read_text())
+for model in sorted(profile_hf_models(data.get('profiles', {}).get(sys.argv[3], {}))):
+    print(model)
+" "$REPO_DIR" "$PROFILES_FILE" "$PROFILE_NAME")
         while IFS= read -r model; do
             OLLAMA_MODELS+=("$model")
         done < <(python3 -c "
@@ -1047,14 +1052,20 @@ for nm in sorted(m for m in profile.get('tasks', {}).values()
                 continue
             fi
             echo "  [$current/$total] huggingface: $model — downloading"
+            # Only the folders the model's runtime reads, for repos that also
+            # ship weights it doesn't (FLUX 3: 20GB of 43GB). An array, so the
+            # include globs reach hf unexpanded.
+            read -r -a include_args <<< "$(python3 -c "import sys; sys.path.insert(0, sys.argv[1]); from lib.models import hf_download_args; print(' '.join(hf_download_args(sys.argv[2])))" "$REPO_DIR" "$model")"
             # Retry with xet disabled: the xet backend can fail on large files
             # ("Unable to parse string as hex hash value"); plain HTTP works.
-            if hf download "$model" || { echo "  download failed — retrying without xet..."
-                                         HF_HUB_DISABLE_XET=1 hf download "$model"; }; then
+            if hf download "$model" ${include_args[@]+"${include_args[@]}"} || { echo "  download failed — retrying without xet..."
+                                         HF_HUB_DISABLE_XET=1 hf download "$model" ${include_args[@]+"${include_args[@]}"}; }; then
                 pulled=$((pulled + 1))
             else
                 hf_failed=$((hf_failed + 1))
-                echo "  WARNING: download failed for $model — re-run install.sh to retry."
+                echo "  WARNING: download failed for $model — re-run install.sh to retry. If the"
+                echo "           repo is gated (FLUX 3 Klein is), accept its license first at"
+                echo "           https://huggingface.co/$model with this machine's HF login."
             fi
         done
         echo "  HuggingFace: $pulled downloaded, $hf_failed failed, $((total - pulled - hf_failed)) already present."
@@ -1076,6 +1087,16 @@ for nm in sorted(m for m in profile.get('tasks', {}).values()
         echo "  WARNING: hf install failed. Most HuggingFace models download on first"
         echo "           use, but MLX subfolder models (the unfiltered task) need hf —"
         echo "           install it and re-run install.sh, or let the menu bar pull them."
+    fi
+
+    # The seeded profiles name 64gb as active, so without this every tier
+    # ran the 64GB picks. Activated even if a download failed: the menu
+    # bar's auto-puller retries the active profile's missing models.
+    if python3 -c 'import sys; sys.path.insert(0, sys.argv[1]); from lib.models import activate_profile; activate_profile(sys.argv[2])' "$REPO_DIR" "$PROFILE_NAME"; then
+        echo "  Active profile: $PROFILE_NAME"
+    else
+        echo "  WARNING: couldn't make '$PROFILE_NAME' the active profile (error above). Choose"
+        echo "           one under Models in the menu bar."
     fi
 fi
 

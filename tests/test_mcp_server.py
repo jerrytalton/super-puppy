@@ -6,6 +6,7 @@ starlette) are mocked at import time.
 """
 
 import asyncio
+import subprocess
 import json
 import sys
 import threading
@@ -315,6 +316,241 @@ def _fake_async_client(response_text, captured):
     return _FakeAsyncClient
 
 
+def _reply(chat_fn, model, body, **kwargs):
+    # httpx is a MagicMock here; an error raised inside the request block
+    # passes the except clauses, which need real exception classes.
+    real_errors = {name: type(name, (Exception,), {})
+                   for name in ("HTTPError", "HTTPStatusError", "ConnectError", "TimeoutException")}
+    with patch.multiple(server.httpx, AsyncClient=_fake_async_client(json.dumps(body), {}), **real_errors):
+        return asyncio.run(chat_fn(model, [{"role": "user", "content": "What is 17*23?"}], **kwargs))
+
+
+class TestVisionReplies:
+    """local_vision's MLX path returned Qwen's reasoning with the
+    description, and either path returned an empty reply as a result."""
+
+    def _vision(self, tmp_path, monkeypatch, model, backend, reply):
+        monkeypatch.setattr(server, "_ALLOWED_ROOTS", (*server._ALLOWED_ROOTS, tmp_path.resolve()))
+        monkeypatch.setattr(server, "_models", {model: {"backend": backend, "vision": True}})
+        image = tmp_path / "fox.png"
+        _png(image)
+        with patch.object(server, "pick_model", return_value=(model, backend)), \
+             patch.object(server, "thinking_enabled", return_value=True), \
+             patch.object(server.httpx, "AsyncClient", _fake_async_client(json.dumps(reply), {})):
+            return asyncio.run(server.local_vision([str(image)], "What animal is this?"))
+
+    def test_mlx_reasoning_is_not_the_description(self, tmp_path, monkeypatch):
+        reply = {"choices": [{"message": {"content": "Orange fur, pointed ears.\n</think>\n\nA red fox."},
+                              "finish_reason": "stop"}],
+                 "usage": {"completion_tokens": 30}}
+        result = self._vision(tmp_path, monkeypatch, "qwen3.5-small", "mlx", reply)
+        assert result.endswith("\n\nA red fox."), result
+        assert "pointed ears" not in result
+
+    def test_max_tokens_caps_both_backends(self, tmp_path, monkeypatch):
+        """The out-of-budget error says to raise max_tokens; local_vision had
+        none, with MLX fixed at 4096 and Ollama uncapped."""
+        monkeypatch.setattr(server, "_ALLOWED_ROOTS", (*server._ALLOWED_ROOTS, tmp_path.resolve()))
+        image = tmp_path / "fox.png"
+        _png(image)
+        replies = {"mlx": {"choices": [{"message": {"content": "A red fox."}, "finish_reason": "stop"}],
+                           "usage": {"completion_tokens": 5}},
+                   "ollama": {"message": {"content": "A red fox."}, "done_reason": "stop"}}
+        sent = {}
+        for backend, reply in replies.items():
+            monkeypatch.setattr(server, "_models", {"qwen3.8:27b": {"backend": backend, "vision": True}})
+            for kwargs in ({}, {"max_tokens": 16384}):
+                captured = {}
+                with patch.object(server, "pick_model", return_value=("qwen3.8:27b", backend)), \
+                     patch.object(server, "thinking_enabled", return_value=False), \
+                     patch.object(server.httpx, "AsyncClient", _fake_async_client(json.dumps(reply), captured)):
+                    result = asyncio.run(server.local_vision([str(image)], "What animal?", **kwargs))
+                assert result.endswith("A red fox."), result
+                body = captured["body"]
+                sent[(backend, kwargs.get("max_tokens"))] = (
+                    body.get("max_tokens") if backend == "mlx" else body.get("options", {}).get("num_predict"))
+        assert sent == {("mlx", None): 4096, ("mlx", 16384): 16384,
+                        ("ollama", None): 4096, ("ollama", 16384): 16384}
+
+    def test_an_empty_reply_is_an_error(self, tmp_path, monkeypatch):
+        replies = {"mlx": {"choices": [{"message": {"content": ""}, "finish_reason": "stop"}],
+                           "usage": {"completion_tokens": 0}},
+                   "ollama": {"message": {"content": ""}, "done_reason": "stop"}}
+        for backend, reply in replies.items():
+            result = self._vision(tmp_path, monkeypatch, "qwen3.5-small", backend, reply)
+            assert result.startswith("Error") and "no answer" in result, (backend, result)
+
+
+class TestGenerateBudget:
+    def test_generate_leaves_room_to_think_and_time_to_finish(self):
+        """At 4096 tokens Qwen3.8-27B with thinking on ran out mid-thought on
+        medium LiveCodeBench problems; 8192 solved 5 more of 40. Its slowest
+        8K reply took 170s on an M3 Ultra, so a 300s timeout cuts slower
+        Macs off before the budget does."""
+        captured = {}
+        body = {"message": {"content": "def f(): pass"}, "done_reason": "stop"}
+        with patch.object(server, "pick_model", lambda task, override=None: ("qwen3.8:27b-mlx", "ollama")), \
+             patch.object(server.httpx, "AsyncClient", _fake_async_client(json.dumps(body), captured)):
+            asyncio.run(server.local_generate("write a function that parses dates"))
+        assert captured["body"]["options"]["num_predict"] == 8192
+        assert captured["client_kwargs"]["timeout"] == 600
+
+
+class TestNoAnswerIsAnError:
+    """A model that spends its whole token budget thinking returns no
+    answer. Returning "" (Ollama, MLX), the raw reasoning (MLX without a
+    reasoning parser) or reasoning_content (ds4) hands the caller a wrong
+    answer that looks like a right one."""
+
+    def test_ollama_out_of_budget_while_thinking(self):
+        body = {"message": {"content": "", "thinking": "Let me work through this"},
+                "done_reason": "length", "eval_count": 4096}
+        with pytest.raises(RuntimeError, match="all 4096 tokens thinking"):
+            _reply(server.chat_ollama, "qwen3.8:27b", body)
+
+    def test_ollama_empty_answer(self):
+        body = {"message": {"content": "", "thinking": "hmm"}, "done_reason": "stop"}
+        with pytest.raises(RuntimeError, match="no answer"):
+            _reply(server.chat_ollama, "qwen3.8:27b", body)
+
+    def test_mlx_answer_follows_leaked_reasoning(self):
+        """mlx-openai-server without a reasoning parser returns Qwen's
+        reasoning in content; the template opened <think> in the prompt."""
+        body = {"choices": [{"message": {"content": "17*23 = 340 + 51 = 391\n</think>\n\n391"},
+                             "finish_reason": "stop"}],
+                "usage": {"completion_tokens": 62}}
+        assert _reply(server.chat_mlx, "qwen3.8-uncensored-8bit", body) == "391"
+
+    def test_mlx_answer_mentioning_think_tags_survives_with_thinking_off(self):
+        """With thinking off there is no reasoning to strip; cutting at a
+        literal </think> in the answer returned a fragment of it."""
+        answer = "Use re.sub(r'<think>.*?</think>', '', s, flags=re.S)"
+        body = {"choices": [{"message": {"content": answer}, "finish_reason": "stop"}],
+                "usage": {"completion_tokens": 30}}
+        assert _reply(server.chat_mlx, "qwen3.5-small", body, think=False) == answer
+
+    def test_mlx_answer_mentioning_think_tags_survives_after_reasoning(self):
+        """The reasoning comes first, so only the first </think> closes it."""
+        answer = "Use re.sub(r'<think>.*?</think>', '', s, flags=re.S)"
+        body = {"choices": [{"message": {"content": "strip the tags\n</think>\n\n" + answer},
+                             "finish_reason": "stop"}],
+                "usage": {"completion_tokens": 60}}
+        assert _reply(server.chat_mlx, "qwen3.5-small", body) == answer
+
+    def test_mlx_out_of_budget_while_thinking(self):
+        """finish_reason says "stop" even at the cap, so the token count
+        is the only signal."""
+        body = {"choices": [{"message": {"content": "Thinking Process:\n\n1. Analyze"},
+                             "finish_reason": "stop"}],
+                "usage": {"completion_tokens": 4096}}
+        with pytest.raises(RuntimeError, match="all 4096 tokens thinking"):
+            _reply(server.chat_mlx, "qwen3.5-small", body)
+
+    def test_mlx_truncated_answer_from_a_model_that_does_not_think(self):
+        body = {"choices": [{"message": {"content": "Once upon a time"}, "finish_reason": "stop"}],
+                "usage": {"completion_tokens": 4096}}
+        assert _reply(server.chat_mlx, "llama-3b", body) == f"Once upon a time\n\n{TestCutOffAnswersAreMarked.CUT_OFF}"
+
+    def test_mlx_without_thinking(self):
+        body = {"choices": [{"message": {"content": "391"}, "finish_reason": "stop"}],
+                "usage": {"completion_tokens": 2}}
+        assert _reply(server.chat_mlx, "qwen3.5-small", body, think=False) == "391"
+
+    def test_ds4_out_of_budget_while_thinking(self):
+        """Cut off mid-thought, ds4 puts the reasoning in content and
+        leaves reasoning_content empty (glm-5.2, verified live)."""
+        body = {"choices": [{"message": {"content": "1.  **Identify the core question:**"},
+                             "finish_reason": "length"}]}
+        with pytest.raises(RuntimeError, match="all 4096 tokens thinking"):
+            _reply(server.chat_ds4, "glm-5.2", body)
+
+    def test_ds4_reasoning_without_an_answer(self):
+        body = {"choices": [{"message": {"content": "", "reasoning_content": "the answer is 42"},
+                             "finish_reason": "stop"}]}
+        with pytest.raises(RuntimeError, match="no answer"):
+            _reply(server.chat_ds4, "glm-5.2", body)
+
+
+
+class TestCutOffAnswersAreMarked:
+    """An answer that hit the token cap after the thinking finished is
+    returned, but a half-written function returned as if complete is a
+    wrong answer that looks like a right one."""
+
+    CUT_OFF = "[Cut off at the 4096-token limit: this answer is incomplete.]"
+
+    def test_ollama(self):
+        body = {"message": {"content": "def parse(s):\n    return", "thinking": "plan"},
+                "done_reason": "length"}
+        assert _reply(server.chat_ollama, "qwen3.8:27b", body) == f"def parse(s):\n    return\n\n{self.CUT_OFF}"
+
+    def test_mlx(self):
+        body = {"choices": [{"message": {"content": "plan\n</think>\n\ndef parse(s):"},
+                             "finish_reason": "stop"}],
+                "usage": {"completion_tokens": 4096}}
+        assert _reply(server.chat_mlx, "qwen3.8-uncensored-8bit", body) == f"def parse(s):\n\n{self.CUT_OFF}"
+
+    def test_ds4(self):
+        body = {"choices": [{"message": {"content": "The first part of", "reasoning_content": "plan"},
+                             "finish_reason": "length"}]}
+        assert _reply(server.chat_ds4, "glm-5.2", body) == f"The first part of\n\n{self.CUT_OFF}"
+
+
+def test_a_task_with_no_thinking_setting_thinks_as_the_profiles_page_shows():
+    """A changed pick drops its task's thinking setting. The MCP then
+    thought on every task, while the Profiles page and the Playground show
+    special tasks as off: changing the vision pick would have turned MCP
+    vision thinking on with the page saying off."""
+    from lib.models import SPECIAL_TASKS, STANDARD_TASKS, thinking_default
+    with patch.object(server, "load_mcp_prefs", return_value={"vision": ["qwen3.8:27b"]}):
+        assert {t: server.thinking_enabled(t) for t in [*STANDARD_TASKS, *SPECIAL_TASKS]} == \
+               {t: thinking_default(t) for t in [*STANDARD_TASKS, *SPECIAL_TASKS]}
+        assert server.thinking_enabled("vision") is False
+        assert server.thinking_enabled("code") is True
+
+
+class TestSecondOpinionBudget:
+    """local_review and local_candidates ran at 4096 tokens with thinking
+    on, where Qwen3.8-27B ran out on 15 of 40 medium LiveCodeBench
+    prompts, and the error's advice, "Raise max_tokens", named a
+    parameter neither tool had."""
+
+    def _budget(self, call):
+        captured = {}
+        body = {"message": {"content": "Looks fine."}, "done_reason": "stop"}
+        with patch.object(server, "pick_model", lambda task, override=None: ("qwen3.8:27b", "ollama")), \
+             patch.object(server, "_models", {"qwen3.8:27b": {"backend": "ollama"}}), \
+             patch.object(server.httpx, "AsyncClient", _fake_async_client(json.dumps(body), captured)):
+            result = asyncio.run(call())
+        assert "Looks fine." in result, result
+        return captured["body"]["options"]["num_predict"]
+
+    def test_review(self):
+        assert self._budget(lambda: server.local_review(code="def f(): pass")) == 8192
+        assert self._budget(lambda: server.local_review(code="def f(): pass", max_tokens=16384)) == 16384
+
+    def test_candidates(self):
+        assert self._budget(lambda: server.local_candidates("which?", models=["qwen3.8:27b"])) == 8192
+        assert self._budget(lambda: server.local_candidates(
+            "which?", models=["qwen3.8:27b"], max_tokens=16384)) == 16384
+
+    def test_translate(self):
+        assert self._budget(lambda: server.local_translate("Bonjour", "English")) == 8192
+        assert self._budget(lambda: server.local_translate("Bonjour", "English", max_tokens=16384)) == 16384
+
+    def test_dispatch(self):
+        async def dispatch_and_wait(**kwargs):
+            before = set(server._jobs)
+            await server.local_dispatch("which?", **kwargs)
+            (job_id,) = set(server._jobs) - before
+            while server._jobs[job_id]["status"] == "running":
+                await asyncio.sleep(0.01)
+            return server._jobs[job_id]["result"]
+
+        assert self._budget(lambda: dispatch_and_wait()) == 8192
+        assert self._budget(lambda: dispatch_and_wait(max_tokens=16384)) == 16384
+
+
 class TestChatDs4:
     def test_chat_routes_ds4_and_parses_unescaped_control_chars(self):
         """The real 2026-07-22 failure: ds4's encoder emits raw control
@@ -381,18 +617,6 @@ class TestChatDs4:
             asyncio.run(server.chat_ds4(
                 "glm-5.2", [{"role": "user", "content": "hi"}], think=True))
         assert "thinking" not in captured["body"]
-
-    def test_chat_ds4_falls_back_to_reasoning_content(self):
-        """glm-5.2 on ds4 always thinks and can burn its whole token budget
-        thinking — content comes back empty. Surface reasoning_content
-        instead of returning an empty string."""
-        raw = ('{"choices":[{"message":{"content":"",'
-               '"reasoning_content":"the answer is 42"}}]}')
-        with patch.object(server.httpx, "AsyncClient",
-                          _fake_async_client(raw, {})):
-            result = asyncio.run(server.chat_ds4(
-                "glm-5.2", [{"role": "user", "content": "hi"}]))
-        assert result == "the answer is 42"
 
     def test_gpu_tracking_accepts_ds4_key(self):
         """_gpu_active is a defaultdict for exactly this reason (a plain
@@ -869,6 +1093,619 @@ class TestPathValidation:
                 Path(path).unlink()
 
 
+class TestSpeakReferenceVoice:
+    """Drama 3 picks a new random voice per call unless it gets a
+    reference clip, so local_speak supplies the preset's clip itself."""
+
+    DRAMA = "mlx-community/fish-audio-drama-3-4bit"
+
+    VOXTRAL = "mlx-community/Voxtral-4B-TTS-2603-mlx-bf16"
+
+    def _speak(self, picked=DRAMA, **kwargs):
+        import uuid
+        calls = []
+
+        def fake_generate_audio(**gen_kwargs):
+            calls.append(gen_kwargs)
+            out = Path(gen_kwargs["output_path"]) / f"{gen_kwargs['file_prefix']}.wav"
+            out.write_bytes(b"RIFF")
+            return True
+
+        fake_module = MagicMock(generate_audio=fake_generate_audio)
+        output_path = f"/tmp/sp_test_speak_{uuid.uuid4().hex}.wav"
+        try:
+            with patch.object(server, "pick_model", return_value=(picked, "mlx-audio")), \
+                 patch.dict(sys.modules, {"mlx": MagicMock(), "mlx.core": MagicMock(),
+                                          "mlx_audio": MagicMock(),
+                                          "mlx_audio.tts": MagicMock(),
+                                          "mlx_audio.tts.generate": fake_module}):
+                result = asyncio.run(server.local_speak(
+                    text="hello", output_path=output_path, **kwargs))
+        finally:
+            Path(output_path).unlink(missing_ok=True)
+        return result, calls
+
+    def test_drama_gets_the_preset_reference_clip(self):
+        from lib.models import tts_reference_voice
+        result, calls = self._speak(voice="casual_female")
+        clip, transcript = tts_reference_voice("female")
+        assert "Audio saved" in result
+        assert calls[0]["ref_audio"] == clip
+        assert calls[0]["ref_text"] == transcript
+
+    def test_caller_reference_clip_wins(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(server, "_ALLOWED_ROOTS", (*server._ALLOWED_ROOTS, tmp_path.resolve()))
+        own_clip = tmp_path / "mine.wav"
+        own_clip.write_bytes(b"RIFF")
+        _, calls = self._speak(ref_audio=str(own_clip), ref_text="mine")
+        assert calls[0]["ref_audio"] == str(own_clip)
+        assert calls[0]["ref_text"] == "mine"
+
+    def _own_clip(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(server, "_ALLOWED_ROOTS", (*server._ALLOWED_ROOTS, tmp_path.resolve()))
+        clip = tmp_path / "mine.wav"
+        clip.write_bytes(b"RIFF")
+        return str(clip)
+
+    def test_a_clip_for_a_pick_that_cannot_clone_goes_to_chatterbox(self, tmp_path, monkeypatch):
+        """Voxtral (the 32/64GB pick) never reads ref_audio: the caller got
+        a preset voice and no warning."""
+        clip = self._own_clip(tmp_path, monkeypatch)
+        result, calls = self._speak(picked=self.VOXTRAL, ref_audio=clip)
+        assert "chatterbox" in result
+        assert "chatterbox" in calls[0]["model"]
+        assert calls[0]["ref_audio"] == clip
+
+    def test_a_clip_for_a_named_model_that_cannot_clone_is_an_error(self, tmp_path, monkeypatch):
+        clip = self._own_clip(tmp_path, monkeypatch)
+        result, calls = self._speak(picked=self.VOXTRAL, model=self.VOXTRAL, ref_audio=clip)
+        assert result.startswith("Error") and "clone" in result, result
+        assert calls == []
+
+    def test_unknown_voice_is_an_error_not_a_random_voice(self):
+        result, calls = self._speak(voice="alloy")
+        assert result.startswith("Error")
+        assert "alloy" in result
+        assert calls == []
+
+
+class TestSpeakOutputFile:
+    """Real generate_audio over conftest's stand-in model."""
+
+    @pytest.fixture
+    def out(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(server, "_ALLOWED_ROOTS", (*server._ALLOWED_ROOTS, tmp_path.resolve()))
+        return tmp_path / "reply.wav"
+
+    def _speak(self, out):
+        with patch.object(server, "pick_model",
+                          return_value=("mlx-community/Voxtral-4B-TTS-2603-mlx-4bit", "mlx-audio")):
+            return asyncio.run(server.local_speak(text="hello", output_path=str(out)))
+
+    def test_long_text_keeps_every_chunk(self, stub_tts_model, out):
+        import soundfile as sf
+        assert "Audio saved" in self._speak(out)
+        assert sf.info(out).duration == pytest.approx(2.0)
+
+    def test_failure_is_an_error_not_the_previous_calls_audio(self, stub_tts_model, out):
+        out.write_bytes(b"audio from an earlier call")
+        stub_tts_model.error = RuntimeError("out of memory")
+        assert self._speak(out).startswith("Error")
+
+
+def _png(path, size=(64, 64)):
+    from PIL import Image
+    Image.new("RGB", size, "red").save(path)
+
+
+class _MediaJobHeldElsewhere:
+    """Hold the media-job lock from another open file description, as the
+    Playground's process would, and report whether a generator started
+    before it was released."""
+
+    def __init__(self, run_job):
+        self.run_job = run_job
+        self.started = threading.Event()
+
+    def generator_started_while_held(self):
+        import fcntl
+        from lib.models import CONFIG_DIR
+        with open(CONFIG_DIR / "media_job.lock", "a") as held:
+            fcntl.flock(held, fcntl.LOCK_EX)
+            worker = threading.Thread(target=self.run_job)
+            worker.start()
+            started_early = self.started.wait(timeout=0.3)
+        worker.join(timeout=10)
+        assert self.started.is_set(), "the job never ran after the lock was released"
+        return started_early
+
+
+def _phone_jpeg(path, stored_size, orientation):
+    """A JPEG whose EXIF Orientation tag rotates it for display, as phone cameras write them."""
+    from PIL import Image
+    exif = Image.Exif()
+    exif[0x0112] = orientation
+    Image.new("RGB", stored_size, "red").save(path, exif=exif)
+
+
+def _image_mflux_received(cmd):
+    """The size mflux edits at: it turns the image by its EXIF Orientation
+    tag, so a copy that kept the tag would be turned twice."""
+    from PIL import Image, ImageOps
+    flag = next(f for f in ("--image-paths", "--image-path") if f in cmd)
+    with Image.open(cmd[cmd.index(flag) + 1]) as image:
+        return ImageOps.exif_transpose(image).size
+
+
+class TestImageSteps:
+    """mflux 0.24 runs each model at its own schedule when --steps is
+    absent (klein 4, FLUX 3 16, Ming 12). A fixed default overrode it:
+    klein generated at 20 steps, five times its distilled schedule."""
+
+    FLUX3 = "black-forest-labs/flux-3-image-klein"
+    KLEIN = "black-forest-labs/FLUX.2-klein-4B"
+
+    def _run(self, tool, model, tmp_path, monkeypatch, **kwargs):
+        monkeypatch.setattr(server, "_ALLOWED_ROOTS", (*server._ALLOWED_ROOTS, tmp_path.resolve()))
+        commands = []
+
+        def fake_mflux(cmd, **kw):
+            commands.append(cmd)
+            Path(cmd[cmd.index("--output") + 1]).write_bytes(b"PNG")
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+        out = tmp_path / "out.png"
+        with patch.object(server, "pick_model", return_value=(model, "mflux")), \
+             patch.object(server.subprocess, "run", fake_mflux):
+            if tool == "edit":
+                src = tmp_path / "in.png"
+                _png(src)
+                result = asyncio.run(server.local_image_edit(
+                    image_path=str(src), prompt="make it red", output_path=str(out),
+                    expand_prompt=False, **kwargs))
+            else:
+                result = asyncio.run(server.local_image(
+                    prompt="a fox", output_path=str(out), expand_prompt=False, **kwargs))
+        assert not result.startswith("Error"), result
+        cmd = commands[-1]
+        return int(cmd[cmd.index("--steps") + 1]) if "--steps" in cmd else None
+
+    def test_generation_leaves_steps_to_mflux(self, tmp_path, monkeypatch):
+        assert self._run("gen", self.FLUX3, tmp_path, monkeypatch) is None
+        assert self._run("gen", self.KLEIN, tmp_path, monkeypatch) is None
+
+    def test_edit_leaves_steps_to_mflux_unless_asked(self, tmp_path, monkeypatch):
+        assert self._run("edit", self.FLUX3, tmp_path, monkeypatch) is None
+        assert self._run("edit", self.KLEIN, tmp_path, monkeypatch) is None
+        assert self._run("edit", self.FLUX3, tmp_path, monkeypatch, steps=8) == 8
+
+    def _edit(self, tmp_path, monkeypatch, write_source):
+        """Run an edit; return the size of the image mflux was handed and its command."""
+        monkeypatch.setattr(server, "_ALLOWED_ROOTS", (*server._ALLOWED_ROOTS, tmp_path.resolve()))
+        received = []
+
+        def fake_mflux(cmd, **kw):
+            received.append((_image_mflux_received(cmd), cmd))
+            Path(cmd[cmd.index("--output") + 1]).write_bytes(b"PNG")
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+        src = write_source(tmp_path)
+        with patch.object(server, "pick_model", return_value=(self.FLUX3, "mflux")), \
+             patch.object(server.subprocess, "run", fake_mflux):
+            result = asyncio.run(server.local_image_edit(
+                image_path=str(src), prompt="make it red", output_path=str(tmp_path / "out.png"),
+                expand_prompt=False))
+        assert not result.startswith("Error"), result
+        return received[-1]
+
+    def test_a_large_photo_is_edited_at_one_megapixel(self, tmp_path, monkeypatch):
+        """A 12MP phone photo took FLUX 3 507s to edit on an M3 Ultra. mflux
+        feeds a single-reference FLUX 3 edit its source at up to 4MP whatever
+        --width/--height say, so the source itself has to arrive at 1MP."""
+        def photo(size):
+            return lambda tmp: (_png(tmp / "photo.png", size), tmp / "photo.png")[1]
+        large, cmd = self._edit(tmp_path, monkeypatch, photo((4032, 3024)))
+        assert large == (1168, 880)
+        assert "--width" not in cmd and "--height" not in cmd
+        assert self._edit(tmp_path, monkeypatch, photo((640, 480)))[0] == (640, 480)
+
+    def test_a_portrait_phone_photo_is_edited_upright(self, tmp_path, monkeypatch):
+        """Phones store portrait photos landscape with an EXIF Orientation
+        tag; mflux rotates by it, so a size read from the stored pixels
+        put portrait photos on a landscape canvas."""
+        def portrait(tmp):
+            _phone_jpeg(tmp / "portrait.jpg", (4032, 3024), orientation=6)
+            return tmp / "portrait.jpg"
+        assert self._edit(tmp_path, monkeypatch, portrait)[0] == (880, 1168)
+
+    def test_the_source_copy_is_written_off_the_event_loop(self, tmp_path, monkeypatch):
+        """Decoding and resizing a 12MP photo on the event-loop thread
+        stalled every other tool call for that long."""
+        threads = []
+        real_write = server.write_edit_source
+
+        def recording_write(source, dest_dir):
+            threads.append(threading.current_thread())
+            return real_write(source, dest_dir)
+
+        monkeypatch.setattr(server, "write_edit_source", recording_write)
+        self._edit(tmp_path, monkeypatch, lambda tmp: (_png(tmp / "in.png"), tmp / "in.png")[1])
+        assert threads and threads[0] is not threading.main_thread()
+
+    def test_image_and_video_jobs_wait_for_one_running_in_another_process(self, tmp_path, monkeypatch):
+        """The lock was an asyncio.Lock, so a Playground image run could
+        start beside an MCP one (on 32GB, two FLUX 3 runs beside the
+        upsampler don't fit), and local_video took no lock at all."""
+        monkeypatch.setattr(server, "_ALLOWED_ROOTS", (*server._ALLOWED_ROOTS, tmp_path.resolve()))
+        src = tmp_path / "in.png"
+        _png(src)
+        jobs = {
+            "image": (self.KLEIN, lambda: server.local_image(
+                prompt="a fox", output_path=str(tmp_path / "gen.png"), expand_prompt=False)),
+            "edit": (self.KLEIN, lambda: server.local_image_edit(
+                image_path=str(src), prompt="red", output_path=str(tmp_path / "edit.png"),
+                expand_prompt=False)),
+            "video": ("AITRADER/Wan2.2-T2V-A14B-mlx-bf16", lambda: server.local_video(
+                prompt="a fox", output_path=str(tmp_path / "fox.mp4"))),
+        }
+        for name, (model, call) in jobs.items():
+            held = _MediaJobHeldElsewhere(lambda: asyncio.run(call()))
+
+            def fake_generator(cmd, **kw):
+                held.started.set()
+                out = next(cmd[i + 1] for i, a in enumerate(cmd) if a in ("--output", "--output-path"))
+                Path(out).write_bytes(b"out")
+                return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+            with patch.object(server, "pick_model", return_value=(model, "mflux")), \
+                 patch.object(server.subprocess, "run", fake_generator):
+                assert not held.generator_started_while_held(), name
+
+    def test_cancelling_a_queued_job_does_not_stall_the_server(self):
+        """The waiter blocked in flock() on a thread-pool thread; cancelling
+        it closed the lock file on the event-loop thread, and macOS blocks
+        that close() until the other process lets go. Every MCP tool froze
+        for the rest of the other job (Esc in Claude Code is enough)."""
+        import sys
+        from lib.media_jobs import MEDIA_JOB_LOCK_FILE
+        holder = subprocess.Popen(
+            [sys.executable, "-c",
+             "import fcntl, sys, time\n"
+             "lock = open(sys.argv[1], 'a'); fcntl.flock(lock, fcntl.LOCK_EX)\n"
+             "print('held', flush=True); time.sleep(3)",
+             str(MEDIA_JOB_LOCK_FILE)], stdout=subprocess.PIPE, text=True)
+        try:
+            assert holder.stdout.readline().strip() == "held"
+
+            async def queued_job():
+                async with server._one_media_job_at_a_time():
+                    raise AssertionError("got the lock while another process held it")
+
+            async def cancel_while_queued():
+                waiter = asyncio.create_task(queued_job())
+                await asyncio.sleep(0.3)
+                waiter.cancel()
+                started = time.monotonic()
+                with pytest.raises(asyncio.CancelledError):
+                    await waiter
+                return time.monotonic() - started
+
+            assert asyncio.run(cancel_while_queued()) < 1.0
+        finally:
+            holder.kill()
+            holder.wait()
+
+    def test_a_cancelled_job_holds_the_lock_until_its_generator_exits(self, tmp_path, monkeypatch):
+        """Cancelling the call doesn't stop mflux in its thread; releasing
+        the lock then let the next job load a model beside it."""
+        import fcntl
+        from lib.media_jobs import MEDIA_JOB_LOCK_FILE
+        monkeypatch.setattr(server, "_ALLOWED_ROOTS", (*server._ALLOWED_ROOTS, tmp_path.resolve()))
+        running, finish = threading.Event(), threading.Event()
+
+        def slow_mflux(cmd, **kw):
+            running.set()
+            finish.wait(timeout=10)
+            Path(cmd[cmd.index("--output") + 1]).write_bytes(b"PNG")
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+        def lock_is_free():
+            with open(MEDIA_JOB_LOCK_FILE, "a") as probe:
+                try:
+                    fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    return True
+                except BlockingIOError:
+                    return False
+
+        async def cancel_mid_job():
+            job = asyncio.create_task(server.local_image(
+                prompt="a fox", output_path=str(tmp_path / "fox.png"), expand_prompt=False))
+            while not running.is_set():
+                await asyncio.sleep(0.05)
+            job.cancel()
+            await asyncio.sleep(0.3)
+            held_after_cancel = not lock_is_free()
+            finish.set()
+            with pytest.raises(asyncio.CancelledError):
+                await job
+            return held_after_cancel
+
+        with patch.object(server, "pick_model", return_value=(self.KLEIN, "mflux")), \
+             patch.object(server.subprocess, "run", slow_mflux):
+            assert asyncio.run(cancel_mid_job())
+        assert lock_is_free()
+
+    def test_a_model_whose_mflux_binary_is_missing_falls_back(self, tmp_path, monkeypatch):
+        """A machine whose mflux upgrade failed still downloads FLUX 3, and
+        picking it meant every image call failed while klein would run."""
+        bin_dir = tmp_path / "bin"
+        bin_dir.mkdir()
+        for name in ("mflux-generate-flux2", "mflux-generate-flux2-edit"):
+            (bin_dir / name).write_text("#!/bin/sh\n")
+            (bin_dir / name).chmod(0o755)
+        monkeypatch.setenv("PATH", str(bin_dir))
+        monkeypatch.setattr(server, "_models", {
+            name: {"backend": "mflux", "task": task}
+            for name in (self.FLUX3, self.KLEIN) for task in ("image_gen",)})
+        monkeypatch.setattr(server, "load_mcp_prefs", lambda: {
+            "image_gen": [self.FLUX3, self.KLEIN], "image_edit": [self.FLUX3, self.KLEIN]})
+        assert server.pick_model("image_gen") == (self.KLEIN, "mflux")
+        assert server.pick_model("image_edit") == (self.KLEIN, "mflux")
+
+    def test_with_no_mflux_the_image_tools_say_to_install_it(self, tmp_path, monkeypatch):
+        """The pickers skip models whose mflux binary is missing, so with no
+        mflux at all nothing is eligible; "no model available" sent users
+        looking for weights they already had."""
+        monkeypatch.setattr(server, "_ALLOWED_ROOTS", (*server._ALLOWED_ROOTS, tmp_path.resolve()))
+        monkeypatch.setenv("PATH", str(tmp_path))
+        monkeypatch.setattr(server, "_models", {
+            name: {"backend": "mflux", "task": "image_gen"} for name in (self.FLUX3, self.KLEIN)})
+        monkeypatch.setattr(server, "load_mcp_prefs", lambda: {
+            "image_gen": [self.FLUX3, self.KLEIN], "image_edit": [self.FLUX3, self.KLEIN]})
+        src = tmp_path / "in.png"
+        _png(src)
+        results = [asyncio.run(server.local_image(prompt="a fox", expand_prompt=False)),
+                   asyncio.run(server.local_image_edit(image_path=str(src), prompt="red",
+                                                       expand_prompt=False))]
+        for result, binary in zip(results, ("mflux-generate-flux3", "mflux-generate-flux3-edit")):
+            assert f"{binary} is not installed" in result, result
+            assert f"mflux=={server.MFLUX_VERSION}" in result, result
+
+    def test_a_named_model_without_its_binary_fails_before_upsampling(self, tmp_path, monkeypatch):
+        """An explicit model skips the pickers' binary gate; it ran the 18GB
+        upsampler and only then failed on the missing mflux tool."""
+        monkeypatch.setattr(server, "_ALLOWED_ROOTS", (*server._ALLOWED_ROOTS, tmp_path.resolve()))
+        monkeypatch.setenv("PATH", str(tmp_path))
+        src = tmp_path / "in.png"
+        _png(src)
+        upsampled = []
+
+        async def fake_upsampler(*args):
+            upsampled.append(args)
+            return "A detailed caption.", "qwen3.8:27b"
+
+        with patch.object(server, "pick_model", return_value=(self.FLUX3, "mflux")), \
+             patch.object(server, "_upsample_image_prompt", fake_upsampler):
+            results = [asyncio.run(server.local_image(prompt="a fox", model=self.FLUX3)),
+                       asyncio.run(server.local_image_edit(image_path=str(src), prompt="red", model=self.FLUX3))]
+        for result, binary in zip(results, ("mflux-generate-flux3", "mflux-generate-flux3-edit")):
+            assert f"{binary} is not installed" in result, result
+        assert upsampled == []
+
+    def test_a_missing_mflux_binary_says_how_to_install_it(self, tmp_path, monkeypatch):
+        """A machine whose mflux upgrade failed has FLUX 3 weights but no
+        mflux-generate-flux3; a bare errno tells the user nothing."""
+        monkeypatch.setattr(server, "_ALLOWED_ROOTS", (*server._ALLOWED_ROOTS, tmp_path.resolve()))
+        src = tmp_path / "in.png"
+        _png(src)
+        missing = FileNotFoundError(2, "No such file or directory", "mflux-generate-flux3")
+        with patch.object(server, "pick_model", return_value=(self.FLUX3, "mflux")), \
+             patch.object(server.subprocess, "run", side_effect=missing):
+            results = [asyncio.run(server.local_image(prompt="a fox", expand_prompt=False)),
+                       asyncio.run(server.local_image_edit(image_path=str(src), prompt="red",
+                                                           expand_prompt=False))]
+        for result in results:
+            assert result.startswith("Error") and f"mflux=={server.MFLUX_VERSION}" in result, result
+
+    def test_a_failed_edit_names_the_binary_that_failed(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(server, "_ALLOWED_ROOTS", (*server._ALLOWED_ROOTS, tmp_path.resolve()))
+        src = tmp_path / "in.png"
+        _png(src)
+        failed = subprocess.CompletedProcess([], 1, stdout="", stderr="out of memory")
+        with patch.object(server, "pick_model", return_value=(self.KLEIN, "mflux")), \
+             patch.object(server.subprocess, "run", return_value=failed):
+            result = asyncio.run(server.local_image_edit(image_path=str(src), prompt="make it red"))
+        assert result.startswith("Error: mflux-generate-flux2-edit failed")
+
+
+class TestImageCallsRunOneAtATime:
+    """On a 32GB Mac two FLUX 3 runs (9GB each) beside an 18GB upsampler
+    don't fit, and Claude fans out parallel calls."""
+
+    def test_parallel_image_calls_never_overlap(self, tmp_path, monkeypatch):
+        import threading
+        import time as _time
+        monkeypatch.setattr(server, "_ALLOWED_ROOTS", (*server._ALLOWED_ROOTS, tmp_path.resolve()))
+        running, most = [0], [0]
+        guard = threading.Lock()
+
+        def slow_mflux(cmd, **kw):
+            with guard:
+                running[0] += 1
+                most[0] = max(most[0], running[0])
+            _time.sleep(0.2)
+            Path(cmd[cmd.index("--output") + 1]).write_bytes(b"PNG")
+            with guard:
+                running[0] -= 1
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+        src = tmp_path / "in.png"
+        _png(src)
+
+        async def both():
+            return await asyncio.gather(
+                server.local_image(prompt="a fox", output_path=str(tmp_path / "a.png"), expand_prompt=False),
+                server.local_image_edit(image_path=str(src), prompt="red",
+                                        output_path=str(tmp_path / "b.png"), expand_prompt=False),
+                server.local_image(prompt="a cat", output_path=str(tmp_path / "c.png"), expand_prompt=False))
+
+        with patch.object(server, "pick_model", return_value=("black-forest-labs/flux-3-image-klein", "mflux")), \
+             patch.object(server.subprocess, "run", slow_mflux):
+            results = asyncio.run(both())
+        assert all(not r.startswith("Error") for r in results), results
+        assert most[0] == 1
+
+
+class TestImagePromptUpsampling:
+    """FLUX 3 Klein was trained on long captions; its card says to always
+    expand the request with a prompt upsampler first."""
+
+    FLUX3 = "black-forest-labs/flux-3-image-klein"
+    KLEIN = "black-forest-labs/FLUX.2-klein-4B"
+    VISION = "qwen3.8:27b"
+
+    def _run(self, tool, model, tmp_path, monkeypatch, caption="A detailed caption.", **kwargs):
+        monkeypatch.setattr(server, "_ALLOWED_ROOTS", (*server._ALLOWED_ROOTS, tmp_path.resolve()))
+        posted, commands = [], []
+
+        class FakeUpsampler:
+            def __init__(self, *args, **kw):
+                pass
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *exc):
+                return False
+
+            async def post(self, url, json):
+                posted.append((url, json))
+                return MagicMock(status_code=200, json=lambda: {"message": {"content": caption}})
+
+        def fake_mflux(cmd, **kw):
+            commands.append(cmd)
+            Path(cmd[cmd.index("--output") + 1]).write_bytes(b"PNG")
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+        def fake_pick(task, override=None):
+            return (self.VISION, "ollama") if task == "vision" else (model, "mflux")
+
+        out = tmp_path / "out.png"
+        with patch.object(server, "pick_model", side_effect=fake_pick), \
+             patch.object(server.subprocess, "run", fake_mflux), \
+             patch.object(server.httpx, "AsyncClient", FakeUpsampler):
+            if tool == "edit":
+                src = tmp_path / "in.png"
+                _png(src)
+                result = asyncio.run(server.local_image_edit(
+                    image_path=str(src), prompt="make it blue", output_path=str(out), **kwargs))
+            else:
+                result = asyncio.run(server.local_image(
+                    prompt="a fox", output_path=str(out), **kwargs))
+        sent_prompts = [cmd[cmd.index("--prompt") + 1] for cmd in commands]
+        return result, posted, sent_prompts
+
+    def test_flux3_generates_from_the_upsamplers_caption(self, tmp_path, monkeypatch):
+        result, posted, sent = self._run("gen", self.FLUX3, tmp_path, monkeypatch)
+        assert sent == ["A detailed caption."]
+        url, body = posted[0]
+        assert url.endswith("/api/chat") and body["model"] == self.VISION
+        assert "A detailed caption." in result
+
+    def test_flux3_edit_upsampler_sees_the_source_image(self, tmp_path, monkeypatch):
+        import base64
+        result, posted, sent = self._run("edit", self.FLUX3, tmp_path, monkeypatch)
+        assert sent == ["A detailed caption."]
+        source = (tmp_path / "in.png").read_bytes()
+        assert posted[0][1]["messages"][1]["images"] == [base64.b64encode(source).decode()]
+
+    def test_ming_generates_from_the_rewriters_json(self, tmp_path, monkeypatch):
+        caption = {"canvas_settings": {"aspect_ratio": "1:1", "ambient_lighting": "dawn",
+                                       "image_style": "photograph"}, "layers": []}
+        _, posted, sent = self._run("gen", "inclusionAI/Ming-Image-0.2-Design", tmp_path,
+                                    monkeypatch, caption=json.dumps(caption))
+        assert json.loads(sent[0]) == caption
+        assert posted[0][1]["format"] == "json"
+
+    def test_expand_prompt_false_sends_the_prompt_as_written(self, tmp_path, monkeypatch):
+        _, posted, sent = self._run("gen", self.FLUX3, tmp_path, monkeypatch, expand_prompt=False)
+        assert sent == ["a fox"] and posted == []
+
+    def test_models_without_an_upsampler_get_the_prompt_as_written(self, tmp_path, monkeypatch):
+        _, posted, sent = self._run("gen", self.KLEIN, tmp_path, monkeypatch)
+        assert sent == ["a fox"] and posted == []
+
+    def test_failed_upsampling_is_an_error_and_generates_nothing(self, tmp_path, monkeypatch):
+        """Falling back to the bare prompt would quietly underuse the model."""
+        for tool in ("gen", "edit"):
+            result, _, sent = self._run(tool, self.FLUX3, tmp_path, monkeypatch, caption="  ")
+            assert result.startswith("Error") and "expand_prompt=False" in result
+            assert sent == []
+
+
+class TestTranscribeRouting:
+    """Cohere Transcribe only serves calls that name a language it knows;
+    audio in any other language comes back as text in the wrong script, so
+    everything else must reach Whisper, which detects the language itself."""
+
+    COHERE = "mlx-community/cohere-transcribe-2.0-8bit"
+    MODELS = {
+        COHERE: {"backend": "mlx-audio", "task": "transcription", "total_params_b": 2,
+                 "active_params_b": 2, "context": 0, "vision": False},
+        "whisper-v3-turbo": {"backend": "mlx", "task": "transcription", "total_params_b": 0.8,
+                             "active_params_b": 0.8, "context": 0, "vision": False},
+    }
+
+    def _transcribe(self, tmp_path, monkeypatch, **kwargs):
+        monkeypatch.setattr(server, "_ALLOWED_ROOTS", (*server._ALLOWED_ROOTS, tmp_path.resolve()))
+        audio = tmp_path / "clip.wav"
+        audio.write_bytes(b"RIFF")
+        sent_to_whisper = []
+
+        class FakeWhisperServer:
+            def __init__(self, *args, **kw):
+                pass
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *exc):
+                return False
+
+            async def post(self, url, files, data):
+                sent_to_whisper.append(data)
+                return MagicMock(status_code=200, json=lambda: {"text": "whisper heard it"})
+
+        with patch.object(server, "_models", self.MODELS), \
+             patch.object(server, "load_mcp_prefs",
+                          return_value={"transcription": [self.COHERE, "whisper-v3-turbo"]}), \
+             patch.object(server, "transcribe_in_process",
+                          side_effect=lambda **kw: f"cohere heard it in {kw['language']}"), \
+             patch.object(server.httpx, "AsyncClient", FakeWhisperServer):
+            result = asyncio.run(server.local_transcribe(audio_path=str(audio), **kwargs))
+        return result, sent_to_whisper
+
+    def test_a_named_language_cohere_knows_goes_to_cohere(self, tmp_path, monkeypatch):
+        result, _ = self._transcribe(tmp_path, monkeypatch, language="pt-BR")
+        assert "cohere heard it in pt" in result
+
+    def test_no_language_goes_to_whisper(self, tmp_path, monkeypatch):
+        result, sent = self._transcribe(tmp_path, monkeypatch)
+        assert "whisper heard it" in result
+        assert "language" not in sent[0]
+
+    def test_a_language_cohere_doesnt_know_goes_to_whisper(self, tmp_path, monkeypatch):
+        result, sent = self._transcribe(tmp_path, monkeypatch, language="hi")
+        assert "whisper heard it" in result
+        assert sent[0]["language"] == "hi"
+
+    def test_asking_cohere_for_a_language_it_doesnt_know_is_an_error(self, tmp_path, monkeypatch):
+        result, sent = self._transcribe(tmp_path, monkeypatch, language="hi", model=self.COHERE)
+        assert result.startswith("Error")
+        assert "hi" in result and "en" in result
+        assert sent == []
+
+
 class TestComputerUseScreenshotRequired:
     """local_computer_use must NOT auto-capture the screen. Auto-capture
     on the tailnet means one stolen token = silent screen harvesting."""
@@ -1141,6 +1978,8 @@ class _FakeBackends:
         self.show_fails = set()
         self.show_status = {}  # name -> HTTP status for /api/show
         self.show_calls = []
+        self.size_labels = {}  # name -> /api/tags parameter_size (default "8B")
+        self.parameter_counts = {}  # name -> /api/show general.parameter_count
 
     def client_class(self):
         backends = self
@@ -1169,7 +2008,7 @@ class _FakeBackends:
                 if url == f"{server.OLLAMA_URL}/api/tags":
                     return _Resp({"models": [
                         {"name": name, "digest": digest,
-                         "details": {"parameter_size": "8B"}}
+                         "details": {"parameter_size": backends.size_labels.get(name, "8B")}}
                         for name, digest in backends.ollama_tags]})
                 if url.startswith(server.DS4_URL) and backends.ds4_up:
                     return _Resp({"data": [{"id": "glm-5.2"}]})
@@ -1182,8 +2021,10 @@ class _FakeBackends:
                 status = backends.show_status.get(json["name"], 200)
                 if status != 200:
                     return _Resp({"error": "model not found"}, status)
-                return _Resp({"model_info": {"llama.context_length": 8192},
-                              "details": {"family": "llama"}})
+                model_info = {"llama.context_length": 8192}
+                if json["name"] in backends.parameter_counts:
+                    model_info["general.parameter_count"] = backends.parameter_counts[json["name"]]
+                return _Resp({"model_info": model_info, "details": {"family": "llama"}})
 
         return _Client
 
@@ -1263,6 +2104,16 @@ class TestModelRefresh:
 
         asyncio.run(run_until_refreshed())
         assert server._resolve_model("glm-5.2") == ("glm-5.2", "ds4")
+
+    def test_tag_without_a_size_label_uses_the_exact_count(self, fake_backends):
+        """/api/tags leaves parameter_size empty for Ollama's safetensors
+        (MLX-engine) tags, so qwen3.8:27b-mlx, the code pick, was listed as
+        0B and ranked last among fallbacks."""
+        fake_backends.ollama_tags = [("qwen3.8:27b-mlx", "sha-a")]
+        fake_backends.size_labels = {"qwen3.8:27b-mlx": ""}
+        fake_backends.parameter_counts = {"qwen3.8:27b-mlx": 27_781_081_984}
+        models = asyncio.run(server.discover_models())
+        assert models["qwen3.8:27b-mlx"]["total_params_b"] == 28
 
     def test_unchanged_ollama_tags_are_not_shown_again(self, fake_backends):
         """Ollama logs every /api/show. Re-showing every installed tag on

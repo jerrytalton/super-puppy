@@ -1,6 +1,6 @@
 # /// script
 # requires-python = ">=3.12"
-# dependencies = ["flask==3.1.3", "pyyaml==6.0.3", "requests==2.33.1", "mlx-audio[tts] @ git+https://github.com/Blaizzy/mlx-audio.git"]
+# dependencies = ["flask==3.1.3", "pyyaml==6.0.3", "requests==2.33.1", "pillow==13.0.0", "mlx-audio[tts]==0.6.10", "mistral-common[audio]==1.13.1", "transformers==5.27.0"]
 # ///
 """
 Model Profile Server for Super Puppy.
@@ -20,6 +20,7 @@ import re
 import shlex
 import signal
 import subprocess
+import tempfile
 import sys
 import threading
 import time
@@ -35,6 +36,11 @@ from flask import (Flask, Response, after_this_request, jsonify, request,
 
 from lib import activity
 from lib import audit
+from lib.chat_replies import ds4_answer, marked_if_cut_off, mlx_answer, mlx_model_thinks_by_default, ollama_answer
+from lib.image_prompts import needs_prompt_upsampling, upsampled_prompt, upsampler_request
+from lib.media_jobs import one_media_job_at_a_time
+from lib.stt import transcribe_in_process
+from lib.tts import synthesize_speech
 from lib.hf_scanner import (
     check_wan_snapshot_ready,
     hf_newest_snapshot as _hf_newest_snapshot,
@@ -43,6 +49,7 @@ from lib.hf_scanner import (
 )
 from lib.models import (
     ALWAYS_EXCLUDE,
+    COHERE_TRANSCRIBE_LANGUAGES,
     DEFAULT_PROFILES,
     DOWNLOAD_ON_DEMAND_TASKS,
     DS4_ACTIVE_PARAMS_B,
@@ -55,7 +62,9 @@ from lib.models import (
     LAYA_CONTEXT,
     laya_params_b,
     LLM_BACKENDS,
+    MFLUX_VERSION,
     ollama_sampling,
+    ollama_total_params_b,
     MCP_PREFS_FILE,
     MLX_SERVER_CONFIG,
     local_model_dir_complete,
@@ -68,20 +77,31 @@ from lib.models import (
     THINK_CAPABLE_TASKS,
     WARM_BUDGET_FRACTION,
     active_params_b,
+    cohere_language,
     ds4_installed,
     ds4_live_context,
-    image_backend_eligible as _image_backend_eligible,
+    hf_model_backend,
+    image_candidate_eligible,
+    mflux_binary,
+    mflux_installed,
+    uninstalled_mflux_binary,
+    is_cohere_transcribe,
     merge_profile_picks as _merge_profile_picks,
     mflux_edit_command as _mflux_edit_command,
+    write_edit_source,
     migrate_profiles,
     mflux_command,
-    mflux_is_turbo,
     model_has_vision as _model_has_vision,
     model_matches_filter as _model_matches_filter,
     pick_model_from_prefs as _pick_model_from_prefs,
     validate_network_conf,
     warm_model_names,
     warm_task_keys,
+    transcription_model_handles,
+    thinking_default,
+    tts_model_for_reference_clip,
+    tts_needs_reference_voice,
+    tts_reference_voice,
 )
 
 logging.basicConfig(
@@ -901,20 +921,33 @@ def compute_active_params(model_name, total_b, mi, family):
     )
 
 
-_model_cache = {"data": None, "ts": 0}
 _MODEL_CACHE_TTL = 60  # seconds
+# This server starts before ds4 (~70s to load) and laya (~24s): a list
+# built in that window, kept a full minute, showed their models as gone.
+_MODEL_CACHE_TTL_WHILE_BACKENDS_START = 5
+_model_cache = {"data": None, "ts": 0, "ttl": _MODEL_CACHE_TTL}
+
+
+def _local_backend_still_starting(models) -> bool:
+    if _is_remote_ollama():
+        return False
+    backends = {info["backend"] for info in models.values()}
+    return (ds4_installed() and "ds4" not in backends) or "laya" not in backends
 
 
 def get_all_models(force_refresh: bool = False):
-    """Aggregate all Ollama + MLX models with metadata. Cached for 60s."""
+    """Aggregate all Ollama + MLX models with metadata. Cached for 60s, or
+    5s while ds4 or laya hasn't come up yet."""
     now = time.time()
     if (not force_refresh
             and _model_cache["data"] is not None
-            and now - _model_cache["ts"] < _MODEL_CACHE_TTL):
+            and now - _model_cache["ts"] < _model_cache["ttl"]):
         return _model_cache["data"]
     models = _fetch_all_models()
     _model_cache["data"] = models
     _model_cache["ts"] = now
+    _model_cache["ttl"] = (_MODEL_CACHE_TTL_WHILE_BACKENDS_START
+                           if _local_backend_still_starting(models) else _MODEL_CACHE_TTL)
     return models
 
 
@@ -1013,15 +1046,6 @@ def _fetch_remote_models():
         return None
 
 
-def _parse_ollama_param_size(parameter_size):
-    try:
-        if parameter_size.upper().endswith("M"):
-            return float(parameter_size[:-1]) / 1000
-        return float(parameter_size.rstrip("B"))
-    except (ValueError, AttributeError):
-        return 0.0
-
-
 def _fetch_ollama_models():
     """Enumerate Ollama models via /api/tags and /api/show, then overlay
     per-model loaded state (VRAM, expires_at) from /api/ps."""
@@ -1031,10 +1055,10 @@ def _fetch_ollama_models():
         name = m["name"]
         details = m.get("details", {})
         disk_bytes = m.get("size", 0)
-        total_b = _parse_ollama_param_size(details.get("parameter_size", "0"))
 
         show = ollama_post("/api/show", {"name": name}, timeout=5) or {}
         mi = show.get("model_info", {})
+        total_b = ollama_total_params_b(mi, details.get("parameter_size"))
         family = show.get("details", {}).get("family", details.get("family", ""))
         ctx = 0
         for k, v in mi.items():
@@ -1045,8 +1069,6 @@ def _fetch_ollama_models():
             name, ollama_model_info=mi,
             ollama_projector_info=show.get("projector_info"))
 
-        if not total_b and disk_bytes:
-            total_b = disk_bytes / 2e9  # ~0.5 bytes per param at 4-bit
         active_b = compute_active_params(name, total_b, mi, family) if total_b else 0
 
         models[name] = {
@@ -1307,7 +1329,7 @@ def _fetch_hf_cache_models(existing):
             quant_str = hf_model["dtypes"][0].lower()
         models[name] = {
             "name": name,
-            "backend": _HF_TASK_BACKENDS[hf_model["task"]],
+            "backend": hf_model_backend(hf_model["task"], hf_model["model_type"]),
             "disk_bytes": hf_model["disk_bytes"],
             "vram_bytes": hf_model["vram_bytes"],
             "total_params_b": hf_model["total_params_b"],
@@ -1630,13 +1652,13 @@ def api_tasks():
     all_tasks = {}
     for key, label in STANDARD_TASKS.items():
         all_tasks[key] = {"label": label, "defaults": prefs.get(key, []),
-                          "thinking": thinking.get(key, True),
+                          "thinking": thinking.get(key, thinking_default(key)),
                           "think_capable": key in THINK_CAPABLE_TASKS,
                           "download_on_demand": key in DOWNLOAD_ON_DEMAND_TASKS}
     for key, spec in SPECIAL_TASKS.items():
         all_tasks[key] = {"label": spec["label"], "defaults": prefs.get(key, []),
                           "prefixes": spec["prefixes"],
-                          "thinking": thinking.get(key, False),
+                          "thinking": thinking.get(key, thinking_default(key)),
                           "think_capable": key in THINK_CAPABLE_TASKS,
                           "download_on_demand": key in DOWNLOAD_ON_DEMAND_TASKS}
     return jsonify(all_tasks)
@@ -1673,16 +1695,18 @@ def api_profiles_save():
     name = body.get("name", "")
     if not name:
         return jsonify({"error": "name required"}), 400
+    # Keep what the editor doesn't show (a preset's fallbacks and warm set):
+    # the pickers and the auto-downloader depend on them.
     profile = {
+        **data["profiles"].get(name, {}),
         "label": body.get("label", name),
         "description": body.get("description", ""),
         "keep_loaded": body.get("keep_loaded", []),
         "tasks": body.get("tasks", {}),
     }
-    if "thinking" in body:
-        profile["thinking"] = body["thinking"]
-    if "max_ram_gb" in body:
-        profile["max_ram_gb"] = body["max_ram_gb"]
+    for key in ("thinking", "max_ram_gb", "fallbacks", "warm"):
+        if key in body:
+            profile[key] = body[key]
     data["profiles"][name] = profile
     save_profiles(data)
     return jsonify({"ok": True})
@@ -1730,6 +1754,10 @@ def _check_missing_models(prefs):
             # ds4-served models are pre-provisioned by install.sh, not
             # pullable — prompting would dead-end in `ollama pull glm-5.2`.
             if c == DS4_MODEL_NAME:
+                continue
+            # A server still loading a repo (laya at startup) doesn't list
+            # it yet; offering to download what's on disk changes nothing.
+            if "/" in c and _hf_model_downloaded(c):
                 continue
             if not _model_exists(c) and c not in seen:
                 seen.add(c)
@@ -2210,7 +2238,7 @@ def _track_playground(tool, model, backend):
         )
 
 
-def _pick_model_for_task(task):
+def _pick_model_for_task(task, language=None):
     """Resolve preferred model for a task. Returns (model_name, backend, warning).
 
     Wraps the shared `pick_model_from_prefs` with the profile-server-
@@ -2230,7 +2258,9 @@ def _pick_model_for_task(task):
     if task == "vision":
         is_eligible = lambda name, _b: models.get(name, {}).get("has_vision", False)
     elif task in ("image_gen", "image_edit"):
-        is_eligible = _image_backend_eligible
+        is_eligible = image_candidate_eligible(task)
+    elif task == "transcription":
+        is_eligible = lambda name, _b: transcription_model_handles(name, language)
     result = _pick_model_from_prefs(
         task, models, prefs,
         allow_hf_on_demand=True,
@@ -2256,8 +2286,8 @@ def _chat_url(backend):
 
 
 _MISSING_TOOL_HELP = {
-    "mflux-generate": "mflux is not installed. Install with: uv tool install --python 3.12 mflux",
-    "mflux-generate-kontext": "mflux is not installed. Install with: uv tool install --python 3.12 mflux",
+    "mflux-generate": f"mflux {MFLUX_VERSION} is not installed (or an older mflux lacks this model's tool). Install with: uv tool install --python 3.12 mflux=={MFLUX_VERSION}",
+    "mflux-generate-kontext": f"mflux {MFLUX_VERSION} is not installed. Install with: uv tool install --python 3.12 mflux=={MFLUX_VERSION}",
     "ffmpeg": "ffmpeg is not installed. Install with: brew install ffmpeg",
 }
 
@@ -2348,9 +2378,7 @@ def _chat(model, backend, messages, timeout=600, tool="chat", image_b64=None, th
                 resp.raise_for_status()
                 # strict=False: ds4 emits unescaped control chars in long
                 # reasoning_content; resp.json() intermittently raises.
-                msg = json.loads(resp.text,
-                                 strict=False)["choices"][0]["message"]
-                return msg.get("content") or msg.get("reasoning_content") or ""
+                return ds4_answer(model, json.loads(resp.text, strict=False), None, think)
             elif backend == "mlx":
                 body = {"model": model, "messages": messages, "stream": False}
                 if not think:
@@ -2358,7 +2386,7 @@ def _chat(model, backend, messages, timeout=600, tool="chat", image_b64=None, th
                 resp = requests.post(f"{MLX_URL}/v1/chat/completions",
                                      json=body, timeout=timeout)
                 resp.raise_for_status()
-                return resp.json()["choices"][0]["message"]["content"]
+                return mlx_answer(model, resp.json(), None, think)
             else:
                 body = {"model": model, "messages": messages, "stream": False,
                         "keep_alive": keep_alive_for(model)}
@@ -2370,9 +2398,23 @@ def _chat(model, backend, messages, timeout=600, tool="chat", image_b64=None, th
                 resp = requests.post(f"{OLLAMA_URL}/api/chat", json=body,
                                      timeout=timeout)
                 resp.raise_for_status()
-                return resp.json()["message"]["content"]
+                return ollama_answer(model, resp.json(), None)
         except requests.RequestException as e:
             raise RuntimeError(f"Chat ({model} via {backend}): {_requests_error_detail(e)}") from e
+
+
+def _rest_of_streamed_answer(streamed, judged):
+    """The part of the judged answer (lib/chat_replies.py) the stream hasn't
+    sent: all of it when nothing streamed as answer (a Qwen reply on MLX
+    that never closed its thinking is its answer, as in _chat), otherwise
+    the cut-off marker, if any."""
+    marker = marked_if_cut_off("", None, True)
+    if not streamed.strip():
+        rest = judged
+    else:
+        rest = marker if judged.endswith(marker) else ""
+    if rest:
+        yield f"data: {json.dumps({'token': rest})}\n\n"
 
 
 def _chat_stream(model, backend, messages, think=True, tool="chat"):
@@ -2381,7 +2423,8 @@ def _chat_stream(model, backend, messages, think=True, tool="chat"):
     The whole body runs inside _track_playground, like every other
     Playground call, so the stream shows on /api/gpu while it runs and is
     logged to the activity DB when it ends: ok, error (a backend failure
-    mid-stream), or cancelled (the browser stopped it).
+    mid-stream, or a reply with no answer), or cancelled (the browser
+    stopped it). Reasoning streams as `thinking` events, never as tokens.
     """
     with _track_playground(tool, model, backend):
         if backend == "ds4":
@@ -2403,6 +2446,7 @@ def _chat_stream(model, backend, messages, think=True, tool="chat"):
                                      json=body, stream=True, timeout=600)
                 resp.raise_for_status()
                 yield f"data: {json.dumps({'model': model})}\n\n"
+                content, reasoning, finish_reason = "", "", None
                 for line in resp.iter_lines():
                     if not line:
                         continue
@@ -2413,25 +2457,42 @@ def _chat_stream(model, backend, messages, think=True, tool="chat"):
                         break
                     try:
                         chunk = json.loads(text, strict=False)
-                        delta = chunk.get("choices", [{}])[0].get("delta", {})
-                        token = delta.get("content") or delta.get("reasoning_content") or ""
-                        if token:
-                            yield f"data: {json.dumps({'token': token})}\n\n"
-                    except (json.JSONDecodeError, IndexError, KeyError):
-                        pass
+                    except json.JSONDecodeError:
+                        continue
+                    choice = (chunk.get("choices") or [{}])[0]
+                    delta = choice.get("delta") or {}
+                    finish_reason = choice.get("finish_reason") or finish_reason
+                    if delta.get("reasoning_content"):
+                        reasoning += delta["reasoning_content"]
+                        yield f"data: {json.dumps({'thinking': True})}\n\n"
+                    if delta.get("content"):
+                        content += delta["content"]
+                        yield f"data: {json.dumps({'token': delta['content']})}\n\n"
             except requests.RequestException as e:
                 raise RuntimeError(
                     f"Stream ({model} via {backend}): "
                     f"{_requests_error_detail(e)}") from e
+            reply = {"choices": [{"message": {"content": content, "reasoning_content": reasoning},
+                                  "finish_reason": finish_reason}]}
+            yield from _rest_of_streamed_answer(content, ds4_answer(model, reply, None, think))
         elif backend == "mlx":
             body = {"model": model, "messages": messages, "stream": True}
             if not think:
                 body["chat_template_kwargs"] = {"enable_thinking": False}
+
+            def answer_in(content):
+                # Qwen's reasoning streams first, closed by </think> (see mlx_answer).
+                if not (think and mlx_model_thinks_by_default(model)):
+                    return content
+                _reasoning, closed, after = content.partition("</think>")
+                return after.lstrip() if closed else ""
+
             try:
                 resp = requests.post(f"{MLX_URL}/v1/chat/completions",
                                      json=body, stream=True, timeout=300)
                 resp.raise_for_status()
                 yield f"data: {json.dumps({'model': model})}\n\n"
+                content, streamed, finish_reason = "", "", None
                 for line in resp.iter_lines():
                     if not line:
                         continue
@@ -2442,16 +2503,26 @@ def _chat_stream(model, backend, messages, think=True, tool="chat"):
                         break
                     try:
                         chunk = json.loads(text)
-                        delta = chunk.get("choices", [{}])[0].get("delta", {})
-                        token = delta.get("content", "")
-                        if token:
-                            yield f"data: {json.dumps({'token': token})}\n\n"
-                    except (json.JSONDecodeError, IndexError, KeyError):
-                        pass
+                    except json.JSONDecodeError:
+                        continue
+                    choice = (chunk.get("choices") or [{}])[0]
+                    finish_reason = choice.get("finish_reason") or finish_reason
+                    token = (choice.get("delta") or {}).get("content") or ""
+                    if not token:
+                        continue
+                    content += token
+                    answer_so_far = answer_in(content)
+                    if len(answer_so_far) > len(streamed):
+                        yield f"data: {json.dumps({'token': answer_so_far[len(streamed):]})}\n\n"
+                        streamed = answer_so_far
+                    else:
+                        yield f"data: {json.dumps({'thinking': True})}\n\n"
             except requests.RequestException as e:
                 raise RuntimeError(
                     f"Stream ({model} via {backend}): "
                     f"{_requests_error_detail(e)}") from e
+            reply = {"choices": [{"message": {"content": content}, "finish_reason": finish_reason}]}
+            yield from _rest_of_streamed_answer(streamed, mlx_answer(model, reply, None, think))
         else:
             body = {"model": model, "messages": messages, "stream": True,
                     "keep_alive": keep_alive_for(model)}
@@ -2465,6 +2536,7 @@ def _chat_stream(model, backend, messages, think=True, tool="chat"):
                                      stream=True, timeout=300)
                 resp.raise_for_status()
                 yield f"data: {json.dumps({'model': model})}\n\n"
+                content, done_reason = "", None
                 for line in resp.iter_lines():
                     if not line:
                         continue
@@ -2476,8 +2548,10 @@ def _chat_stream(model, backend, messages, think=True, tool="chat"):
                         if thinking:
                             yield f"data: {json.dumps({'thinking': True})}\n\n"
                         if token:
+                            content += token
                             yield f"data: {json.dumps({'token': token})}\n\n"
                         if chunk.get("done"):
+                            done_reason = chunk.get("done_reason")
                             break
                     except json.JSONDecodeError:
                         pass
@@ -2485,6 +2559,8 @@ def _chat_stream(model, backend, messages, think=True, tool="chat"):
                 raise RuntimeError(
                     f"Stream ({model} via {backend}): "
                     f"{_requests_error_detail(e)}") from e
+            reply = {"message": {"content": content}, "done_reason": done_reason}
+            yield from _rest_of_streamed_answer(content, ollama_answer(model, reply, None))
         yield "data: {\"done\": true}\n\n"
 
 
@@ -2707,19 +2783,45 @@ def _handle_test_computer_use(body, pick):
     return jsonify({"result": result, "model": model})
 
 
+def _upsample_image_prompt(image_model, prompt, image_b64=None):
+    """`prompt` expanded by the vision model into the caption `image_model`
+    was trained on. Picked here rather than through the playground's pick(),
+    whose model override names the image model, never its upsampler."""
+    upsampler, backend, _ = _pick_model_for_task("vision")
+    if not upsampler:
+        raise ValueError("no vision model is available to expand the prompt")
+    request = upsampler_request(image_model, prompt, backend, upsampler, image_b64)
+    base_url = OLLAMA_URL if backend == "ollama" else MLX_URL
+    resp = requests.post(f"{base_url}{request.path}", json=request.body, timeout=300)
+    resp.raise_for_status()
+    return upsampled_prompt(image_model, backend, resp.json())
+
+
 def _handle_test_image_edit(body, pick):
     model, backend = pick("image_edit")
     image_path = body.get("image_path", "")
     if not _is_safe_test_path(image_path):
         return jsonify({"error": _PLAYGROUND_PATH_ERROR}), 403
-    prompt = body.get("prompt", "")
+    with tempfile.TemporaryDirectory() as scratch:
+        try:
+            source = write_edit_source(image_path, scratch)
+        except OSError as e:
+            return jsonify({"error": f"image_edit: can't read {image_path} as an image: {e}"})
+        return _edit_image(model, backend, source, body.get("prompt", ""))
+
+
+def _edit_image(model, backend, source, prompt):
+    if needs_prompt_upsampling(model):
+        try:
+            prompt = _upsample_image_prompt(model, prompt, _read_image_b64(source))
+        except (ValueError, requests.RequestException) as e:
+            return jsonify({"error": _friendly_error(e, "image_edit: expanding the request")})
     out_path = f"/tmp/playground_edit_{int(time.time())}.png"
     edit = _mflux_edit_command(model)
     cmd = [edit.binary, *edit.extra_args,
-           edit.image_flag, image_path,
+           edit.image_flag, source,
            "--prompt", prompt,
-           "--output", out_path,
-           "--steps", "8"]
+           "--output", out_path]
     if edit.supports_strength:
         cmd += ["--image-strength", "0.75"]
     with _track_playground("image_edit", model, backend):
@@ -2744,16 +2846,21 @@ def _handle_test_image_gen(body, pick):
     import base64
     model, backend = pick("image_gen")
     out = f"/tmp/test_image_{int(time.time())}.png"
+    prompt = body["prompt"]
+    if needs_prompt_upsampling(model):
+        try:
+            prompt = _upsample_image_prompt(model, prompt)
+        except (ValueError, requests.RequestException) as e:
+            return jsonify({"error": _friendly_error(e, "image_gen: expanding the prompt")})
 
     if backend == "mflux":
         with _track_playground("image_gen", model, backend):
             binary, extra_args = mflux_command(model)
-            steps = "4" if mflux_is_turbo(model) else "20"
             try:
                 result = subprocess.run(
                     [binary, *extra_args,
-                     "--prompt", body["prompt"],
-                     "--output", out, "--steps", steps],
+                     "--prompt", prompt,
+                     "--output", out],
                     capture_output=True, text=True, timeout=600,
                     env=_subprocess_env(),
                 )
@@ -2768,7 +2875,7 @@ def _handle_test_image_gen(body, pick):
     with _track_playground("image_gen", model, backend):
         try:
             resp = requests.post(f"{OLLAMA_URL}/api/generate", json={
-                "model": model, "prompt": body["prompt"], "stream": False,
+                "model": model, "prompt": prompt, "stream": False,
                 "keep_alive": keep_alive_for(model),
             }, timeout=300)
             resp.raise_for_status()
@@ -2861,12 +2968,22 @@ def _handle_test_video(body, pick):
 
 
 def _handle_test_transcribe(body, pick):
-    model, backend = pick("transcription")
+    language = body.get("language") or None
+    model, backend = pick("transcription", language)
     if not model:
         model = "whisper-v3"
     if not _is_safe_test_path(body["audio_path"]):
         return jsonify({"error": _PLAYGROUND_PATH_ERROR}), 403
     audio_path = Path(body["audio_path"])
+    if is_cohere_transcribe(model):
+        code = cohere_language(language)
+        if code is None:
+            return jsonify({"error": f"transcribe: {model} only transcribes "
+                                     f"{', '.join(sorted(COHERE_TRANSCRIBE_LANGUAGES))}; "
+                                     f"got {language!r}"})
+        with _track_playground("transcribe", model, "mlx-audio"):
+            text = transcribe_in_process(model=model, audio_path=str(audio_path), language=code)
+        return jsonify({"result": text, "model": model})
     suffix = audio_path.suffix.lstrip(".")
 
     if suffix == "webm":
@@ -2887,7 +3004,8 @@ def _handle_test_transcribe(body, pick):
     with _track_playground("transcribe", model, backend):
         resp = requests.post(f"{url}/v1/audio/transcriptions",
                              files={"file": (audio_path.name, audio_path.read_bytes(), ct)},
-                             data={"model": model}, timeout=300)
+                             data={"model": model, **({"language": language} if language else {})},
+                             timeout=300)
         resp.raise_for_status()
     return jsonify({"result": resp.json().get("text", resp.text), "model": model})
 
@@ -2898,40 +3016,34 @@ def _handle_test_speak(body, pick):
     # had `model = body.get("model") or model` after pick(), which silently
     # restored a model that pick() had already rejected.
     model, backend = pick("tts")
-    voice = body.get("voice", "casual_male")
+    voice = body.get("voice") or "casual_male"
     lang = body.get("language", "en")
     text = body.get("text", "")
     ref_audio = body.get("ref_audio")
     if ref_audio and not _is_safe_test_path(ref_audio):
         return jsonify({"error": _PLAYGROUND_PATH_ERROR}), 403
-    if ref_audio and not body.get("model"):
-        # ref_audio needs a voice-cloning TTS — Chatterbox is the
-        # operator-blessed default when the caller didn't pick anything.
-        model = "mlx-community/chatterbox-fp16"
+    if ref_audio:
+        try:
+            model = tts_model_for_reference_clip(model, named_by_caller=model == _explicit_model(body, "tts"))
+        except ValueError as e:
+            return jsonify({"error": f"speak: {e}"})
+    ref_text = None
+    if not ref_audio and tts_needs_reference_voice(model):
+        try:
+            ref_audio, ref_text = tts_reference_voice(voice)
+        except ValueError as e:
+            return jsonify({"error": f"speak: {e}"})
     out_path = f"/tmp/playground_tts_{int(time.time())}.wav"
-    out_dir = os.path.dirname(out_path)
-    prefix = Path(out_path).stem
     with _track_playground("speak", model, backend):
         try:
-            from mlx_audio.tts.generate import generate_audio
-            kwargs = dict(
-                text=text, model=model, voice=voice,
-                lang_code=lang, output_path=out_dir,
-                file_prefix=prefix, audio_format="wav",
-                verbose=False, play=False,
-            )
-            if ref_audio:
-                kwargs["ref_audio"] = ref_audio
-            generate_audio(**kwargs)
-            actual = os.path.join(out_dir, f"{prefix}_000.wav")
-            if os.path.exists(actual):
-                os.rename(actual, out_path)
-            return jsonify({
-                "result": f"Audio saved to {out_path}",
-                "audio_path": out_path, "model": model.split("/")[-1],
-            })
+            synthesize_speech(text=text, model=model, voice=voice, language=lang,
+                              output_path=out_path, ref_audio=ref_audio, ref_text=ref_text)
         except Exception as e:
             return jsonify({"error": f"speak: {e}"})
+    return jsonify({
+        "result": f"Audio saved to {out_path}",
+        "audio_path": out_path, "model": model.split("/")[-1],
+    })
 
 
 def _handle_test_translate(body, pick):
@@ -3034,6 +3146,32 @@ _TEST_HANDLERS = {
     "decide": _handle_test_decide,
 }
 
+# One at a time across this and the MCP server (lib/media_jobs.py).
+_MEDIA_JOB_TOOLS = {"image_edit", "image_gen", "video"}
+
+
+def _explicit_model(body, task):
+    """The model the caller named for this task, if any. The Playground UI
+    sends the active profile's pick as `model` on every request; treating
+    that as a choice skipped the fallbacks local_* tools get when no model
+    is named (Chatterbox for a clip on Voxtral, klein when FLUX 3's mflux
+    binary is missing)."""
+    model = body.get("model")
+    profiles = load_profiles()
+    profile_pick = (profiles["profiles"].get(profiles.get("active")) or {}).get("tasks", {}).get(task)
+    return model if model and model != profile_pick else None
+
+
+def _missing_mflux_message(binary):
+    return (f"{binary} is not installed, or this mflux predates it. Install with: "
+            f"uv tool install --python 3.12 mflux=={MFLUX_VERSION}")
+
+
+def _require_mflux_binary(task, model):
+    # Before the upsampler: it loads 18GB, then mflux would fail anyway.
+    if task in ("image_gen", "image_edit") and not mflux_installed(mflux_binary(task, model)):
+        raise ValueError(_missing_mflux_message(mflux_binary(task, model)))
+
 
 @app.route("/api/test", methods=["POST"])
 def api_test():
@@ -3046,13 +3184,14 @@ def api_test():
     if handler is None:
         return jsonify({"error": f"Unknown tool: {tool}"}), 400
 
-    override = body.get("model")
     override_warning = []
 
-    def pick(task):
+    def pick(task, language=None):
+        override = _explicit_model(body, task)
         if override:
             models = get_all_models()
             if override in models:
+                _require_mflux_binary(task, override)
                 return override, models[override]["backend"]
             # Download-on-demand HF backends: accept an HF path only if it's
             # already in the local cache OR appears in some profile's task
@@ -3063,11 +3202,17 @@ def api_test():
             if ("/" in override
                     and task in _HF_TASK_BACKENDS
                     and _hf_model_is_known(override)):
+                _require_mflux_binary(task, override)
                 return override, _HF_TASK_BACKENDS[task]
             override_warning.append(f"Model '{override}' not found in available models — fell back to profile default for '{task}'")
-        model, backend, stale_warning = _pick_model_for_task(task)
+        model, backend, stale_warning = _pick_model_for_task(task, language)
         if stale_warning:
             override_warning.append(stale_warning)
+        if not model and task in ("image_gen", "image_edit"):
+            candidates = ([override] if override else []) + load_default_prefs().get(task, [])
+            binary = uninstalled_mflux_binary(task, candidates)
+            if binary:
+                raise ValueError(_missing_mflux_message(binary))
         if not model:
             raise ValueError(f"No model available for task '{task}' — check that Ollama/MLX are running and models are loaded")
         return model, backend
@@ -3085,6 +3230,9 @@ def api_test():
         return response
 
     try:
+        if tool in _MEDIA_JOB_TOOLS:
+            with one_media_job_at_a_time():
+                return handler(body, pick)
         return handler(body, pick)
     except requests.RequestException as e:
         return jsonify({"error": f"{tool}: {_requests_error_detail(e)}"}), 500

@@ -633,6 +633,8 @@ from lib.models import (
     MLX_SUBFOLDER_REPOS, SP_MODELS_DIR, mlx_subfolder_present,
     profile_mlx_subfolder_models,
     set_network_conf_value,
+    MFLUX_VERSION, mflux_installed_version, hf_download_args, HF_GATED_REPOS,
+    LICENSE_NOTICES_FILE,
 )
 MCP_PREFS_FILE = str(_MCP_PREFS_PATH)
 
@@ -1032,6 +1034,17 @@ OLLAMA_TOO_OLD_MARKER = "requires a newer version of Ollama"
 
 class OllamaTooOldError(Exception):
     """Ollama refused a pull because the model needs a newer Ollama."""
+
+
+# What `hf download` prints when the Hub refuses this Mac's login a repo:
+# a gated repo whose license it hasn't accepted (hf 2: "requires
+# approval"; hf 1: the GatedRepoError traceback), or an expired login (401).
+HF_ACCESS_REFUSED_MARKERS = ("requires approval", "GatedRepoError", "Cannot access gated repo",
+                             "401 Client Error", "403 Client Error")
+
+
+class HfAccessRefusedError(Exception):
+    """The Hub refused a download: license not accepted, or no valid login."""
 
 
 def ollama_version_tuple(version):
@@ -1907,6 +1920,7 @@ class LocalModelsApp(rumps.App):
         # of a stuck pull (full disk) must not re-notify forever.
         self._autopull_start_notified = set()
         self._autopull_fail_notified = set()
+        self._mflux_upgrade_failed_at = None
         self.ollama_version = ""        # what the running server last reported
         # model -> Ollama version it needs ("" when a pull refusal didn't say)
         self._ollama_outdated = {}
@@ -1976,6 +1990,7 @@ class LocalModelsApp(rumps.App):
             self._autopull_thread.start()
 
     def _autopull_worker(self):
+        self._ensure_mflux_version()
         base = f"http://localhost:{self.ollama_port}"
         data = load_profiles()
         profile = (data.get("profiles") or {}).get(data.get("active"))
@@ -2000,14 +2015,19 @@ class LocalModelsApp(rumps.App):
         due = ollama_due + hf_due + mlx_due
         if not due:
             return
-        announce = [m for m in due if m not in self._autopull_start_notified]
+        # Kept on disk: each auto-update restarts the app, and a repo whose
+        # license this Mac's HF login hasn't accepted fails every hour.
+        license_notices = (set(json.loads(LICENSE_NOTICES_FILE.read_text()))
+                           if LICENSE_NOTICES_FILE.exists() else set())
+        announce = [m for m in due if m not in self._autopull_start_notified
+                    and m not in license_notices]
         if announce:
             self._autopull_start_notified.update(announce)
             rumps.notification(
                 "Super Puppy", "Downloading new models",
                 f"This profile's picks changed — pulling {', '.join(announce)} "
                 "in the background (progress in the menu).")
-        pulled, failed = [], []
+        pulled, failed, refused_by_hf = [], [], []
         for name in due:
             if self._autopull_cancel.is_set():
                 # Canceled: cool down the rest of the batch too, so the
@@ -2018,16 +2038,21 @@ class LocalModelsApp(rumps.App):
             self._autopull_current = (name, None if is_hf else 0)
             logging.info("autopull: pulling %s", name)
             refused = False
+            hf_refused = False
             try:
                 if name in MLX_SUBFOLDER_REPOS:
                     ok = self._autopull_mlx_subfolder(name)
                 elif "/" in name:
-                    ok = self._autopull_hf(name)
+                    ok = self._autopull_hf(name, extra_args=hf_download_args(name))
                 else:
                     ok = self._autopull_stream(base, name)
             except OllamaTooOldError:
                 logging.warning("autopull: %s needs a newer Ollama", name)
                 refused = True
+                ok = False
+            except HfAccessRefusedError:
+                logging.warning("autopull: HuggingFace refused %s to this Mac's login", name)
+                hf_refused = True
                 ok = False
             except Exception as e:
                 logging.warning("autopull: %s failed: %s", name, e)
@@ -2047,6 +2072,8 @@ class LocalModelsApp(rumps.App):
                         # Down right after refusing: no version to pin the
                         # verdict on, so retry once Ollama is back instead.
                         self._autopull_failed_at.pop(name, None)
+                elif hf_refused:
+                    refused_by_hf.append(name)
                 elif not self._autopull_cancel.is_set():
                     failed.append(name)
             self._autopull_current = None
@@ -2060,13 +2087,24 @@ class LocalModelsApp(rumps.App):
         if pulled:
             rumps.notification("Super Puppy", "Models ready",
                                ", ".join(pulled))
-        new_failures = [m for m in failed
-                        if m not in self._autopull_fail_notified]
-        if new_failures:
-            self._autopull_fail_notified.update(new_failures)
+        unlicensed = [m for m in refused_by_hf if m not in license_notices]
+        licensed = license_notices.intersection(pulled)
+        if unlicensed or licensed:
+            LICENSE_NOTICES_FILE.write_text(json.dumps(
+                sorted((license_notices | set(unlicensed)) - licensed)))
+        for repo in unlicensed:
+            fallback = " Until then its fallback model is used." if repo in HF_GATED_REPOS else ""
+            rumps.notification(
+                "Super Puppy", "Accept a model license",
+                f"{repo} is gated: log this Mac in to HuggingFace (hf auth "
+                f"login) and accept its license at https://huggingface.co/{repo}."
+                f"{fallback} This notice won't repeat.")
+        other_failures = [m for m in failed if m not in self._autopull_fail_notified]
+        self._autopull_fail_notified.update(other_failures)
+        if other_failures:
             rumps.notification(
                 "Super Puppy", "Model download failed",
-                f"{', '.join(new_failures)} — retrying hourly; "
+                f"{', '.join(other_failures)} — retrying hourly; "
                 "see Copy Diagnostics for details.")
 
     def _check_ollama_requirements(self):
@@ -2106,6 +2144,57 @@ class LocalModelsApp(rumps.App):
             self._check_ollama_ownership()
         finally:
             self._maybe_autopull()
+
+    def _ensure_mflux_version(self):
+        """Reinstall an installed mflux that isn't the pinned version.
+
+        Auto-update swaps code but never tools, and the dispatch tables
+        name binaries only the pinned mflux ships (FLUX 3, Ming). The
+        puller's worker runs it first, so it never overlaps itself, honors
+        Auto-Download Models, and a new pick's weights land on an mflux
+        that can run them. A machine without mflux is left alone:
+        install.sh decides that. A failure waits AUTOPULL_RETRY_S."""
+        failed_at = self._mflux_upgrade_failed_at
+        if failed_at is not None and time.time() - failed_at < AUTOPULL_RETRY_S:
+            return
+        try:
+            listing = subprocess.run(["uv", "tool", "list"], capture_output=True,
+                                     text=True, timeout=30).stdout
+        except (OSError, subprocess.TimeoutExpired) as e:
+            # The downloads queued behind this check still run.
+            logging.warning("mflux version check: uv tool list failed: %s", e)
+            self._mflux_upgrade_failed_at = time.time()
+            return
+        installed = mflux_installed_version(listing)
+        if installed is None or installed == MFLUX_VERSION:
+            return
+        logging.info("mflux %s installed, %s pinned: upgrading",
+                     installed, MFLUX_VERSION)
+        log_path = "/tmp/local-models-mflux-upgrade.log"
+        try:
+            with open(log_path, "ab") as log:
+                returncode = subprocess.run(
+                    ["uv", "tool", "install", "--python", "3.12",
+                     f"mflux=={MFLUX_VERSION}"],
+                    stdout=log, stderr=log, timeout=1800).returncode
+        except subprocess.TimeoutExpired:
+            returncode = "timeout"
+        try:
+            listing = subprocess.run(["uv", "tool", "list"], capture_output=True,
+                                     text=True, timeout=30).stdout
+            now_installed = mflux_installed_version(listing)
+        except (OSError, subprocess.TimeoutExpired) as e:
+            now_installed = f"unknown: uv tool list failed: {e}"
+        if returncode == 0 and now_installed == MFLUX_VERSION:
+            logging.info("mflux upgraded to %s", MFLUX_VERSION)
+            return
+        self._mflux_upgrade_failed_at = time.time()
+        logging.warning("mflux upgrade to %s failed (rc=%s, still %s; see %s)",
+                        MFLUX_VERSION, returncode, now_installed, log_path)
+        rumps.notification(
+            "Super Puppy", "Image tools need an update",
+            f"Couldn't upgrade mflux {installed} to {MFLUX_VERSION}, so newer "
+            f"image models won't run. Details: {log_path}")
 
     def _check_ollama_ownership(self, always=False):
         """With the app installed, warn when another Ollama holds the port:
@@ -2186,6 +2275,7 @@ class LocalModelsApp(rumps.App):
         for env_extra in ({}, {"HF_HUB_DISABLE_XET": "1"}):
             if self._autopull_cancel.is_set():
                 return False
+            this_attempt_starts = os.path.getsize(log_path) if os.path.exists(log_path) else 0
             with open(log_path, "ab") as log:
                 proc = subprocess.Popen(
                     ["hf", "download", repo, *extra_args],
@@ -2207,6 +2297,12 @@ class LocalModelsApp(rumps.App):
                 return verify() if verify else hf_repo_cached(repo)
             logging.warning("autopull: hf download %s rc=%s (see %s)",
                             repo, proc.returncode, log_path)
+            with open(log_path, "rb") as log:
+                log.seek(this_attempt_starts)
+                output = log.read().decode("utf-8", errors="replace")
+            if any(marker in output for marker in HF_ACCESS_REFUSED_MARKERS):
+                # Retrying without xet would only be refused again.
+                raise HfAccessRefusedError(repo)
         return False
 
     def _autopull_stream(self, base_url, name):
@@ -2377,12 +2473,16 @@ class LocalModelsApp(rumps.App):
         remote access is enabled — so a fresh install with remote access off
         would otherwise never have the file, and the installer's model-pull
         step would resolve zero models.
+
+        Freshly seeded presets name 64gb as active; that's a placeholder, not
+        a choice, so a new Mac gets the profile its RAM fits.
         """
+        fresh_install = not load_profiles().get("profiles")
         seed_profiles_if_missing()
         data = load_profiles()
         active = data.get("active")
         profiles = data.get("profiles", {})
-        if active and active in profiles:
+        if active and active in profiles and not fresh_install:
             self._activate_profile(active)
             return
         best = pick_profile_for_ram(self.ram_gb, profiles)
@@ -2811,17 +2911,7 @@ class LocalModelsApp(rumps.App):
             return
         data["active"] = name
         save_profiles(data)
-        # Sync task→model preferences from the profile
-        profile = profiles[name]
-        tasks = profile.get("tasks", {})
-        prefs = load_mcp_prefs()
-        for task, model in tasks.items():
-            existing = prefs.get(task, [])
-            if isinstance(existing, list):
-                prefs[task] = [model] + [m for m in existing if m != model]
-            else:
-                prefs[task] = [model]
-        save_mcp_prefs(prefs)
+        save_mcp_prefs(merge_profile_picks(load_mcp_prefs(), profiles[name]))
 
     def stop_services(self):
         """Stop local servers."""

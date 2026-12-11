@@ -15,13 +15,16 @@ HF_CACHE = Path.home() / ".cache" / "huggingface" / "hub"
 _MODEL_TYPE_TASKS = {
     "voxtral_tts": "tts",
     "chatterbox": "tts",
+    "fish_drama3": "tts",
     "whisper": "transcription",
+    "cohere_asr_v2": "transcription",
 }
 
 # diffusers _class_name → task mapping (from transformer/config.json)
 _DIFFUSERS_CLASS_TASKS = {
     "FluxTransformer2DModel": "image_gen",
     "Flux2Transformer2DModel": "image_gen",
+    "Flux3Transformer2DModel": "image_gen",
     "WanTransformer3DModel": "video",
     "LTXVideoTransformer3DModel": "video",
 }
@@ -33,6 +36,8 @@ _NAME_TASK_OVERRIDES = {
     "ltx-video": "video",
     "ltx2": "video",
     "wan2": "video",
+    # Its root config is a bailingmm LLM config, shared with Ming's chat models.
+    "Ming-Image": "image_gen",
 }
 
 # Bytes per element for each dtype

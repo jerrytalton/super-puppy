@@ -1,4 +1,4 @@
-"""Unit tests for `lib.models.mflux_command` + `mflux_is_turbo`.
+"""Unit tests for `lib.models.mflux_command` and `mflux_edit_command`.
 
 Pure dispatch table — no subprocess, no network. Catches dispatch bugs
 (e.g. "FLUX.2-klein routed to the FLUX.1 generator") at unit-test speed.
@@ -12,16 +12,23 @@ import shutil
 import pytest
 
 from lib.models import (
+    FLUX3_KLEIN_REPO,
+    MFLUX_CACHE_LIMIT_GB,
     _MFLUX_DISPATCH,
     _MFLUX_EDIT_DISPATCH,
+    capped_edit_size,
+    write_edit_source,
     mflux_command,
     mflux_edit_command,
-    mflux_is_turbo,
+    mflux_installed_version,
 )
 
 
 DISPATCH_CASES = [
     # (input,                                         binary,                          base-model,           has_model_flag)
+    ("black-forest-labs/flux-3-image-klein",          "mflux-generate-flux3",          "flux3-image-klein",   True),
+    ("inclusionAI/Ming-Image-0.2-Design",             "mflux-generate-ming",           "ming-image-design",   True),
+    ("black-forest-labs/flux-3-image-klein-base",     "mflux-generate-flux3",          "flux3-image-klein-base", True),
     ("black-forest-labs/FLUX.2-klein-9B",             "mflux-generate-flux2",          "flux2-klein-9b",      True),
     ("black-forest-labs/FLUX.2-klein-4B",             "mflux-generate-flux2",          "flux2-klein-4b",      True),
     ("black-forest-labs/FLUX.2-klein-base-9B",        "mflux-generate-flux2",          "flux2-klein-base-9b", True),
@@ -56,17 +63,6 @@ def test_mflux_command(model_id, binary, base, has_model):
         assert "--model" in args, f"{model_id!r}: missing --model"
 
 
-@pytest.mark.parametrize("model_id,is_turbo", [
-    ("FLUX.1-schnell",       True),
-    ("z-image-turbo",        True),
-    ("FLUX.1-dev",           False),
-    ("FLUX.2-klein-9B",      False),    # "klein" is not turbo; German for "small"
-    ("nemotron-super",       False),
-])
-def test_mflux_is_turbo(model_id, is_turbo):
-    assert mflux_is_turbo(model_id) is is_turbo
-
-
 def test_mflux_dispatch_binaries_installed():
     """Every binary named in the dispatch table must actually exist on PATH.
 
@@ -90,6 +86,8 @@ def test_mflux_dispatch_binaries_installed():
 EDIT_CASES = [
     # (input,                                binary,                      base-model,       image flag,      strength)
     ("black-forest-labs/FLUX.1-Kontext-dev", "mflux-generate-kontext",    "",               "--image-path",  True),
+    ("black-forest-labs/flux-3-image-klein-base", "mflux-generate-flux3-edit", "flux3-image-klein-base", "--image-paths", False),
+    ("black-forest-labs/flux-3-image-klein", "mflux-generate-flux3-edit", "flux3-image-klein", "--image-paths", False),
     ("black-forest-labs/FLUX.2-klein-9B",    "mflux-generate-flux2-edit", "flux2-klein-9b", "--image-paths", False),
     ("black-forest-labs/FLUX.2-klein-4B",    "mflux-generate-flux2-edit", "flux2-klein-4b", "--image-paths", False),
     ("Qwen/Qwen-Image-Edit-2509",            "mflux-generate-qwen-edit",  "qwen",           "--image-paths", False),
@@ -118,25 +116,26 @@ def test_mflux_edit_command(model_id, binary, base, image_flag, strength):
     assert "--model" in cmd.extra_args, "resolved model must reach the binary"
 
 
-def test_preset_image_edit_picks_route_to_flux2_edit_4b():
-    """The 2026-08-15 bake-off retired Kontext as the preset, and the
-    corrected rerun (the first round's klein-9B runs were silently the
-    4B — see the --base-model-without---model trap in the playbook)
-    settled on klein-4B: quality indistinguishable from true 9B across
-    recolor/remove/add-sign at half the time (56s vs 106s) and RAM
-    (13.6GB vs 24GB), sharing weights with the 64gb gen pick."""
+def test_preset_image_picks_and_fallbacks_hit_their_own_dispatch_rows():
+    """A mistyped repo id doesn't fail at config time: it falls through to
+    the generic FLUX.1 binary (generation) or Kontext (editing) and dies
+    loading weights of the wrong family."""
     from lib.models import DEFAULT_PROFILES
-    picks = {name: prof["tasks"]["image_edit"]
-             for name, prof in DEFAULT_PROFILES["profiles"].items()
-             if "image_edit" in prof.get("tasks", {})}
-    assert picks, "expected at least one tier with an image_edit preset"
-    for tier, pick in picks.items():
-        cmd = mflux_edit_command(pick)
-        assert cmd.binary == "mflux-generate-flux2-edit", \
-            f"{tier}: {pick!r} routes to {cmd.binary}"
-        assert "flux2-klein-4b" in cmd.extra_args, \
-            f"{tier}: {pick!r} resolves base {cmd.extra_args}"
-
+    checked = 0
+    for tier, prof in DEFAULT_PROFILES["profiles"].items():
+        fallbacks = prof.get("fallbacks", {})
+        for model_id in [prof["tasks"].get("image_gen"), *fallbacks.get("image_gen", [])]:
+            if model_id:
+                normalized = model_id.lower().replace("_", "-")
+                assert any(needle in normalized for needle, _, _ in _MFLUX_DISPATCH), f"{tier}: {model_id}"
+                checked += 1
+        for model_id in [prof["tasks"].get("image_edit"), *fallbacks.get("image_edit", [])]:
+            if model_id:
+                normalized = model_id.lower().replace("_", "-")
+                assert any(row[0] in normalized for row in _MFLUX_EDIT_DISPATCH), f"{tier}: {model_id}"
+                assert mflux_edit_command(model_id).binary != "mflux-generate-kontext", f"{tier}: {model_id}"
+                checked += 1
+    assert checked >= 8
 
 def test_edit_dispatch_does_not_reuse_the_generate_table():
     """Regression guard for the bug this replaced.
@@ -155,7 +154,24 @@ def test_unknown_edit_model_keeps_the_caller_model():
     weights — it falls back to the kontext binary but carries --model, so a
     genuinely incompatible choice fails loudly in mflux instead."""
     cmd = mflux_edit_command("some-org/mystery-editor")
-    assert cmd.extra_args == ["--model", "some-org/mystery-editor"]
+    assert cmd.extra_args[:2] == ["--model", "some-org/mystery-editor"]
+    assert "--base-model" not in cmd.extra_args
+
+
+@pytest.mark.parametrize("model_id", [c[0] for c in DISPATCH_CASES])
+def test_every_generation_caps_the_mlx_cache(model_id):
+    """MLX keeps freed buffers cached up to a limit that scales with RAM.
+    Uncapped, Ming-Image peaked at 57GB on a 512GB machine against 24GB
+    capped, at the same speed, crowding out the chat models kept resident
+    beside it."""
+    _, args = mflux_command(model_id)
+    assert args[args.index("--mlx-cache-limit-gb") + 1] == str(MFLUX_CACHE_LIMIT_GB)
+
+
+@pytest.mark.parametrize("model_id", [c[0] for c in EDIT_CASES] + ["some-org/mystery-editor"])
+def test_every_edit_caps_the_mlx_cache(model_id):
+    args = mflux_edit_command(model_id).extra_args
+    assert args[args.index("--mlx-cache-limit-gb") + 1] == str(MFLUX_CACHE_LIMIT_GB)
 
 
 def test_mflux_edit_binaries_installed():
@@ -164,3 +180,83 @@ def test_mflux_edit_binaries_installed():
     named = {b for _, b, _, _, _ in _MFLUX_EDIT_DISPATCH}
     missing = sorted(b for b in named if shutil.which(b) is None)
     assert not missing, f"mflux edit dispatch names binaries not on PATH: {missing}"
+
+
+# ── installed version (the menu bar upgrades a stale mflux) ──────────
+
+UV_TOOL_LIST = """\
+mflux v0.18.1
+- mflux-completions
+- mflux-generate
+mflux-extras v2.0.0
+- mflux-extras
+mlx-openai-server v1.7.0
+- mlx-openai-server
+"""
+
+
+@pytest.mark.parametrize("listing,version", [
+    (UV_TOOL_LIST, "0.18.1"),
+    (UV_TOOL_LIST.replace("mflux v0.18.1", "mflux v0.24.0"), "0.24.0"),
+    ("mflux-extras v2.0.0\n- mflux-extras\n", None),
+    ("mlx-openai-server v1.7.0\n- mlx-openai-server\n", None),
+    ("No tools installed\n", None),
+])
+def test_mflux_installed_version(listing, version):
+    """A misread listing either never upgrades a stale mflux (FLUX 3 and
+    Ming need 0.24) or reinstalls it on every 4-minute tick."""
+    assert mflux_installed_version(listing) == version
+
+
+# ── FLUX 3 Klein ─────────────────────────────────────────────────────
+
+def test_flux3_runs_8bit_for_generation_and_editing():
+    """8-bit matched bf16 output in the bake-off at a lower peak."""
+    for args in (mflux_command(FLUX3_KLEIN_REPO)[1], mflux_edit_command(FLUX3_KLEIN_REPO).extra_args):
+        assert args[args.index("-q") + 1] == "8"
+
+
+def test_ming_runs_8bit_and_saves_flat_rgb():
+    """Ming's 34GB text encoder quantizes too (8-bit matched bf16 output).
+    Ming draws RGBA; without --flatten-alpha callers get a transparent PNG."""
+    args = mflux_command("inclusionAI/Ming-Image-0.2-Design")[1]
+    assert args[args.index("-q") + 1] == "8"
+    assert args[args.index("--text-encoder-quantize") + 1] == "8"
+    assert "--flatten-alpha" in args
+
+
+def test_older_families_are_not_quantized_on_load():
+    for model_id in ("black-forest-labs/FLUX.2-klein-4B", "black-forest-labs/FLUX.2-klein-9B"):
+        assert "-q" not in mflux_command(model_id)[1]
+        assert "-q" not in mflux_edit_command(model_id).extra_args
+
+
+@pytest.mark.parametrize("source,capped", [
+    ((4032, 3024), (1168, 880)),
+    ((8000, 1000), (2896, 352)),
+    ((1024, 1024), None),
+    ((640, 480), None),
+])
+def test_capped_edit_size_keeps_aspect_within_one_megapixel(source, capped):
+    assert capped_edit_size(*source) == capped
+    if capped:
+        assert capped[0] * capped[1] <= 1024 * 1024
+        assert capped[0] % 16 == 0 and capped[1] % 16 == 0
+
+
+def test_a_very_wide_strip_keeps_a_side_of_at_least_16():
+    """A side that scaled below 16 rounded to 0, and resizing to it raised."""
+    width, height = capped_edit_size(100000, 20)
+    assert height == 16 and width % 16 == 0
+
+
+def test_a_palette_image_is_downscaled_smoothly(tmp_path):
+    """PIL resizes palette images nearest-neighbour whatever filter is
+    asked for, so fine detail in a GIF or screenshot came out aliased."""
+    from PIL import Image
+    stripes = Image.new("L", (2048, 2048))
+    stripes.putdata([255 * (x % 2) for _y in range(2048) for x in range(2048)])
+    stripes.convert("P").save(tmp_path / "stripes.png")
+    with Image.open(write_edit_source(str(tmp_path / "stripes.png"), str(tmp_path))) as copy:
+        grey = copy.convert("L").getpixel((512, 512))
+    assert 64 < grey < 192, grey

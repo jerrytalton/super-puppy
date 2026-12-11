@@ -18,6 +18,7 @@ import json
 import os
 import struct
 import sys
+import shutil
 import time
 import wave
 import zlib
@@ -392,7 +393,14 @@ def computer_use_body(tmp: Path) -> dict:
 
 
 def transcribe_body(tmp: Path) -> dict:
-    return {"audio_path": str(write_wav(tmp / "audio.wav"))}
+    # Real speech: a good transcriber returns nothing for silence (Whisper
+    # used to invent words). Every tier's pick, Cohere Transcribe, takes
+    # only calls that name one of its languages.
+    from lib.models import tts_reference_voice
+    clip, _transcript = tts_reference_voice("female")
+    audio = tmp / "speech.wav"
+    shutil.copyfile(clip, audio)
+    return {"audio_path": str(audio), "language": "en"}
 
 
 def speak_body() -> dict:

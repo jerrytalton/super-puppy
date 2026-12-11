@@ -8,7 +8,9 @@ profile server.
 from __future__ import annotations
 
 import json
+import math
 import os
+import shutil
 import re
 from collections.abc import Callable
 from pathlib import Path
@@ -16,11 +18,13 @@ from typing import Any, NamedTuple
 
 # ── Config file paths ─────────────────────────────────────────────────
 
-CONFIG_DIR = Path("~/.config/local-models").expanduser()
+CONFIG_DIR = Path(os.environ.get("SP_CONFIG_DIR") or "~/.config/local-models").expanduser()
 PROFILES_FILE = CONFIG_DIR / "profiles.json"
 MCP_PREFS_FILE = CONFIG_DIR / "mcp_preferences.json"
 MODEL_PREFS_FILE = CONFIG_DIR / "model_preferences.json"
 NETWORK_CONF = CONFIG_DIR / "network.conf"
+# Gated repos whose "Accept a model license" notice this Mac has shown.
+LICENSE_NOTICES_FILE = CONFIG_DIR / "license_notices.json"
 ACTIVITY_DB = Path(os.environ["SP_ACTIVITY_DB"]).expanduser() if os.environ.get("SP_ACTIVITY_DB") else CONFIG_DIR / "activity.db"
 MLX_SERVER_CONFIG = Path("~/.config/mlx-server/config.yaml").expanduser()
 CLAUDE_CONFIG_FILE = Path("~/.claude.json").expanduser()
@@ -213,6 +217,84 @@ def ds4_installed() -> bool:
     return (ds4_dir() / "ds4-server").exists()
 
 
+# ── Transcription ────────────────────────────────────────────────────
+
+COHERE_TRANSCRIBE_REPO = "mlx-community/cohere-transcribe-2.0-8bit"
+# Cohere Transcribe 2.0's languages. Named any other, it raises; named none,
+# it guesses, and audio in a language outside this set comes back as
+# confident text in the wrong script (Hindi and Turkish as Japanese
+# katakana). It never reports what it heard, so it only serves calls that
+# name one of these; everything else goes to Whisper.
+COHERE_TRANSCRIBE_LANGUAGES = frozenset(
+    {"ar", "de", "el", "en", "es", "fr", "it", "ja", "ko", "nl", "pl", "pt", "vi", "zh"})
+
+
+def is_cohere_transcribe(model_id: str) -> bool:
+    return "cohere-transcribe" in model_id.lower()
+
+
+def cohere_language(language: str | None) -> str | None:
+    """The bare code Cohere Transcribe takes ("pt-BR" -> "pt"), or None if it doesn't know the language."""
+    code = (language or "").lower().replace("_", "-").split("-")[0]
+    return code if code in COHERE_TRANSCRIBE_LANGUAGES else None
+
+
+def transcription_model_handles(model_id: str, language: str | None) -> bool:
+    return not is_cohere_transcribe(model_id) or cohere_language(language) is not None
+
+
+# ── TTS reference voices ─────────────────────────────────────────────
+#
+# Fish Audio Drama 3 has no built-in voices: without a reference clip it
+# picks a new voice on every call. SP ships one clip per voice, generated
+# by Ming-3.0-tts (MIT) from its built-in voices, 44.1 kHz because Drama
+# copies the reference's bandwidth. Voice names are matched by gender
+# suffix so local_speak's default and every Voxtral preset keep working.
+
+DRAMA3_TTS_REPO = "mlx-community/fish-audio-drama-3-4bit"
+TTS_REFERENCE_VOICE_DIR = Path(__file__).resolve().parent / "tts_voices"
+_TTS_REFERENCE_TRANSCRIPT = (
+    "Good evening. Here is a short sample of my natural speaking voice, "
+    "recorded as a reference for speech synthesis."
+)
+TTS_REFERENCE_VOICES: dict[str, str] = {
+    "female": "female.wav",  # Ming-3.0 US_Emma
+    "male": "male.wav",      # Ming-3.0 UK_George
+}
+
+
+def tts_needs_reference_voice(model_id: str) -> bool:
+    return re.search(r"drama-?3", model_id.lower()) is not None
+
+
+CHATTERBOX_TTS_REPO = "mlx-community/chatterbox-fp16"
+
+
+def tts_model_for_reference_clip(model_id: str, named_by_caller: bool) -> str:
+    """The model to clone a caller's reference clip with: the selected one
+    if it clones (Drama 3, Chatterbox), else Chatterbox. Voxtral, the
+    32/64GB pick, takes ref_audio and never reads it, so the caller got a
+    preset voice and no warning. A model the caller named isn't swapped."""
+    if tts_needs_reference_voice(model_id) or "chatterbox" in model_id.lower():
+        return model_id
+    if named_by_caller:
+        raise ValueError(f"{model_id} can't clone a voice and would ignore ref_audio. "
+                         f"Use {CHATTERBOX_TTS_REPO} or Fish Audio Drama 3, or leave out ref_audio.")
+    return CHATTERBOX_TTS_REPO
+
+def tts_reference_voice(voice: str) -> tuple[str, str]:
+    """Return (clip path, transcript) for a voice name: `female`/`male`
+    or any name ending in one of them (e.g. Voxtral's `casual_female`)."""
+    name = voice.lower()
+    gender = "female" if name.endswith("female") else "male" if name.endswith("male") else None
+    if gender is None:
+        raise ValueError(
+            f"Unknown voice {voice!r}: this model's voices are "
+            f"{', '.join(sorted(TTS_REFERENCE_VOICES))} (or any name ending in one of them)."
+        )
+    return str(TTS_REFERENCE_VOICE_DIR / TTS_REFERENCE_VOICES[gender]), _TTS_REFERENCE_TRANSCRIPT
+
+
 # ── Laya (typed-decision backend) ────────────────────────────────────
 # laya (convaiinnovations) is the open-weight implementation of the "Jev"
 # System-One typed-decision model class: state + typed questions ->
@@ -295,6 +377,21 @@ HF_TASK_BACKENDS: dict[str, str] = {
 }
 
 
+def hf_model_backend(task: str, model_type: str) -> str:
+    # mlx-openai-server only serves Whisper; Cohere Transcribe runs in-process.
+    if model_type == "cohere_asr_v2":
+        return "mlx-audio"
+    return HF_TASK_BACKENDS[task]
+
+
+def thinking_default(task: str) -> bool:
+    """Whether a task thinks when its preferences don't say: on for the
+    standard chat tasks, off for the special ones. A changed pick drops its
+    task's setting (merge_profile_picks), so both servers must fall back
+    to the same answer."""
+    return task in STANDARD_TASKS
+
+
 def merge_profile_picks(prefs: dict, profile: dict) -> dict:
     """Promote a profile's task picks to the front of each preference list.
 
@@ -305,20 +402,47 @@ def merge_profile_picks(prefs: dict, profile: dict) -> dict:
     model is never even a candidate.
 
     Non-destructive: previously-configured models stay in the list behind the
-    profile's pick, so a machine keeps its fallbacks. Same operation the
-    Activate button performs, shared so the two can't drift.
+    profile's pick, so a machine keeps its fallbacks; the profile's own
+    `fallbacks` are appended where missing. Shared by the Activate button,
+    the menu bar's own activation (startup, Remote/Local) and migrations.
     """
     merged = dict(prefs)
+    profile_thinking = profile.get("thinking") or {}
+    thinking = dict(merged.get("thinking") or {})
     for task, pick in (profile.get("tasks") or {}).items():
         existing = merged.get(task, [])
         if isinstance(existing, str):
             existing = [existing]
+        if existing[:1] != [pick] and task not in profile_thinking:
+            # A thinking setting belongs to the model it was chosen for: the
+            # 32GB preset's thinking-off outlived a move to a bigger tier.
+            thinking.pop(task, None)
         merged[task] = [pick] + [m for m in existing if m != pick]
-    if profile.get("thinking"):
-        thinking = dict(merged.get("thinking") or {})
-        thinking.update(profile["thinking"])
+    for task, fallbacks in (profile.get("fallbacks") or {}).items():
+        merged[task] = merged.get(task, []) + [m for m in fallbacks if m not in merged.get(task, [])]
+    thinking.update(profile_thinking)
+    if thinking or "thinking" in merged:
         merged["thinking"] = thinking
     return merged
+
+
+def activate_profile(name: str) -> None:
+    """Make `name` the active profile and promote its picks in the
+    preferences the pickers read."""
+    data = json.loads(PROFILES_FILE.read_text())
+    profile = (data.get("profiles") or {}).get(name)
+    if profile is None:
+        raise ValueError(f"no profile named {name!r} in {PROFILES_FILE}")
+    prefs = json.loads(MCP_PREFS_FILE.read_text()) if MCP_PREFS_FILE.exists() else {}
+    _replace_json(PROFILES_FILE, {**data, "active": name})
+    _replace_json(MCP_PREFS_FILE, merge_profile_picks(prefs, profile))
+
+
+def _replace_json(path: Path, data: dict) -> None:
+    # The menu bar and the profile server read these files at any moment.
+    staged = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+    staged.write_text(json.dumps(data, indent=2))
+    os.replace(staged, path)
 
 
 def image_backend_eligible(_name: str, backend: str) -> bool:
@@ -333,6 +457,36 @@ def image_backend_eligible(_name: str, backend: str) -> bool:
     the task, exactly as the vision gate does for tower-less tags.
     """
     return backend == HF_TASK_BACKENDS["image_gen"]
+
+
+
+def mflux_binary(task: str, model_id: str) -> str:
+    return mflux_command(model_id)[0] if task == "image_gen" else mflux_edit_command(model_id).binary
+
+
+def mflux_installed(binary: str) -> bool:
+    # The servers run mflux with Homebrew's bin ahead of their own PATH.
+    return shutil.which(binary, path=f"/opt/homebrew/bin{os.pathsep}{os.environ.get('PATH', '')}") is not None
+
+
+def image_candidate_eligible(task: str) -> Callable[[str, str], bool]:
+    """The image pickers' gate: an mflux backend, and mflux's binary for
+    this model and task installed. A machine whose mflux upgrade failed still
+    downloads newer weights (FLUX 3, Ming) whose binaries only the pinned
+    mflux ships; picking them failed every call while klein would run."""
+    def eligible(name: str, backend: str) -> bool:
+        return image_backend_eligible(name, backend) and mflux_installed(mflux_binary(task, name))
+    return eligible
+
+
+def uninstalled_mflux_binary(task: str, candidates: list[str]) -> str | None:
+    """The first candidate's mflux binary that isn't installed: when the
+    gate leaves an image task nothing to pick, that's what to install."""
+    for model_id in candidates:
+        binary = mflux_binary(task, model_id)
+        if not mflux_installed(binary):
+            return binary
+    return None
 
 
 def resolve_pref_candidate(
@@ -386,9 +540,11 @@ def resolve_pref_candidate(
     #     the HF backend.
     # Miss either and the caller is handed an Ollama tag to feed to mflux,
     # which dies with HFValidationError instead of falling through to a pref
-    # that works.
+    # that works. A gated repo isn't downloadable on demand either: unless
+    # this machine's HF login accepted its license, it 401s.
     if (allow_hf_on_demand and task in HF_TASK_BACKENDS
             and candidate not in models
+            and candidate not in HF_GATED_REPOS
             and "/" in candidate and ":" not in candidate
             and _ok(candidate, HF_TASK_BACKENDS[task])):
         return candidate, HF_TASK_BACKENDS[task]
@@ -556,19 +712,19 @@ SPECIAL_TASKS: dict[str, dict[str, Any]] = {
     },
     "image_gen": {
         "label": "Image Gen",
-        "prefixes": ["x/flux2", "x/z-image", "FLUX.1-dev", "FLUX.2", "stable-diffusion"],
+        "prefixes": ["x/flux2", "x/z-image", "FLUX.1-dev", "FLUX.2", "flux-3-image-klein", "Ming-Image", "stable-diffusion"],
     },
     "transcription": {
         "label": "Transcription",
-        "prefixes": ["whisper"],
+        "prefixes": ["whisper", "cohere-transcribe"],
     },
     "tts": {
         "label": "Text-to-Speech",
-        "prefixes": ["voxtral", "chatterbox"],
+        "prefixes": ["voxtral", "chatterbox", "fish-audio-drama"],
     },
     "image_edit": {
         "label": "Image Edit",
-        "prefixes": ["FLUX.1-Kontext", "FLUX.1-Fill"],
+        "prefixes": ["FLUX.1-Kontext", "FLUX.1-Fill", "flux-3-image-klein"],
     },
     "embedding": {
         "label": "Embedding",
@@ -644,7 +800,15 @@ TASK_FILTERS: dict[str, dict[str, Any]] = {
 # max_ram_gb cap gates model-pull validation in install.sh and the profile
 # server. The active default is 64gb (fits M5 / mid GPU class).
 
-PROFILES_VERSION = 39  # bump to force-refresh preset profiles on all machines
+PROFILES_VERSION = 40  # bump to force-refresh preset profiles on all machines
+
+# Image picks (2026-12 bake-off, judged with each model's own prompt
+# upsampler). Artificial Analysis text-to-image Elo: Ming-Image-0.2 1094
+# (#1 open weights), FLUX 3 Klein ~1040, FLUX.2 klein-9B ~931, klein-4B ~839.
+FLUX3_KLEIN_REPO = "black-forest-labs/flux-3-image-klein"
+MING_IMAGE_REPO = "inclusionAI/Ming-Image-0.2-Design"
+FLUX2_KLEIN_4B_REPO = "black-forest-labs/FLUX.2-klein-4B"
+FLUX2_KLEIN_9B_REPO = "black-forest-labs/FLUX.2-klein-9B"
 
 DEFAULT_PROFILES = {
     "version": PROFILES_VERSION,
@@ -655,6 +819,15 @@ DEFAULT_PROFILES = {
             "description": "Base Apple Silicon (M-series Air/Pro) — small, fast models",
             "max_ram_gb": 32,
             "warm": ["general", "embedding"],
+            # Cohere only takes calls naming a language it knows; the rest need Whisper.
+            "fallbacks": {"transcription": ["whisper-v3-turbo"],
+                          # Until the machine's HF login accepts FLUX 3's license.
+                          "image_gen": [FLUX2_KLEIN_4B_REPO]},
+            # Thinking, qwen3.5-small spent the whole 4096-token budget on
+            # 70% of bake-off prompts and returned no answer; without it,
+            # it scored higher on every task at a twelfth of the latency.
+            "thinking": {"code": False, "general": False, "reasoning": False,
+                         "long_context": False, "translation": False},
             "tasks": {
                 "code": "qwen3.5-small",
                 "general": "qwen3.5-small",
@@ -668,7 +841,7 @@ DEFAULT_PROFILES = {
                 # separate projector blob (detected via /api/show
                 # projector_info). ~17GB, loaded on demand for vision.
                 "vision": "qwen3.8:27b",
-                "transcription": "whisper-v3-turbo",
+                "transcription": COHERE_TRANSCRIBE_REPO,
                 "decision": LAYA_MULTILINGUAL_REPO,
                 "tts": "mlx-community/Voxtral-4B-TTS-2603-mlx-4bit",
                 "embedding": "embeddinggemma:300m",
@@ -678,8 +851,9 @@ DEFAULT_PROFILES = {
                 # advertises capabilities: ["image"] — so an Ollama tag here
                 # resolves fine and then dies at dispatch. HF repo ids only:
                 # resolve_pref_candidate's on-demand path requires a "/".
-                # 4B (23.7GB, ungated) on the small tiers; the 9B is 52.9GB.
-                "image_gen": "black-forest-labs/FLUX.2-klein-4B",
+                # FLUX 3 Klein: 9.3GB peak at 8 bits, so it fits beside the
+                # small chat models; Ming-Image (24GB) doesn't. Gated.
+                "image_gen": FLUX3_KLEIN_REPO,
             },
         },
         "64gb": {
@@ -687,8 +861,15 @@ DEFAULT_PROFILES = {
             "description": "M-series Pro/Max — dense 27B workhorse",
             "max_ram_gb": 64,
             "warm": ["general", "embedding"],
+            # Cohere only takes calls naming a language it knows; the rest need Whisper.
+            "fallbacks": {"transcription": ["whisper-v3-turbo"],
+                          # Until the machine's HF login accepts FLUX 3's license.
+                          "image_gen": [FLUX2_KLEIN_4B_REPO],
+                          "image_edit": [FLUX2_KLEIN_4B_REPO]},
             "tasks": {
-                "code": "qwen3.6:27b-coding-mxfp8",
+                # Leads Qwen3-Coder-Next and the qwen3.6-27B coding tune on published
+                # coding benchmarks, and decodes faster through Ollama's MTP drafting.
+                "code": "qwen3.8:27b-mlx",
                 "general": "qwen3.8:27b-mlx",
                 "reasoning": "qwen3.8:27b-mlx",
                 # Qwen4-35B-A3B (2026-12-04 bake-off vs qwen3.8:27b-mlx):
@@ -701,7 +882,7 @@ DEFAULT_PROFILES = {
                 "long_context": "qwen4:35b-a3b-nvfp4",
                 "translation": "qwen4:35b-a3b-nvfp4",
                 "vision": "qwen3.8:27b",
-                "transcription": "whisper-v3-turbo",
+                "transcription": COHERE_TRANSCRIBE_REPO,
                 "decision": LAYA_MULTILINGUAL_REPO,
                 "tts": "mlx-community/Voxtral-4B-TTS-2603-mlx-4bit",
                 "embedding": "qwen3-embedding:8b",
@@ -711,13 +892,10 @@ DEFAULT_PROFILES = {
                 # 18GB general pick on a 64GB box.
                 "unfiltered": "qwen3.8-uncensored-6bit",
                 "computer_use": "ui-venus",
-                "image_gen": "black-forest-labs/FLUX.2-klein-4B",
-                # FLUX.2-edit on klein-4B replaced Kontext (2026-08-15
-                # bake-off + corrected rerun): quality indistinguishable
-                # from true 9B across recolor/remove/add-sign, at 56s and
-                # 13.6GB peak (9B: 106s/24GB; Kontext: 145s/31GB). Shares
-                # weights with this tier's klein-4B gen pick.
-                "image_edit": "black-forest-labs/FLUX.2-klein-4B",
+                "image_gen": FLUX3_KLEIN_REPO,
+                # One FLUX 3 checkpoint generates and edits; edits kept the
+                # untouched parts of the scene in the 2026-12 bake-off.
+                "image_edit": FLUX3_KLEIN_REPO,
             },
         },
         "128gb": {
@@ -725,8 +903,15 @@ DEFAULT_PROFILES = {
             "description": "M5 Max MacBook Pro (max RAM) — dense 27B + strong vision",
             "max_ram_gb": 128,
             "warm": ["general", "embedding"],
+            # Cohere only takes calls naming a language it knows; the rest need Whisper.
+            "fallbacks": {"transcription": ["whisper-v3-turbo"],
+                          "image_gen": [FLUX2_KLEIN_9B_REPO, FLUX2_KLEIN_4B_REPO],
+                          # Until the machine's HF login accepts FLUX 3's license.
+                          "image_edit": [FLUX2_KLEIN_4B_REPO]},
             "tasks": {
-                "code": "qwen3-coder-next:latest",
+                # Leads Qwen3-Coder-Next and the qwen3.6-27B coding tune on published
+                # coding benchmarks, and decodes faster through Ollama's MTP drafting.
+                "code": "qwen3.8:27b-mlx",
                 # Text tasks share the ~18GB -mlx quant, not -mlx-bf16: the
                 # bf16 tag's ~54GB footprint got evicted/reloaded under
                 # concurrent image+video+MLX load, corrupting context (it
@@ -738,14 +923,20 @@ DEFAULT_PROFILES = {
                 "long_context": "qwen4:35b-a3b-nvfp4",
                 "translation": "qwen4:35b-a3b-nvfp4",
                 "vision": "qwen3.8:27b",
-                "transcription": "whisper-v3-turbo",
+                "transcription": COHERE_TRANSCRIBE_REPO,
                 "decision": LAYA_MULTILINGUAL_REPO,
-                "tts": "mlx-community/Voxtral-4B-TTS-2603-mlx-4bit",
+                # Fish Audio Drama 3: top open TTS on Artificial Analysis
+                # (Elo 1279 vs Voxtral's 1096), 80+ languages, 28–35GB peak,
+                # so only on tiers with the headroom. Needs a reference
+                # clip for a stable voice (tts_reference_voice).
+                "tts": DRAMA3_TTS_REPO,
                 "embedding": "qwen3-embedding:8b",
                 "unfiltered": "qwen3.8-uncensored-8bit",
                 "computer_use": "ui-venus",
-                "image_gen": "black-forest-labs/FLUX.2-klein-9B",
-                "image_edit": "black-forest-labs/FLUX.2-klein-4B",
+                # Ming draws from its rewriter's JSON layout; 24GB peak at 8
+                # bits. It doesn't edit, so FLUX 3 does.
+                "image_gen": MING_IMAGE_REPO,
+                "image_edit": FLUX3_KLEIN_REPO,
                 "video": "AITRADER/Wan2.2-T2V-A14B-mlx-bf16",
             },
         },
@@ -754,8 +945,15 @@ DEFAULT_PROFILES = {
             "description": "M3 Ultra Mac Studio class — frontier models",
             "max_ram_gb": 512,
             "warm": ["general", "embedding"],
+            # Cohere only takes calls naming a language it knows; the rest need Whisper.
+            "fallbacks": {"transcription": ["whisper-v3-turbo"],
+                          "image_gen": [FLUX2_KLEIN_9B_REPO, FLUX2_KLEIN_4B_REPO],
+                          # Until the machine's HF login accepts FLUX 3's license.
+                          "image_edit": [FLUX2_KLEIN_4B_REPO]},
             "tasks": {
-                "code": "qwen3-coder-next:latest",
+                # Leads Qwen3-Coder-Next and the qwen3.6-27B coding tune on published
+                # coding benchmarks, and decodes faster through Ollama's MTP drafting.
+                "code": "qwen3.8:27b-mlx",
                 "general": "glm-5.2",
                 "reasoning": "glm-5.2",
                 "long_context": "glm-5.2",
@@ -765,14 +963,20 @@ DEFAULT_PROFILES = {
                 # serves images end-to-end; the prior qwen3.5:122b pick
                 # wasn't even a served model.
                 "vision": "qwen3.8:27b",
-                "transcription": "whisper-v3-turbo",
+                "transcription": COHERE_TRANSCRIBE_REPO,
                 "decision": LAYA_MULTILINGUAL_REPO,
-                "tts": "mlx-community/Voxtral-4B-TTS-2603-mlx-4bit",
+                # Fish Audio Drama 3: top open TTS on Artificial Analysis
+                # (Elo 1279 vs Voxtral's 1096), 80+ languages, 28–35GB peak,
+                # so only on tiers with the headroom. Needs a reference
+                # clip for a stable voice (tts_reference_voice).
+                "tts": DRAMA3_TTS_REPO,
                 "embedding": "qwen3-embedding:8b",
                 "unfiltered": "qwen3.8-uncensored-8bit",
                 "computer_use": "ui-venus",
-                "image_gen": "black-forest-labs/FLUX.2-klein-9B",
-                "image_edit": "black-forest-labs/FLUX.2-klein-4B",
+                # Ming draws from its rewriter's JSON layout; 24GB peak at 8
+                # bits. It doesn't edit, so FLUX 3 does.
+                "image_gen": MING_IMAGE_REPO,
+                "image_edit": FLUX3_KLEIN_REPO,
                 "video": "AITRADER/Wan2.2-T2V-A14B-mlx-bf16",
             },
         },
@@ -876,16 +1080,43 @@ def profile_ollama_models(profile: dict) -> set[str]:
     }
 
 
+# Each machine's HF login must accept these repos' terms or the download
+# 401s, so their tasks' fallbacks are downloaded too and the tier keeps a
+# working model until it does.
+HF_GATED_REPOS = frozenset({FLUX3_KLEIN_REPO})
+
+# mflux reads only these folders; FLUX 3's root also carries a 23GB
+# single-file checkpoint and variants/ (43GB in all, 20GB scoped).
+_HF_DOWNLOAD_INCLUDES: dict[str, tuple[str, ...]] = {
+    FLUX3_KLEIN_REPO: ("text_encoder/*", "transformer/*", "vae/*"),
+}
+
+
+def hf_download_args(repo: str) -> list[str]:
+    """Extra `hf download` arguments for `repo`: one --include per folder
+    for repos scoped to what their runtime reads, nothing otherwise."""
+    return [arg for pattern in _HF_DOWNLOAD_INCLUDES.get(repo, ())
+            for arg in ("--include", pattern)]
+
+
+def _is_hf_repo(model: str) -> bool:
+    return "/" in model and ":" not in model
+
+
 def profile_hf_models(profile: dict) -> set[str]:
-    """The HF repo picks a profile needs downloaded locally (image
-    gen/edit, video, TTS) — the same set install.sh fetches via
-    `hf download`. A '/' without ':' means an HF repo id; anything
-    carrying ':' is an Ollama tag (namespaced tags have both).
+    """The HF repos a profile needs downloaded locally (image gen/edit,
+    video, TTS) — the same set install.sh fetches via `hf download`: its
+    picks, plus the fallbacks of gated picks. A '/' without ':' means an
+    HF repo id; anything carrying ':' is an Ollama tag (namespaced tags
+    have both).
     """
-    return {
-        model for model in (profile.get("tasks") or {}).values()
-        if "/" in model and ":" not in model
-    }
+    tasks = profile.get("tasks") or {}
+    fallbacks = profile.get("fallbacks") or {}
+    needed = {model for model in tasks.values() if model and _is_hf_repo(model)}
+    for task, pick in tasks.items():
+        if pick in HF_GATED_REPOS:
+            needed |= {m for m in fallbacks.get(task, []) if _is_hf_repo(m)}
+    return needed
 
 
 # ── MLX subfolder repos ───────────────────────────────────────────────
@@ -954,6 +1185,23 @@ def profile_mlx_subfolder_models(profile: dict) -> set[str]:
 _AXB_PATTERN = re.compile(r"[_-]A(\d+(?:\.\d+)?)B", re.IGNORECASE)
 
 
+def ollama_total_params_b(model_info: dict, parameter_size: str | None) -> float:
+    """Billions of parameters in an Ollama tag: /api/show's exact count when
+    it has one, else /api/tags' label ("27.3B", "334M"), else 0 (unknown).
+    /api/tags leaves the label empty for safetensors (MLX-engine) tags such
+    as qwen3.8:27b-mlx."""
+    exact = model_info.get("general.parameter_count")
+    if exact:
+        return exact / 1e9
+    label = (parameter_size or "").strip().upper()
+    try:
+        if label.endswith("M"):
+            return float(label[:-1]) / 1000
+        return float(label.rstrip("B"))
+    except ValueError:
+        return 0.0
+
+
 def active_params_b(
     model_name: str,
     total_b: float,
@@ -974,15 +1222,16 @@ def active_params_b(
 
     Returns total_b unchanged for non-MoE models.
     """
+    # Strategy 1: parse AXB from name. Before the metadata check: Ollama's
+    # safetensors tags (qwen4:35b-a3b-nvfp4) carry no expert counts.
+    match = _AXB_PATTERN.search(model_name)
+    if match:
+        return float(match.group(1))
+
     if not expert_count or not expert_used or expert_count <= 1:
         return total_b
 
     total_rounded = round(total_b)
-
-    # Strategy 1: parse AXB from name
-    match = _AXB_PATTERN.search(model_name)
-    if match:
-        return float(match.group(1))
 
     # Strategy 2: known hybrid lookup
     family_table = KNOWN_ACTIVE_PARAMS.get(family)
@@ -1038,6 +1287,24 @@ def model_matches_filter(
     return True
 
 
+# ── mflux version ─────────────────────────────────────────────────────
+# FLUX 3 Klein and Ming-Image need 0.24's mflux-generate-flux3/-ming.
+# install.sh pins this on a fresh install; the menu bar upgrades a
+# machine that already has another version, since auto-update swaps
+# code but never reinstalls tools.
+
+MFLUX_VERSION = "0.24.0"
+
+
+def mflux_installed_version(uv_tool_list: str) -> str | None:
+    """The mflux version in `uv tool list` output, or None if absent."""
+    for line in uv_tool_list.splitlines():
+        name, _, version = line.partition(" ")
+        if name == "mflux" and version.startswith("v"):
+            return version[1:].strip()
+    return None
+
+
 # ── mflux dispatch ────────────────────────────────────────────────────
 #
 # mflux 0.17+ ships family-specific binaries and a `--base-model` enum.
@@ -1045,8 +1312,17 @@ def model_matches_filter(
 # generic `mflux-generate` makes it load the weights as FLUX.1 (two text
 # encoders) and die looking for `text_encoder_2/`. Dispatch by family.
 
+# MLX keeps freed buffers cached up to a limit that scales with RAM.
+# Uncapped, Ming-Image peaked at 57GB on a 512GB machine against 24GB
+# capped, at the same speed, crowding the chat models kept resident.
+MFLUX_CACHE_LIMIT_GB = 2
+_MFLUX_CACHE_ARGS = ["--mlx-cache-limit-gb", str(MFLUX_CACHE_LIMIT_GB)]
+
 _MFLUX_DISPATCH: tuple[tuple[str, str, str], ...] = (
     # (substring match on lowercased id, binary, --base-model value)
+    ("flux-3-image-klein-base", "mflux-generate-flux3",       "flux3-image-klein-base"),
+    ("flux-3-image-klein",    "mflux-generate-flux3",         "flux3-image-klein"),
+    ("ming-image",            "mflux-generate-ming",          "ming-image-design"),
     ("flux2-klein-base-9b",   "mflux-generate-flux2",         "flux2-klein-base-9b"),
     ("flux2-klein-base-4b",   "mflux-generate-flux2",         "flux2-klein-base-4b"),
     ("flux.2-klein-base-9b",  "mflux-generate-flux2",         "flux2-klein-base-9b"),
@@ -1071,6 +1347,23 @@ _MFLUX_DISPATCH: tuple[tuple[str, str, str], ...] = (
 )
 
 
+# Quantized on load: 8-bit matched bf16 output in the 2026-12 bake-off
+# at a lower peak (FLUX 3: 13GB vs 16GB before the cache cap; Ming's 34GB
+# text encoder too). Ming draws RGBA, so it is flattened onto white or
+# callers get a transparent PNG.
+_MFLUX_FAMILY_ARGS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("flux-3-image-klein", ("-q", "8")),
+    ("ming-image", ("-q", "8", "--text-encoder-quantize", "8", "--flatten-alpha")),
+)
+
+
+def _mflux_family_args(normalized_id: str) -> list[str]:
+    for needle, args in _MFLUX_FAMILY_ARGS:
+        if needle in normalized_id:
+            return list(args)
+    return []
+
+
 def mflux_command(model_id: str) -> tuple[str, list[str]]:
     """Return (binary, extra_args) for an image-gen model identifier.
 
@@ -1086,8 +1379,8 @@ def mflux_command(model_id: str) -> tuple[str, list[str]]:
             args = ["--base-model", base]
             if "/" in model_id:
                 args += ["--model", model_id]
-            return binary, args
-    return "mflux-generate", ["--model", model_id]
+            return binary, args + _mflux_family_args(normalized) + _MFLUX_CACHE_ARGS
+    return "mflux-generate", ["--model", model_id, *_MFLUX_CACHE_ARGS]
 
 
 # ── mflux edit dispatch ──────────────────────────────────────────────
@@ -1099,6 +1392,43 @@ def mflux_command(model_id: str) -> tuple[str, list[str]]:
 # _MFLUX_DISPATCH — feeding an edit model to mflux_command() picks a
 # *generate* binary that has no image input at all.
 
+# FLUX's native resolution. A FLUX 3 edit of a 12MP photo took 507s on an M3
+# Ultra (mflux sized it to 4MP), past the 600s timeout on slower GPUs.
+MFLUX_EDIT_MAX_PIXELS = 1024 * 1024
+
+
+def capped_edit_size(width: int, height: int) -> tuple[int, int] | None:
+    """The (width, height) to edit an image at, or None to keep its size:
+    the source's aspect ratio within MFLUX_EDIT_MAX_PIXELS, in multiples of
+    16 (FLUX's latent patch)."""
+    if width * height <= MFLUX_EDIT_MAX_PIXELS:
+        return None
+    scale = math.sqrt(MFLUX_EDIT_MAX_PIXELS / (width * height))
+    return max(16, int(width * scale) // 16 * 16), max(16, int(height * scale) // 16 * 16)
+
+
+def write_edit_source(source: str, dest_dir: str) -> str:
+    """Write the image mflux should edit: upright and within
+    MFLUX_EDIT_MAX_PIXELS. Return the copy's path.
+
+    mflux turns the image by its EXIF Orientation tag, so sizing from the
+    stored pixels lays phone portraits on a landscape canvas; and it feeds a
+    single-reference FLUX 3 edit the source at up to 4MP whatever
+    --width/--height say, so the cap has to apply to the source itself."""
+    from PIL import Image, ImageOps
+    with Image.open(source) as image:
+        upright = ImageOps.exif_transpose(image)
+        if upright.mode not in ("RGB", "RGBA", "L", "LA"):
+            # Palette images resize nearest-neighbour whatever filter is asked for.
+            upright = upright.convert("RGBA" if upright.has_transparency_data else "RGB")
+        capped = capped_edit_size(*upright.size)
+        if capped:
+            upright = upright.resize(capped, Image.Resampling.LANCZOS)
+        copy = str(Path(dest_dir) / "edit_source.png")
+        upright.save(copy)
+    return copy
+
+
 class MfluxEditCommand(NamedTuple):
     binary: str
     extra_args: list[str]
@@ -1109,6 +1439,8 @@ class MfluxEditCommand(NamedTuple):
 _MFLUX_EDIT_DISPATCH: tuple[tuple[str, str, str, str, bool], ...] = (
     # (substring match on lowercased id, binary, --base-model, image flag, strength)
     ("kontext",          "mflux-generate-kontext",    "",               "--image-path",  True),
+    ("flux-3-image-klein-base", "mflux-generate-flux3-edit", "flux3-image-klein-base", "--image-paths", False),
+    ("flux-3-image-klein", "mflux-generate-flux3-edit", "flux3-image-klein", "--image-paths", False),
     ("flux.2-klein-4b",  "mflux-generate-flux2-edit", "flux2-klein-4b", "--image-paths", False),
     ("flux2-klein-4b",   "mflux-generate-flux2-edit", "flux2-klein-4b", "--image-paths", False),
     ("flux.2-klein-9b",  "mflux-generate-flux2-edit", "flux2-klein-9b", "--image-paths", False),
@@ -1137,12 +1469,9 @@ def mflux_edit_command(model_id: str) -> MfluxEditCommand:
             args = ["--base-model", base] if base else []
             if "/" in model_id:
                 args += ["--model", model_id]
-            return MfluxEditCommand(binary, args, image_flag, strength)
+            return MfluxEditCommand(
+                binary, args + _mflux_family_args(normalized) + _MFLUX_CACHE_ARGS,
+                image_flag, strength)
     return MfluxEditCommand(
-        "mflux-generate-kontext", ["--model", model_id], "--image-path", True)
-
-
-def mflux_is_turbo(model_id: str) -> bool:
-    """Few-step turbo/schnell variants. Used to pick a sane `--steps` default."""
-    m = model_id.lower()
-    return any(k in m for k in ("schnell", "turbo"))
+        "mflux-generate-kontext", ["--model", model_id, *_MFLUX_CACHE_ARGS],
+        "--image-path", True)

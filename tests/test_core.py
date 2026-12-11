@@ -3,6 +3,7 @@
 import importlib
 import importlib.util
 import json
+import os
 import socket
 import subprocess
 import threading
@@ -533,7 +534,7 @@ class TestAutopull:
         from lib.models import DEFAULT_PROFILES, profile_ollama_models
         prof = DEFAULT_PROFILES["profiles"]["128gb"]
         assert profile_ollama_models(prof) == {
-            "qwen3-coder-next:latest", "qwen3.8:27b-mlx", "qwen3.8:27b",
+            "qwen3.8:27b-mlx", "qwen3.8:27b",
             "qwen4:35b-a3b-nvfp4", "qwen3-embedding:8b",
         }
 
@@ -554,23 +555,52 @@ class TestAutopull:
 
     def test_profile_hf_models_is_the_install_sh_hf_set(self):
         """HF repo picks (no ':', has '/') are what install.sh downloads
-        via `hf download` — image gen/edit, video, TTS. Ollama tags,
+        via `hf download` — image gen/edit, video, TTS, transcription. Ollama tags,
         namespaced Ollama tags, and bare MLX/ds4 names must not leak in:
         `hf download qwen3.8:27b` fails, and a namespaced Ollama tag
         looks deceptively like a repo id."""
         from lib.models import DEFAULT_PROFILES, profile_hf_models
         prof = DEFAULT_PROFILES["profiles"]["128gb"]
         assert profile_hf_models(prof) == {
-            "black-forest-labs/FLUX.2-klein-9B",
+            "inclusionAI/Ming-Image-0.2-Design",
+            "black-forest-labs/flux-3-image-klein",
+            # Fallback of the gated FLUX 3 edit pick.
             "black-forest-labs/FLUX.2-klein-4B",
             "AITRADER/Wan2.2-T2V-A14B-mlx-bf16",
-            "mlx-community/Voxtral-4B-TTS-2603-mlx-4bit",
+            "mlx-community/fish-audio-drama-3-4bit",
+            "mlx-community/cohere-transcribe-2.0-8bit",
             "convaiinnovations/laya-multilingual",
         }
         assert profile_hf_models({"tasks": {
             "unfiltered": "huihui_ai/dolphin3-abliterated:8b",
             "general": "qwen3.5-small",
         }}) == set()
+
+    def test_gated_picks_bring_their_fallbacks(self):
+        """A machine whose HF login hasn't accepted FLUX 3's license gets a
+        401 for it; without its fallback on disk that tier has no image
+        model at all. An ungated pick's fallbacks aren't downloaded."""
+        from lib.models import profile_hf_models
+        profile = {
+            "tasks": {"image_edit": "black-forest-labs/flux-3-image-klein",
+                      "image_gen": "inclusionAI/Ming-Image-0.2-Design"},
+            "fallbacks": {"image_edit": ["black-forest-labs/FLUX.2-klein-4B"],
+                          "image_gen": ["black-forest-labs/FLUX.2-klein-9B"]},
+        }
+        assert profile_hf_models(profile) == {
+            "black-forest-labs/flux-3-image-klein",
+            "inclusionAI/Ming-Image-0.2-Design",
+            "black-forest-labs/FLUX.2-klein-4B",
+        }
+
+    def test_flux3_downloads_only_what_mflux_reads(self):
+        """The repo's root carries a 23GB single-file checkpoint and
+        variants/ that mflux never reads: unscoped, the pull is 43GB
+        instead of 20GB."""
+        from lib.models import FLUX3_KLEIN_REPO, hf_download_args
+        assert hf_download_args(FLUX3_KLEIN_REPO) == [
+            "--include", "text_encoder/*", "--include", "transformer/*", "--include", "vae/*"]
+        assert hf_download_args("inclusionAI/Ming-Image-0.2-Design") == []
 
     def test_profile_mlx_subfolder_models_classification(self):
         """Subfolder served-names must be pulled by the local-dir path —
@@ -848,6 +878,9 @@ def _version_check_app(port, active_tasks):
     app._ollama_takeover_notified = set()
     app.conf = {}
     app._profiles = {"active": "p", "profiles": {"p": {"tasks": active_tasks}}}
+    # The real check runs `uv tool install mflux==<pin>` against the
+    # developer's own tools whenever their mflux differs from the pin.
+    app._ensure_mflux_version = lambda: None
     return app
 
 
@@ -1482,6 +1515,150 @@ class TestVideoTask:
         config = {}
         assert classify(config, "Wan2.1-T2V-1.3B") == "video"
 
+    def test_hf_scanner_classifies_drama3_tts(self):
+        """Unclassified, the 128/512gb TTS pick never enters the tts pool
+        and local_speak falls through to whatever else is cached."""
+        classify = self._real_classify_model()
+        config = {"model_type": "fish_drama3", "architectures": ["FishOmniModel"]}
+        assert classify(config, "mlx-community/fish-audio-drama-3-4bit") == "tts"
+
+
+    def test_hf_scanner_classifies_flux3_klein(self):
+        """FLUX 3's repo root carries no class name; SP downloads only
+        transformer/, text_encoder/ and vae/, so the transformer config is
+        what the scanner reads."""
+        classify = self._real_classify_model()
+        config = {"_class_name": "Flux3Transformer2DModel"}
+        assert classify(config, "black-forest-labs/flux-3-image-klein") == "image_gen"
+
+    def test_hf_scanner_classifies_ming_image_by_name(self):
+        """Ming-Image's root config is a bailingmm LLM config, shared with
+        Ming's chat models, so the repo name is what marks it as an image
+        model."""
+        classify = self._real_classify_model()
+        config = {"model_type": "bailingmm_moe_v2_lite"}
+        assert classify(config, "inclusionAI/Ming-Image-0.2-Design") == "image_gen"
+        assert classify(config, "inclusionAI/Ming-flash-omni-2.0") != "image_gen"
+
+    def test_hf_scanner_classifies_cohere_transcribe(self):
+        """Unclassified, the transcription pick never enters the pool and
+        every call falls through to Whisper."""
+        classify = self._real_classify_model()
+        config = {"model_type": "cohere_asr_v2", "architectures": ["CohereAsrV2ForConditionalGeneration"]}
+        assert classify(config, "mlx-community/cohere-transcribe-2.0-8bit") == "transcription"
+
+
+class TestTranscriptionRouting:
+    """Cohere Transcribe 2.0 makes about half Whisper's word errors in the
+    14 languages it knows, but audio in any other language comes back as
+    confident text in the wrong script (Hindi and Turkish as Japanese
+    katakana), and it never says which language it heard."""
+
+    def test_cohere_serves_only_named_languages_it_knows(self):
+        from lib.models import COHERE_TRANSCRIBE_REPO, transcription_model_handles
+        for language in ("en", "DE", "pt-BR", "zh"):
+            assert transcription_model_handles(COHERE_TRANSCRIBE_REPO, language), language
+        for language in (None, "", "hi", "ru", "English"):
+            assert not transcription_model_handles(COHERE_TRANSCRIBE_REPO, language), language
+
+    def test_whisper_serves_any_language_named_or_not(self):
+        from lib.models import transcription_model_handles
+        for language in (None, "en", "hi"):
+            assert transcription_model_handles("whisper-v3-turbo", language)
+
+    def test_cohere_gets_a_bare_language_code(self):
+        from lib.models import cohere_language
+        assert cohere_language("pt-BR") == "pt"
+        assert cohere_language("EN") == "en"
+        assert cohere_language("hi") is None
+
+    def test_a_fresh_install_still_transcribes_without_a_language(self):
+        """A fresh install's preferences are just the profile's picks. If
+        the transcription list held only Cohere, a call naming no language
+        would resolve to nothing."""
+        from lib.models import (DEFAULT_PROFILES, merge_profile_picks, pick_model_from_prefs,
+                                transcription_model_handles)
+        for tier, profile in DEFAULT_PROFILES["profiles"].items():
+            prefs = merge_profile_picks({}, profile)
+            models = {name: {"backend": "mlx", "task": "transcription"}
+                      for name in prefs["transcription"]}
+            picked = pick_model_from_prefs(
+                "transcription", models, prefs,
+                is_eligible=lambda name, _b: transcription_model_handles(name, None))
+            assert picked is not None and picked[0].startswith("whisper"), tier
+
+    def test_fallbacks_follow_the_pick_without_reordering_a_machines_list(self):
+        from lib.models import merge_profile_picks
+        profile = {"tasks": {"transcription": "cohere"},
+                   "fallbacks": {"transcription": ["whisper-v3-turbo"]}}
+        assert merge_profile_picks({}, profile)["transcription"] == ["cohere", "whisper-v3-turbo"]
+        existing = {"transcription": ["whisper-v3", "whisper-v3-turbo"]}
+        assert merge_profile_picks(existing, profile)["transcription"] == [
+            "cohere", "whisper-v3", "whisper-v3-turbo"]
+
+    def test_cohere_runs_in_process_not_on_the_mlx_server(self):
+        """mlx-openai-server only serves Whisper; sending Cohere there 404s."""
+        from lib.models import hf_model_backend
+        assert hf_model_backend("transcription", "cohere_asr_v2") == "mlx-audio"
+        assert hf_model_backend("transcription", "whisper") == "mlx"
+
+
+class TestSuiteConfigIsolation:
+    """profile-server's load_profiles() migrates and rewrites profiles.json
+    and mcp_preferences.json whenever PROFILES_VERSION changes. Run against
+    the real config dir, a branch that bumps the version rewrites the
+    developer's live profiles (it happened, 2026-12-08)."""
+
+    def test_lib_config_paths_point_away_from_the_real_config_dir(self):
+        import lib.models
+        real = Path("~/.config/local-models").expanduser()
+        for path in (lib.models.PROFILES_FILE, lib.models.MCP_PREFS_FILE,
+                     lib.models.NETWORK_CONF, lib.models.MODEL_PREFS_FILE):
+            assert real not in path.parents, path
+
+
+class TestTtsReferenceVoices:
+    """Fish Audio Drama 3 has no built-in voices: without a reference clip
+    it invents a new voice on every call (measured: clips from separate
+    calls are as dissimilar as two different speakers). SP ships reference
+    clips so a voice preset sounds the same call after call."""
+
+    def test_only_drama_needs_a_reference_voice(self):
+        from lib.models import tts_needs_reference_voice
+        assert tts_needs_reference_voice("mlx-community/fish-audio-drama-3-4bit")
+        assert tts_needs_reference_voice("someone/fish-drama3-8bit")
+        assert not tts_needs_reference_voice("mlx-community/Voxtral-4B-TTS-2603-mlx-4bit")
+        assert not tts_needs_reference_voice("mlx-community/chatterbox-fp16")
+
+    def test_voice_names_map_by_gender(self):
+        """local_speak's default voice and every Voxtral preset end in
+        _male/_female; those keep working when the profile switches model."""
+        from lib.models import tts_reference_voice
+        female_clip, _ = tts_reference_voice("female")
+        male_clip, _ = tts_reference_voice("male")
+        assert female_clip != male_clip
+        assert tts_reference_voice("casual_female")[0] == female_clip
+        assert tts_reference_voice("de_female")[0] == female_clip
+        assert tts_reference_voice("casual_male")[0] == male_clip
+        assert tts_reference_voice("FR_MALE")[0] == male_clip
+
+    def test_unknown_voice_fails_loud(self):
+        from lib.models import tts_reference_voice
+        with pytest.raises(ValueError, match="alloy"):
+            tts_reference_voice("alloy")
+
+    def test_reference_clips_ship_at_full_bandwidth(self):
+        """Drama copies the reference's bandwidth: a 16 kHz clip gives
+        dull speech, and a missing file fails every call."""
+        import wave
+        from lib.models import TTS_REFERENCE_VOICES, tts_reference_voice
+        for name in TTS_REFERENCE_VOICES:
+            clip, transcript = tts_reference_voice(name)
+            with wave.open(clip) as w:
+                assert w.getframerate() >= 44100, clip
+                assert 3 <= w.getnframes() / w.getframerate() <= 15, clip
+            assert transcript.strip()
+
 
 class TestDefaultProfilesSeeding:
     """The installer and the menu bar app both seed profiles.json from
@@ -1876,3 +2053,335 @@ class TestHeartbeatPayload:
         assert payload["usage"][0]["tool"] == "vision"
         assert payload["audit"][0]["status"] == "pass"
         assert "sent_at" in payload
+
+
+class TestMfluxUpgrade:
+    """The puller's worker reinstalls an installed mflux that isn't the pin
+    (auto-update never reinstalls tools). Commands are recorded, not run:
+    running them would reinstall the developer's own mflux."""
+
+    @staticmethod
+    def _app():
+        app = object.__new__(menubar.LocalModelsApp)
+        app._mflux_upgrade_failed_at = None
+        return app
+
+    @staticmethod
+    def _run(app, installed_before, install_rc=0, installed_after=None):
+        commands = []
+
+        def fake_run(cmd, **kw):
+            commands.append(cmd)
+            if cmd[:3] == ["uv", "tool", "list"]:
+                listed = installed_before if len(commands) == 1 else installed_after
+                out = f"mflux v{listed}\n- mflux-generate\n" if listed else ""
+                return subprocess.CompletedProcess(cmd, 0, stdout=out, stderr="")
+            return subprocess.CompletedProcess(cmd, install_rc)
+
+        with patch.object(menubar.subprocess, "run", fake_run), \
+             patch.object(menubar.rumps, "notification") as notify:
+            app._ensure_mflux_version()
+        installs = [c for c in commands if c[:3] == ["uv", "tool", "install"]]
+        return installs, notify
+
+    def test_stale_mflux_is_reinstalled_at_the_pin(self):
+        installs, notify = self._run(self._app(), "0.18.1",
+                                     installed_after=menubar.MFLUX_VERSION)
+        assert installs == [["uv", "tool", "install", "--python", "3.12",
+                             f"mflux=={menubar.MFLUX_VERSION}"]]
+        notify.assert_not_called()
+
+    def test_pinned_or_absent_mflux_is_left_alone(self):
+        for installed in (menubar.MFLUX_VERSION, None):
+            installs, _ = self._run(self._app(), installed)
+            assert installs == [], installed
+
+    def test_an_unreadable_tool_list_does_not_stop_the_downloads(self):
+        """The check runs first in the download worker: if `uv tool list`
+        hangs or uv is missing, raising would kill every download, every
+        tick."""
+        for error in (FileNotFoundError(2, "No such file", "uv"),
+                      subprocess.TimeoutExpired(["uv", "tool", "list"], 30)):
+            app = self._app()
+            with patch.object(menubar.subprocess, "run", side_effect=error):
+                app._ensure_mflux_version()
+            assert app._mflux_upgrade_failed_at is not None
+
+    def test_an_unreadable_tool_list_after_the_install_counts_as_a_failure(self):
+        """The recheck after the install used to run outside any guard: a
+        hang there raised out of the download worker and killed the batch."""
+        app = self._app()
+        calls = []
+
+        def fake_run(cmd, **kw):
+            calls.append(cmd)
+            if cmd[:3] == ["uv", "tool", "list"]:
+                if len(calls) > 1:
+                    raise subprocess.TimeoutExpired(cmd, 30)
+                return subprocess.CompletedProcess(cmd, 0, stdout="mflux v0.18.1\n", stderr="")
+            return subprocess.CompletedProcess(cmd, 0)
+
+        with patch.object(menubar.subprocess, "run", fake_run), \
+             patch.object(menubar.rumps, "notification") as notify:
+            app._ensure_mflux_version()
+        assert app._mflux_upgrade_failed_at is not None
+        assert notify.call_count == 1
+
+    def test_failed_upgrade_notifies_once_then_waits_an_hour(self):
+        app = self._app()
+        installs, notify = self._run(app, "0.18.1", install_rc=1,
+                                     installed_after="0.18.1")
+        assert len(installs) == 1
+        assert notify.call_count == 1
+        retry, _ = self._run(app, "0.18.1", install_rc=1, installed_after="0.18.1")
+        assert retry == [], "a failed upgrade retried before the cooldown"
+
+
+def test_autopull_downloads_flux3_scoped():
+    app = _version_check_app(0, {"image_gen": "black-forest-labs/flux-3-image-klein"})
+    pulls = []
+    with patch.object(menubar, "load_profiles", return_value=app._profiles), \
+         patch.object(menubar, "get_ollama_models", return_value=[]), \
+         patch.object(menubar, "profile_mlx_subfolder_models", return_value=set()), \
+         patch.object(menubar, "hf_repo_cached", return_value=False), \
+         patch.object(menubar.LocalModelsApp, "_autopull_hf",
+                      lambda self, repo, extra_args=(), verify=None: pulls.append((repo, list(extra_args))) or True), \
+         patch.object(menubar.rumps, "notification"):
+        app._autopull_worker()
+    assert pulls == [("black-forest-labs/flux-3-image-klein",
+                      ["--include", "text_encoder/*", "--include", "transformer/*", "--include", "vae/*"])]
+
+
+def _gated_flux3_run(app, downloads):
+    """One worker pass with FLUX 3 not on disk; return the notices sent."""
+    flux3 = "black-forest-labs/flux-3-image-klein"
+    with patch.object(menubar, "load_profiles", return_value=app._profiles), \
+         patch.object(menubar, "get_ollama_models", return_value=[]), \
+         patch.object(menubar, "profile_mlx_subfolder_models", return_value=set()), \
+         patch.object(menubar, "hf_repo_cached", side_effect=lambda repo: repo != flux3), \
+         patch.object(menubar.LocalModelsApp, "_autopull_hf", _downloads_that(downloads)), \
+         patch.object(menubar.rumps, "notification") as notify:
+        app._autopull_worker()
+    return [c.args[1:] for c in notify.call_args_list]
+
+
+def _downloads_that(outcome):
+    def download(self, repo, extra_args=(), verify=None):
+        if isinstance(outcome, Exception):
+            raise outcome
+        return outcome
+    return download
+
+
+def _refused():
+    return menubar.HfAccessRefusedError("black-forest-labs/flux-3-image-klein")
+
+
+@pytest.fixture
+def fresh_license_notices(tmp_path, monkeypatch):
+    monkeypatch.setattr(menubar, "LICENSE_NOTICES_FILE", tmp_path / "license_notices.json")
+
+
+def _flux3_app():
+    return _version_check_app(0, {"image_gen": "black-forest-labs/flux-3-image-klein",
+                                  "image_edit": "black-forest-labs/FLUX.2-klein-4B"})
+
+
+def test_a_failed_gated_download_says_where_to_accept_the_license(fresh_license_notices):
+    """A 401 on FLUX 3 isn't fixed by retrying hourly: the machine's HF
+    login has to accept the license. A generic "download failed" leaves the
+    tier on its fallback indefinitely with nobody told why."""
+    notices = _gated_flux3_run(_flux3_app(), downloads=_refused())
+    messages = [text for _title, text in notices]
+    assert any("https://huggingface.co/black-forest-labs/flux-3-image-klein" in m
+               and "hf auth login" in m for m in messages), messages
+
+
+def test_the_license_notice_is_not_repeated_after_a_restart(fresh_license_notices):
+    """Every auto-update restarts the app; the notice came back each time,
+    and a user who can't accept a non-commercial license could only stop
+    it by turning off every download."""
+    first_run = ["Downloading new models", "Accept a model license"]
+    assert [title for title, _ in _gated_flux3_run(_flux3_app(), downloads=_refused())] == first_run
+    assert _gated_flux3_run(_flux3_app(), downloads=_refused()) == []
+
+
+def test_the_license_notice_returns_once_the_license_was_accepted_and_lost(fresh_license_notices):
+    first_run = ["Downloading new models", "Accept a model license"]
+    assert [title for title, _ in _gated_flux3_run(_flux3_app(), downloads=_refused())] == first_run
+    assert [title for title, _ in _gated_flux3_run(_flux3_app(), downloads=True)] == ["Models ready"]
+    assert [title for title, _ in _gated_flux3_run(_flux3_app(), downloads=_refused())] == first_run
+
+
+def test_a_gated_download_that_fails_for_another_reason_is_not_a_license_problem(fresh_license_notices):
+    """Every failure of a gated repo was reported as an unaccepted license
+    and then silenced for good: a full disk or a dropped connection on the
+    20GB FLUX 3 download sent the user to accept a license they had."""
+    notices = _gated_flux3_run(_flux3_app(), downloads=False)
+    assert [title for title, _ in notices] == ["Downloading new models", "Model download failed"]
+    assert not menubar.LICENSE_NOTICES_FILE.exists()
+
+
+class TestHfDownloadRefusals:
+    """_autopull_hf tells a Hub refusal from any other failure by what
+    `hf download` printed on this attempt."""
+
+    GATED_HF2 = "Error: Access denied. Model 'acme/gated' requires approval."
+    GATED_HF1 = ("huggingface_hub.errors.GatedRepoError: 403 Client Error.\n\n"
+                 "Cannot access gated repo for url https://huggingface.co/api/models/acme/gated.")
+    DISK_FULL = "OSError: [Errno 28] No space left on device"
+
+    @pytest.fixture
+    def fake_hf(self, tmp_path, monkeypatch):
+        bin_dir = tmp_path / "bin"
+        bin_dir.mkdir()
+        monkeypatch.setenv("PATH", f"{bin_dir}:{os.environ['PATH']}")
+        calls = tmp_path / "calls"
+        repo = f"sp-test/{tmp_path.name}"
+        log = Path(f"/tmp/autopull_hf_{repo.replace('/', '_')}.log")
+
+        def printing(output):
+            script = bin_dir / "hf"
+            script.write_text(f"#!/bin/sh\necho call >> {calls}\ncat >&2 <<'OUT'\n{output}\nOUT\nexit 1\n")
+            script.chmod(0o755)
+            return repo
+
+        yield printing, (lambda: calls.read_text().count("call") if calls.exists() else 0), log
+        log.unlink(missing_ok=True)
+
+    def _app(self):
+        return _version_check_app(0, {})
+
+    @pytest.mark.parametrize("output", [GATED_HF2, GATED_HF1])
+    def test_a_gated_refusal_raises_without_the_plain_http_retry(self, fake_hf, output):
+        printing, attempts, _log = fake_hf
+        with pytest.raises(menubar.HfAccessRefusedError):
+            self._app()._autopull_hf(printing(output))
+        assert attempts() == 1
+
+    def test_any_other_failure_is_a_failed_download(self, fake_hf):
+        printing, attempts, _log = fake_hf
+        assert self._app()._autopull_hf(printing(self.DISK_FULL)) is False
+        assert attempts() == 2
+
+    def test_an_earlier_refusal_in_the_log_does_not_count(self, fake_hf):
+        """The log is appended across runs; a license since accepted must
+        not make today's full disk read as a refusal."""
+        printing, _attempts, log = fake_hf
+        repo = printing(self.DISK_FULL)
+        log.write_text(self.GATED_HF2 + "\n")
+        assert self._app()._autopull_hf(repo) is False
+
+
+def test_the_menu_bar_activates_a_profile_the_same_way_as_the_activate_button():
+    """Startup and the Remote/Local toggle activate through the menu bar's
+    own copy of the merge, which only promoted picks: the profile's
+    fallbacks (Whisper behind Cohere Transcribe) and thinking settings
+    (off for qwen3.5-small on 32GB) never reached the preferences."""
+    from lib.models import DEFAULT_PROFILES, merge_profile_picks
+    profiles = {**DEFAULT_PROFILES, "active": "64gb"}
+    stale_prefs = {"code": ["qwen3.8:27b-mlx"], "thinking": {"code": True}}
+    saved = {}
+    app = _version_check_app(0, {})
+    with patch.object(menubar, "load_profiles", return_value=json.loads(json.dumps(profiles))), \
+         patch.object(menubar, "save_profiles", lambda data: saved.update(profiles=data)), \
+         patch.object(menubar, "load_mcp_prefs", return_value=json.loads(json.dumps(stale_prefs))), \
+         patch.object(menubar, "save_mcp_prefs", lambda prefs: saved.update(prefs=prefs)):
+        app._activate_profile("32gb")
+    assert saved["profiles"]["active"] == "32gb"
+    assert saved["prefs"] == merge_profile_picks(stale_prefs, DEFAULT_PROFILES["profiles"]["32gb"])
+
+
+def test_moving_off_32gb_turns_thinking_back_on():
+    """The 32GB preset turns thinking off for qwen3.5-small. The merge only
+    added thinking entries, so a Mac moved to a bigger tier kept them and
+    ran qwen3.8-27B without thinking on every task the small model had."""
+    from lib.models import DEFAULT_PROFILES, merge_profile_picks
+    presets = DEFAULT_PROFILES["profiles"]
+    prefs = merge_profile_picks(merge_profile_picks({}, presets["32gb"]), presets["64gb"])
+    turned_off = presets["32gb"]["thinking"]
+    assert {t: prefs.get("thinking", {}).get(t, True) for t in turned_off} == {t: True for t in turned_off}
+
+
+def test_a_thinking_setting_survives_a_merge_that_keeps_the_pick():
+    from lib.models import merge_profile_picks
+    prefs = {"code": ["qwen3.8:27b-mlx"], "thinking": {"code": False}}
+    merged = merge_profile_picks(prefs, {"tasks": {"code": "qwen3.8:27b-mlx"}})
+    assert merged["thinking"] == {"code": False}
+
+
+def test_32gb_text_tasks_run_qwen35_small_without_thinking():
+    """Through the MCP's 4096-token cap, qwen3.5-small with thinking on
+    ran out of budget on 95 of 135 bake-off prompts and returned only its
+    reasoning (no answer); off, it scored higher on every task (math 49 vs
+    41/50, code 38 vs 11/40) at a twelfth of the latency. Thinking defaults
+    on for every task, so the preset has to turn it off."""
+    from lib.models import DEFAULT_PROFILES, merge_profile_picks
+    preset = DEFAULT_PROFILES["profiles"]["32gb"]
+    prefs = merge_profile_picks({"thinking": {"general": True}}, preset)
+    small_tasks = [t for t, m in preset["tasks"].items() if m == "qwen3.5-small"]
+    assert small_tasks
+    assert {t: prefs["thinking"].get(t, True) for t in small_tasks} == {t: False for t in small_tasks}
+
+
+def _profile_startup(tmp_path, ram_gb, existing=None):
+    prof_path, prefs_path = tmp_path / "profiles.json", tmp_path / "mcp_preferences.json"
+    if existing is not None:
+        prof_path.write_text(json.dumps(existing))
+    app = object.__new__(menubar.LocalModelsApp)
+    app.ram_gb = ram_gb
+    with patch.object(menubar, "PROFILES_FILE", str(prof_path)), \
+         patch.object(menubar, "MCP_PREFS_FILE", str(prefs_path)):
+        app._ensure_active_profile()
+    return json.loads(prof_path.read_text())["active"], json.loads(prefs_path.read_text())
+
+
+def test_a_fresh_install_starts_on_the_profile_its_ram_fits(tmp_path):
+    """The presets name 64gb as active, and startup kept any active profile
+    that exists, so a new 32GB or 512GB Mac ran the 64GB picks, and the
+    auto-puller downloaded them."""
+    from lib.models import DEFAULT_PROFILES
+    active, prefs = _profile_startup(tmp_path, ram_gb=32)
+    assert active == "32gb"
+    assert prefs["general"][0] == DEFAULT_PROFILES["profiles"]["32gb"]["tasks"]["general"]
+
+
+def test_startup_keeps_the_profile_a_user_chose(tmp_path):
+    from lib.models import DEFAULT_PROFILES
+    chosen = {**DEFAULT_PROFILES, "active": "64gb"}
+    active, _ = _profile_startup(tmp_path, ram_gb=32, existing=chosen)
+    assert active == "64gb"
+
+
+def _config_in(tmp_path, monkeypatch, active):
+    from lib import models
+    monkeypatch.setattr(models, "PROFILES_FILE", tmp_path / "profiles.json")
+    monkeypatch.setattr(models, "MCP_PREFS_FILE", tmp_path / "mcp_preferences.json")
+    models.PROFILES_FILE.write_text(json.dumps({**models.DEFAULT_PROFILES, "active": active}))
+    return models
+
+
+def test_install_activates_the_profile_it_pulled(tmp_path, monkeypatch):
+    """install.sh asked which profile to pull models for, then left the
+    seeded 64gb profile active, so the Mac ran models it hadn't pulled."""
+    models = _config_in(tmp_path, monkeypatch, active="64gb")
+    models.activate_profile("512gb")
+    assert json.loads(models.PROFILES_FILE.read_text())["active"] == "512gb"
+    assert json.loads(models.MCP_PREFS_FILE.read_text()) == \
+        models.merge_profile_picks({}, models.DEFAULT_PROFILES["profiles"]["512gb"])
+
+
+def test_install_refuses_a_profile_that_does_not_exist(tmp_path, monkeypatch):
+    models = _config_in(tmp_path, monkeypatch, active="64gb")
+    with pytest.raises(ValueError, match="no profile named '512GB'"):
+        models.activate_profile("512GB")
+    assert json.loads(models.PROFILES_FILE.read_text())["active"] == "64gb"
+
+
+def test_moe_tag_without_expert_metadata_reads_its_active_size_from_the_name():
+    """Ollama's safetensors tags carry no expert counts, so
+    qwen4:35b-a3b-nvfp4 (3B active) counted as fully active and cleared
+    reasoning's 10B floor, which its GGUF twin, with expert counts, fails."""
+    from lib.models import active_params_b
+    assert active_params_b("qwen4:35b-a3b-nvfp4", 56.8, "qwen3_5", None, None) == 3.0
+    assert active_params_b("qwen3.8:27b-mlx", 27.8, "qwen3_5", None, None) == 27.8

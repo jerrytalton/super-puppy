@@ -1,6 +1,6 @@
 # /// script
 # requires-python = ">=3.12"
-# dependencies = ["mcp[cli]==1.26.0", "httpx==0.28.1", "sentence-transformers==5.3.0", "torch==2.11.0", "pyyaml==6.0.3", "mlx-audio[tts] @ git+https://github.com/Blaizzy/mlx-audio.git@e42e1431fcf89af313375296c46d03a0153c4aa7", "mlx-video @ git+https://github.com/Blaizzy/mlx-video.git@9ab4826d20e39286af13a26615c33b403d48be72", "mlx-video-with-audio==0.1.33", "numba>=0.60"]
+# dependencies = ["mcp[cli]==1.26.0", "httpx==0.28.1", "pillow==13.0.0", "sentence-transformers==5.3.0", "torch==2.11.0", "pyyaml==6.0.3", "mlx-audio[tts]==0.6.10", "mistral-common[audio]==1.13.1", "transformers==5.27.0", "mlx-video @ git+https://github.com/Blaizzy/mlx-video.git@9ab4826d20e39286af13a26615c33b403d48be72", "mlx-video-with-audio==0.1.33", "numba>=0.60"]
 # ///
 """
 Local Models MCP Server for Super Puppy.
@@ -12,16 +12,20 @@ Claude reasons; local models do heavy lifting.
 import anyio
 import asyncio
 import base64
+import fcntl
 import json
 import logging
 import os
 import re
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import uuid
 from collections import OrderedDict, defaultdict
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from pathlib import Path
 
 import httpx
@@ -29,6 +33,11 @@ from mcp.server.fastmcp import FastMCP
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from lib import activity
+from lib.chat_replies import ds4_answer, mlx_answer, ollama_answer
+from lib.image_prompts import needs_prompt_upsampling, upsampled_prompt, upsampler_request
+from lib.media_jobs import open_media_job_lock
+from lib.stt import transcribe_in_process
+from lib.tts import synthesize_speech
 from lib.hf_scanner import (
     check_wan_snapshot_ready,
     hf_newest_snapshot,
@@ -37,6 +46,7 @@ from lib.hf_scanner import (
 )
 from lib.models import (
     ALWAYS_EXCLUDE,
+    COHERE_TRANSCRIBE_LANGUAGES,
     DS4_ACTIVE_PARAMS_B,
     DS4_MODEL_NAME,
     DS4_TOTAL_PARAMS_B,
@@ -51,14 +61,27 @@ from lib.models import (
     MLX_SERVER_CONFIG,
     NETWORK_CONF,
     active_params_b,
+    ollama_total_params_b,
+    cohere_language,
     ds4_installed,
     ds4_live_context,
-    image_backend_eligible,
+    hf_model_backend,
+    image_candidate_eligible,
+    mflux_binary,
+    mflux_installed,
+    uninstalled_mflux_binary,
+    is_cohere_transcribe,
+    MFLUX_VERSION,
+    write_edit_source,
     mflux_command,
     mflux_edit_command,
-    mflux_is_turbo,
     model_has_vision,
     pick_model_from_prefs,
+    transcription_model_handles,
+    thinking_default,
+    tts_model_for_reference_clip,
+    tts_needs_reference_voice,
+    tts_reference_voice,
 )
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.responses import JSONResponse
@@ -426,12 +449,7 @@ async def discover_models():
                 if cache_key in _ollama_show_cache:
                     return name, dict(_ollama_show_cache[cache_key])
                 details = m.get("details", {})
-                total_b = 0.0
-                try:
-                    total_b = float(details.get("parameter_size", "0").rstrip("B"))
-                except (ValueError, AttributeError):
-                    pass
-
+                mi = {}
                 ctx, has_vision = 0, False
                 expert_count, expert_used = None, None
                 family = ""
@@ -463,6 +481,7 @@ async def discover_models():
                     shown = show.status_code == 200
                 except Exception:
                     pass
+                total_b = ollama_total_params_b(mi, details.get("parameter_size"))
 
                 ab = active_params_b(
                     name, total_b, family,
@@ -612,7 +631,7 @@ async def discover_models():
             name = hf_model["name"]
             if name not in models:
                 models[name] = {
-                    "backend": HF_TASK_BACKENDS[hf_model["task"]],
+                    "backend": hf_model_backend(hf_model["task"], hf_model["model_type"]),
                     "total_params_b": hf_model["total_params_b"],
                     "active_params_b": hf_model["total_params_b"],
                     "context": 0,
@@ -654,7 +673,7 @@ def thinking_enabled(task: str) -> bool:
     """Check if thinking mode is enabled for a task."""
     prefs = load_mcp_prefs()
     thinking = prefs.get("thinking", {})
-    return bool(thinking.get(task, True))
+    return bool(thinking.get(task, thinking_default(task)))
 
 
 def _resolve_model(name: str) -> tuple[str, str] | None:
@@ -676,7 +695,8 @@ def _resolve_model(name: str) -> tuple[str, str] | None:
     return None
 
 
-def pick_model(task: str, override: str | None = None) -> tuple[str, str]:
+def pick_model(task: str, override: str | None = None,
+               language: str | None = None) -> tuple[str, str]:
     """Pick best model for a task. Returns (model_name, backend).
 
     Walks the shared picker (override → task prefs → general prefs)
@@ -695,7 +715,9 @@ def pick_model(task: str, override: str | None = None) -> tuple[str, str]:
     if task == "vision":
         is_eligible = lambda name, _backend: _models.get(name, {}).get("vision", False)
     elif task in ("image_gen", "image_edit"):
-        is_eligible = image_backend_eligible
+        is_eligible = image_candidate_eligible(task)
+    elif task == "transcription":
+        is_eligible = lambda name, _backend: transcription_model_handles(name, language)
 
     result = pick_model_from_prefs(
         task, _models, prefs,
@@ -800,6 +822,10 @@ def _http_error_detail(e: httpx.HTTPStatusError, action: str) -> str:
     return f"{action}: HTTP {e.response.status_code} from {e.request.url} — {body}"
 
 
+# An 8K-token reply took up to 170s on an M3 Ultra; slower Macs need the headroom.
+CHAT_TIMEOUT_S = 600
+
+
 async def chat_ollama(model: str, messages: list[dict],
                       max_tokens: int = 4096, think: bool = True) -> str:
     body = {"model": model, "messages": messages, "stream": False,
@@ -807,16 +833,16 @@ async def chat_ollama(model: str, messages: list[dict],
     if not think:
         body["think"] = False
     try:
-        async with httpx.AsyncClient(timeout=300) as client:
+        async with httpx.AsyncClient(timeout=CHAT_TIMEOUT_S) as client:
             resp = await client.post(f"{OLLAMA_URL}/api/chat", json=body)
             resp.raise_for_status()
-            return resp.json()["message"]["content"]
+            return ollama_answer(model, resp.json(), max_tokens)
     except httpx.HTTPStatusError as e:
         raise RuntimeError(_http_error_detail(e, f"Ollama chat ({model})")) from e
     except httpx.ConnectError:
         raise RuntimeError(f"Ollama chat ({model}): cannot connect to {OLLAMA_URL} — is Ollama running?")
     except httpx.TimeoutException:
-        raise RuntimeError(f"Ollama chat ({model}): request timed out after 300s")
+        raise RuntimeError(f"Ollama chat ({model}): request timed out after {CHAT_TIMEOUT_S}s")
 
 
 async def chat_mlx(model: str, messages: list[dict],
@@ -829,16 +855,16 @@ async def chat_mlx(model: str, messages: list[dict],
         # tokenizer. Non-Qwen MLX models silently ignore this field.
         body["chat_template_kwargs"] = {"enable_thinking": False}
     try:
-        async with httpx.AsyncClient(timeout=300) as client:
+        async with httpx.AsyncClient(timeout=CHAT_TIMEOUT_S) as client:
             resp = await client.post(f"{MLX_URL}/v1/chat/completions", json=body)
             resp.raise_for_status()
-            return resp.json()["choices"][0]["message"]["content"]
+            return mlx_answer(model, resp.json(), max_tokens, think)
     except httpx.HTTPStatusError as e:
         raise RuntimeError(_http_error_detail(e, f"MLX chat ({model})")) from e
     except httpx.ConnectError:
         raise RuntimeError(f"MLX chat ({model}): cannot connect to {MLX_URL} — is mlx-openai-server running?")
     except httpx.TimeoutException:
-        raise RuntimeError(f"MLX chat ({model}): request timed out after 300s")
+        raise RuntimeError(f"MLX chat ({model}): request timed out after {CHAT_TIMEOUT_S}s")
 
 
 async def chat_ds4(model: str, messages: list[dict],
@@ -864,9 +890,7 @@ async def chat_ds4(model: str, messages: list[dict],
             # ds4's JSON encoder can emit unescaped control characters in
             # long reasoning_content (observed 2026-07-22); strict parsing
             # (resp.json()) intermittently crashes dispatch.
-            data = json.loads(resp.text, strict=False)
-            msg = data["choices"][0]["message"]
-            return msg.get("content") or msg.get("reasoning_content") or ""
+            return ds4_answer(model, json.loads(resp.text, strict=False), max_tokens, think)
     except httpx.HTTPStatusError as e:
         raise RuntimeError(_http_error_detail(e, f"ds4 chat ({model})")) from e
     except httpx.ConnectError:
@@ -934,7 +958,7 @@ async def local_generate(
     context_files: list[str] | None = None,
     model: str | None = None,
     system_prompt: str | None = None,
-    max_tokens: int = 4096,
+    max_tokens: int = 8192,
 ) -> str:
     """Generate code or text using a local model.
 
@@ -946,7 +970,7 @@ async def local_generate(
         context_files: Optional list of absolute file paths to include as context.
         model: Optional model name override. Use local_models_status to see available models.
         system_prompt: Optional system prompt.
-        max_tokens: Maximum tokens to generate (default 4096).
+        max_tokens: Maximum tokens to generate, thinking included (default 8192).
     """
     is_code = any(w in prompt.lower() for w in [
         "code", "function", "class", "implement", "refactor", "convert",
@@ -1037,6 +1061,7 @@ async def local_review(
     file_paths: list[str] | None = None,
     focus: str | None = None,
     model: str | None = None,
+    max_tokens: int = 8192,
 ) -> str:
     """Get a second opinion on code from a local model.
 
@@ -1049,6 +1074,7 @@ async def local_review(
         file_paths: Absolute paths to files to review (alternative to code).
         focus: Optional focus area: "security", "performance", "correctness", "style".
         model: Optional model name override.
+        max_tokens: Maximum tokens to generate, thinking included (default 8192).
     """
     model_name, backend = pick_model("reasoning", model)
 
@@ -1081,7 +1107,7 @@ async def local_review(
          "content": f"Review this code:\n\n{review_content}"},
     ]
 
-    result = await chat(model_name, backend, messages, 4096,
+    result = await chat(model_name, backend, messages, max_tokens,
                         think=thinking_enabled("reasoning"))
     return f"[{model_name} via {backend}]\n\n{result}"
 
@@ -1091,6 +1117,7 @@ async def local_vision(
     image_paths: list[str],
     prompt: str = "Describe what you see in this image.",
     model: str | None = None,
+    max_tokens: int = 4096,
 ) -> str:
     """Analyze images from disk using a local vision model.
 
@@ -1102,6 +1129,7 @@ async def local_vision(
         image_paths: List of absolute paths to image files (PNG, JPG, etc).
         prompt: What to analyze about the image(s).
         model: Optional model name override. Must be a vision-capable model.
+        max_tokens: Maximum tokens to generate, thinking included (default 4096).
     """
     model_name, backend = pick_model("vision", model)
     if not _models.get(model_name, {}).get("vision"):
@@ -1128,12 +1156,12 @@ async def local_vision(
                     messages = [{"role": "user", "content": prompt,
                                  "images": images_b64}]
                     body = {"model": model_name, "messages": messages,
-                            "stream": False}
+                            "stream": False, "options": {"num_predict": max_tokens}}
                     if not thinking_enabled("vision"):
                         body["think"] = False
                     resp = await client.post(f"{OLLAMA_URL}/api/chat", json=body)
                     resp.raise_for_status()
-                    result = resp.json()["message"]["content"]
+                    result = ollama_answer(model_name, resp.json(), max_tokens)
                 else:
                     content = [{"type": "text", "text": prompt}]
                     for b64 in images_b64:
@@ -1143,11 +1171,16 @@ async def local_vision(
                         })
                     body = {"model": model_name,
                             "messages": [{"role": "user", "content": content}],
-                            "max_tokens": 4096, "stream": False}
+                            "max_tokens": max_tokens, "stream": False}
+                    think = thinking_enabled("vision")
+                    if not think:
+                        body["chat_template_kwargs"] = {"enable_thinking": False}
                     resp = await client.post(
                         f"{MLX_URL}/v1/chat/completions", json=body)
                     resp.raise_for_status()
-                    result = resp.json()["choices"][0]["message"]["content"]
+                    result = mlx_answer(model_name, resp.json(), max_tokens, think)
+    except RuntimeError as e:
+        return f"Error: {e}"
     except httpx.HTTPStatusError as e:
         return f"Error: {_http_error_detail(e, f'Vision ({model_name} via {backend})')}"
     except httpx.ConnectError:
@@ -1272,11 +1305,76 @@ async def local_computer_use(
     return f"{warning}{meta}\n\n{result}"
 
 
+# This process's waiters queue here; the flock keeps other processes out.
+_MEDIA_JOBS_HERE = asyncio.Lock()
+_MEDIA_JOB_LOCK_POLL_S = 0.25
+
+
+@asynccontextmanager
+async def _one_media_job_at_a_time() -> AsyncIterator[None]:
+    """Upsampling and drawing hold the GPU together, and callers fan out;
+    the flock (lib/media_jobs.py) keeps the Playground's jobs out too.
+
+    Polled, not a blocking flock() on a worker thread: cancelling that
+    waiter closed the file on the event-loop thread, and macOS blocks that
+    close() until the other process lets go, freezing every tool."""
+    async with _MEDIA_JOBS_HERE:
+        with open_media_job_lock() as lock:
+            while True:
+                try:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    await asyncio.sleep(_MEDIA_JOB_LOCK_POLL_S)
+            yield
+
+
+async def _until_it_exits(generator_run: asyncio.Future):
+    """Await mflux or mlx-video running on a worker thread. Cancelling the
+    call doesn't stop it there, so a cancelled call keeps the media lock
+    until the generator exits; the next job would otherwise load beside it."""
+    try:
+        return await asyncio.shield(generator_run)
+    except asyncio.CancelledError:
+        await asyncio.wait([generator_run])
+        raise
+
+
+def _image_candidates(task: str, override: str | None) -> list[str]:
+    prefs = load_mcp_prefs().get(task) or []
+    return ([override] if override else []) + ([prefs] if isinstance(prefs, str) else list(prefs))
+
+
+def _missing_mflux_error(binary: str) -> str:
+    return (f"Error: {binary} is not installed, or this mflux predates it. Install with: "
+            f"uv tool install --python 3.12 mflux=={MFLUX_VERSION}")
+
+
+async def _upsample_image_prompt(image_model: str, prompt: str,
+                                 image_b64: str | None = None) -> tuple[str, str]:
+    """(caption, upsampler): `prompt` expanded by the vision model into the
+    caption `image_model` was trained on. An edit passes its source image."""
+    upsampler, backend = pick_model("vision")
+    request = upsampler_request(image_model, prompt, backend, upsampler, image_b64)
+    base_url = OLLAMA_URL if backend == "ollama" else MLX_URL
+    with _gpu_request(backend, f"upsample:{upsampler}"):
+        try:
+            async with httpx.AsyncClient(timeout=300) as client:
+                resp = await client.post(f"{base_url}{request.path}", json=request.body)
+                resp.raise_for_status()
+        except httpx.HTTPStatusError as e:
+            raise RuntimeError(_http_error_detail(e, f"prompt upsampler ({upsampler})")) from e
+        except httpx.HTTPError as e:
+            raise RuntimeError(f"prompt upsampler ({upsampler}): {e!r}") from e
+    return upsampled_prompt(image_model, backend, resp.json()), upsampler
+
+
 @mcp.tool()
 async def local_image(
     prompt: str,
     output_path: str | None = None,
     model: str | None = None,
+    expand_prompt: bool = True,
 ) -> str:
     """Generate an image using a local model (Flux, Z-Image, etc).
 
@@ -1287,11 +1385,21 @@ async def local_image(
         prompt: Description of the image to generate.
         output_path: Where to save the image. Defaults to /tmp/local_image_<timestamp>.png.
         model: Optional model override. Defaults to best available image model.
+        expand_prompt: First expand the prompt, with the vision model, into the
+            detailed caption the image model was trained on. FLUX 3 Klein
+            requires it; models that don't ignore it. Pass False when the
+            prompt is already such a caption.
     """
     try:
         selected, backend = pick_model("image_gen", model)
     except ValueError:
+        binary = uninstalled_mflux_binary("image_gen", _image_candidates("image_gen", model))
+        if binary:
+            return _missing_mflux_error(binary)
         return "Error: no image generation model available. Need flux2 or similar."
+    if not mflux_installed(mflux_binary("image_gen", selected)):
+        # Before the upsampler: it loads 18GB, then mflux would fail anyway.
+        return _missing_mflux_error(mflux_binary("image_gen", selected))
 
     if not output_path:
         import time as _time
@@ -1302,57 +1410,67 @@ async def local_image(
 
     logging.info("generate image %s (%s): %s", selected, backend, prompt[:50])
 
-    if backend == "mflux":
-        with _gpu_request("mlx", f"image:{selected}"):
-            warning = _gpu_contention_warning("mlx")
-            loop = asyncio.get_event_loop()
-            binary, extra_args = mflux_command(selected)
-            steps = "4" if mflux_is_turbo(selected) else "20"
+    async with _one_media_job_at_a_time():
+        caption_note = ""
+        if expand_prompt and needs_prompt_upsampling(selected):
             try:
-                proc = await loop.run_in_executor(None, lambda: subprocess.run(
-                    [binary, *extra_args, "--prompt", prompt,
-                     "--output", output_path, "--steps", steps],
-                    capture_output=True, text=True, timeout=600,
-                    env={**os.environ, "PATH": f"/opt/homebrew/bin:{os.environ.get('PATH', '')}"},
-                ))
-                if proc.returncode != 0:
-                    return f"Error: {binary} failed:\n{proc.stderr[-500:]}"
-            except subprocess.TimeoutExpired:
-                return "Error: image generation timed out after 10 minutes."
+                prompt, upsampler = await _upsample_image_prompt(selected, prompt)
+            except (ValueError, RuntimeError) as e:
+                return (f"Error: {selected} draws from a detailed caption, and expanding the "
+                        f"prompt into one failed: {e}. Pass expand_prompt=False to send the prompt as written.")
+            caption_note = f"Prompt expanded by {upsampler}:\n{prompt}\n\n"
 
-        if not Path(output_path).exists():
-            return f"Error: output image was not created at {output_path}"
-        size = Path(output_path).stat().st_size
-        return f"{warning}[{selected} via mflux]\n\nImage saved to {output_path} ({size} bytes)"
+        if backend == "mflux":
+            with _gpu_request("mlx", f"image:{selected}"):
+                warning = _gpu_contention_warning("mlx")
+                loop = asyncio.get_event_loop()
+                binary, extra_args = mflux_command(selected)
+                try:
+                    proc = await _until_it_exits(loop.run_in_executor(None, lambda: subprocess.run(
+                        [binary, *extra_args, "--prompt", prompt, "--output", output_path],
+                        capture_output=True, text=True, timeout=600,
+                        env={**os.environ, "PATH": f"/opt/homebrew/bin:{os.environ.get('PATH', '')}"},
+                    )))
+                    if proc.returncode != 0:
+                        return f"Error: {binary} failed:\n{proc.stderr[-500:]}"
+                except FileNotFoundError:
+                    return _missing_mflux_error(binary)
+                except subprocess.TimeoutExpired:
+                    return "Error: image generation timed out after 10 minutes."
 
-    # Ollama backend
-    try:
-        with _gpu_request("ollama", f"image:{selected}"):
-            warning = _gpu_contention_warning("ollama")
-            async with httpx.AsyncClient(timeout=300) as client:
-                resp = await client.post(
-                    f"{OLLAMA_URL}/api/generate",
-                    json={"model": selected, "prompt": prompt, "stream": False},
-                )
-                resp.raise_for_status()
-                image_b64 = resp.json().get("image", "")
-    except httpx.HTTPStatusError as e:
-        return f"Error: {_http_error_detail(e, f'Image generation ({selected})')}"
-    except httpx.ConnectError:
-        return f"Error: Image generation ({selected}): cannot connect to {OLLAMA_URL} — is Ollama running?"
-    except httpx.TimeoutException:
-        return f"Error: Image generation ({selected}): request timed out after 300s"
+            if not Path(output_path).exists():
+                return f"Error: output image was not created at {output_path}"
+            size = Path(output_path).stat().st_size
+            return f"{warning}[{selected} via mflux]\n\n{caption_note}Image saved to {output_path} ({size} bytes)"
 
-    if not image_b64:
-        return f"Error: {selected} did not return an image."
+        # Ollama backend
+        try:
+            with _gpu_request("ollama", f"image:{selected}"):
+                warning = _gpu_contention_warning("ollama")
+                async with httpx.AsyncClient(timeout=300) as client:
+                    resp = await client.post(
+                        f"{OLLAMA_URL}/api/generate",
+                        json={"model": selected, "prompt": prompt, "stream": False},
+                    )
+                    resp.raise_for_status()
+                    image_b64 = resp.json().get("image", "")
+        except httpx.HTTPStatusError as e:
+            return f"Error: {_http_error_detail(e, f'Image generation ({selected})')}"
+        except httpx.ConnectError:
+            return f"Error: Image generation ({selected}): cannot connect to {OLLAMA_URL} — is Ollama running?"
+        except httpx.TimeoutException:
+            return f"Error: Image generation ({selected}): request timed out after 300s"
 
-    try:
-        image_data = base64.b64decode(image_b64)
-    except Exception as e:
-        return f"Error: Invalid image data from {selected}: {e}"
-    Path(output_path).write_bytes(image_data)
+        if not image_b64:
+            return f"Error: {selected} did not return an image."
 
-    return f"{warning}[{selected} via ollama]\n\nImage saved to {output_path} ({len(image_data)} bytes)"
+        try:
+            image_data = base64.b64decode(image_b64)
+        except Exception as e:
+            return f"Error: Invalid image data from {selected}: {e}"
+        Path(output_path).write_bytes(image_data)
+
+        return f"{warning}[{selected} via ollama]\n\nImage saved to {output_path} ({len(image_data)} bytes)"
 
 
 @mcp.tool()
@@ -1361,28 +1479,41 @@ async def local_image_edit(
     prompt: str,
     output_path: str | None = None,
     strength: float = 0.8,
-    steps: int = 4,
+    steps: int | None = None,
     seed: int | None = None,
     model: str | None = None,
+    expand_prompt: bool = True,
 ) -> str:
-    """Edit an image using a text prompt with Flux Kontext (local, on Apple Silicon).
+    """Edit an image using a text prompt (local, on Apple Silicon).
 
     Takes an existing image and modifies it according to the prompt.
     Good for recoloring, adding/removing elements, style transfer, etc.
 
     Args:
-        image_path: Absolute path to the input image to edit.
+        image_path: Absolute path to the input image to edit. Images over one
+            megapixel are edited at one megapixel, keeping their aspect ratio.
         prompt: Description of the desired changes (e.g. "make the dog white with a red cape").
         output_path: Where to save the result. Defaults to /tmp/local_edit_<timestamp>.png.
         strength: How much to change the image (0.0 = no change, 1.0 = ignore input). Default 0.8.
-        steps: Number of diffusion steps (more = higher quality, slower). Default 4.
+        steps: Number of diffusion steps. Default: the model's own schedule
+            (16 for FLUX 3 Klein, 4 for FLUX.2 klein), which mflux picks.
         seed: Optional random seed for reproducibility.
         model: Optional model override. Defaults to best available image edit model.
+        expand_prompt: First expand the request, with the vision model looking at
+            the image, into the detailed instruction the edit model was trained
+            on. FLUX 3 Klein requires it; models that don't ignore it. Pass False
+            when the prompt is already such an instruction.
     """
     try:
         selected, backend = pick_model("image_edit", model)
     except ValueError:
-        return "Error: no image editing model available. Need mflux-generate-kontext installed."
+        binary = uninstalled_mflux_binary("image_edit", _image_candidates("image_edit", model))
+        if binary:
+            return _missing_mflux_error(binary)
+        return "Error: no image editing model available."
+    if not mflux_installed(mflux_binary("image_edit", selected)):
+        # Before the upsampler: it loads 18GB, then mflux would fail anyway.
+        return _missing_mflux_error(mflux_binary("image_edit", selected))
 
     err = _validate_path(image_path, allowed_exts=_IMAGE_EXTS)
     if err:
@@ -1395,40 +1526,66 @@ async def local_image_edit(
     if err:
         return f"Error: {err}"
 
+    with tempfile.TemporaryDirectory() as scratch:
+        try:
+            source = await asyncio.get_running_loop().run_in_executor(
+                None, write_edit_source, image_path, scratch)
+        except OSError as e:
+            return f"Error: can't read {image_path} as an image: {e}"
+        return await _edit_image(selected, backend, source, prompt, output_path,
+                                 strength, steps, seed, expand_prompt)
+
+
+async def _edit_image(selected: str, backend: str, source: str, prompt: str, output_path: str,
+                      strength: float, steps: int | None, seed: int | None, expand_prompt: bool) -> str:
     logging.info("edit image %s: %s", selected, prompt[:60])
 
-    with _gpu_request(backend, f"image_edit:{selected}"):
-        warning = _gpu_contention_warning(backend)
+    async with _one_media_job_at_a_time():
+        caption_note = ""
+        if expand_prompt and needs_prompt_upsampling(selected):
+            image_b64 = base64.b64encode(Path(source).read_bytes()).decode()
+            try:
+                prompt, upsampler = await _upsample_image_prompt(selected, prompt, image_b64)
+            except (ValueError, RuntimeError) as e:
+                return (f"Error: {selected} edits from a detailed instruction, and expanding the "
+                        f"request into one failed: {e}. Pass expand_prompt=False to send the request as written.")
+            caption_note = f"Request expanded by {upsampler}:\n{prompt}\n\n"
 
-        edit = mflux_edit_command(selected)
-        cmd = [
-            edit.binary, *edit.extra_args,
-            edit.image_flag, image_path,
-            "--prompt", prompt,
-            "--output", output_path,
-            "--steps", str(steps),
-        ]
-        if edit.supports_strength:
-            cmd += ["--image-strength", str(strength)]
-        if seed is not None:
-            cmd.extend(["--seed", str(seed)])
+        with _gpu_request(backend, f"image_edit:{selected}"):
+            warning = _gpu_contention_warning(backend)
 
-        loop = asyncio.get_event_loop()
-        try:
-            proc = await loop.run_in_executor(None, lambda: subprocess.run(
-                cmd, capture_output=True, text=True, timeout=600,
-                env={**os.environ, "PATH": f"/opt/homebrew/bin:{os.environ.get('PATH', '')}"},
-            ))
-            if proc.returncode != 0:
-                return f"Error: mflux-generate-kontext failed:\n{proc.stderr[-500:]}"
-        except subprocess.TimeoutExpired:
-            return "Error: image editing timed out after 10 minutes."
+            edit = mflux_edit_command(selected)
+            cmd = [
+                edit.binary, *edit.extra_args,
+                edit.image_flag, source,
+                "--prompt", prompt,
+                "--output", output_path,
+            ]
+            if steps:
+                cmd += ["--steps", str(steps)]
+            if edit.supports_strength:
+                cmd += ["--image-strength", str(strength)]
+            if seed is not None:
+                cmd.extend(["--seed", str(seed)])
 
-    if not Path(output_path).exists():
-        return f"Error: output image was not created at {output_path}"
+            loop = asyncio.get_event_loop()
+            try:
+                proc = await _until_it_exits(loop.run_in_executor(None, lambda: subprocess.run(
+                    cmd, capture_output=True, text=True, timeout=600,
+                    env={**os.environ, "PATH": f"/opt/homebrew/bin:{os.environ.get('PATH', '')}"},
+                )))
+                if proc.returncode != 0:
+                    return f"Error: {edit.binary} failed:\n{proc.stderr[-500:]}"
+            except FileNotFoundError:
+                return _missing_mflux_error(edit.binary)
+            except subprocess.TimeoutExpired:
+                return "Error: image editing timed out after 10 minutes."
 
-    size = Path(output_path).stat().st_size
-    return f"{warning}[{selected} via {backend}]\n\nEdited image saved to {output_path} ({size} bytes)"
+        if not Path(output_path).exists():
+            return f"Error: output image was not created at {output_path}"
+
+        size = Path(output_path).stat().st_size
+        return f"{warning}[{selected} via {backend}]\n\n{caption_note}Edited image saved to {output_path} ({size} bytes)"
 
 
 @mcp.tool()
@@ -1483,77 +1640,78 @@ async def local_video(
     mode = "audio" if audio_genre else ("i2v" if image_path else "t2v")
     logging.info("generate video %s (%s, %s): %s", selected, backend, mode, prompt[:50])
 
-    with _gpu_request("mlx", f"video:{selected}"):
-        warning = _gpu_contention_warning("mlx")
-        loop = asyncio.get_event_loop()
+    async with _one_media_job_at_a_time():
+        with _gpu_request("mlx", f"video:{selected}"):
+            warning = _gpu_contention_warning("mlx")
+            loop = asyncio.get_event_loop()
 
-        if mode == "audio":
-            # mlx-video-with-audio: LTX-2 with synchronized audio
-            cmd = [
-                sys.executable, "-m", "mlx_video.generate_av",
-                "--prompt", prompt,
-                "--output-path", output_path,
-            ]
-            if width:
-                cmd.extend(["--width", str(width)])
-            if height:
-                cmd.extend(["--height", str(height)])
-            if num_frames:
-                cmd.extend(["--num-frames", str(num_frames)])
-            timeout = 1200
-        elif "ltx" in selected.lower():
-            # LTX-2 via mlx-video
-            cmd = [
-                sys.executable, "-m", "mlx_video.generate",
-                "--prompt", prompt,
-                "--output-path", output_path,
-            ]
-            if image_path:
-                cmd.extend(["--image", image_path])
-            if width:
-                cmd.extend(["--width", str(width)])
-            if height:
-                cmd.extend(["--height", str(height)])
-            if num_frames:
-                cmd.extend(["--num-frames", str(num_frames)])
-            timeout = 900
-        else:
-            # Wan2.x via mlx-video — generate_wan wants a filesystem path,
-            # so resolve the HF repo id to its local snapshot directory.
-            snapshot = hf_newest_snapshot(selected)
-            if snapshot is None:
-                return (f"Error: video model {selected} is not downloaded locally. "
-                        f"Pull it with `hf download {selected}` or from the profiles page.")
-            not_ready = check_wan_snapshot_ready(snapshot)
-            if not_ready:
-                return (f"Error: video model {selected} is still downloading "
-                        f"({not_ready}). Wait for the Downloads panel to hit "
-                        f"100% and try again.")
-            cmd = [
-                sys.executable, "-m", "mlx_video.generate_wan",
-                "--model-dir", str(snapshot),
-                "--prompt", prompt,
-                "--output-path", output_path,
-            ]
-            if image_path:
-                cmd.extend(["--image", image_path])
-            if width:
-                cmd.extend(["--width", str(width)])
-            if height:
-                cmd.extend(["--height", str(height)])
-            if num_frames:
-                cmd.extend(["--num-frames", str(num_frames)])
-            timeout = 900
+            if mode == "audio":
+                # mlx-video-with-audio: LTX-2 with synchronized audio
+                cmd = [
+                    sys.executable, "-m", "mlx_video.generate_av",
+                    "--prompt", prompt,
+                    "--output-path", output_path,
+                ]
+                if width:
+                    cmd.extend(["--width", str(width)])
+                if height:
+                    cmd.extend(["--height", str(height)])
+                if num_frames:
+                    cmd.extend(["--num-frames", str(num_frames)])
+                timeout = 1200
+            elif "ltx" in selected.lower():
+                # LTX-2 via mlx-video
+                cmd = [
+                    sys.executable, "-m", "mlx_video.generate",
+                    "--prompt", prompt,
+                    "--output-path", output_path,
+                ]
+                if image_path:
+                    cmd.extend(["--image", image_path])
+                if width:
+                    cmd.extend(["--width", str(width)])
+                if height:
+                    cmd.extend(["--height", str(height)])
+                if num_frames:
+                    cmd.extend(["--num-frames", str(num_frames)])
+                timeout = 900
+            else:
+                # Wan2.x via mlx-video — generate_wan wants a filesystem path,
+                # so resolve the HF repo id to its local snapshot directory.
+                snapshot = hf_newest_snapshot(selected)
+                if snapshot is None:
+                    return (f"Error: video model {selected} is not downloaded locally. "
+                            f"Pull it with `hf download {selected}` or from the profiles page.")
+                not_ready = check_wan_snapshot_ready(snapshot)
+                if not_ready:
+                    return (f"Error: video model {selected} is still downloading "
+                            f"({not_ready}). Wait for the Downloads panel to hit "
+                            f"100% and try again.")
+                cmd = [
+                    sys.executable, "-m", "mlx_video.generate_wan",
+                    "--model-dir", str(snapshot),
+                    "--prompt", prompt,
+                    "--output-path", output_path,
+                ]
+                if image_path:
+                    cmd.extend(["--image", image_path])
+                if width:
+                    cmd.extend(["--width", str(width)])
+                if height:
+                    cmd.extend(["--height", str(height)])
+                if num_frames:
+                    cmd.extend(["--num-frames", str(num_frames)])
+                timeout = 900
 
-        try:
-            proc = await loop.run_in_executor(None, lambda: subprocess.run(
-                cmd, capture_output=True, text=True, timeout=timeout,
-                env={**os.environ, "PATH": f"/opt/homebrew/bin:{os.environ.get('PATH', '')}"},
-            ))
-            if proc.returncode != 0:
-                return f"Error: video generation failed:\n{proc.stderr[-500:]}"
-        except subprocess.TimeoutExpired:
-            return f"Error: video generation timed out after {timeout // 60} minutes."
+            try:
+                proc = await _until_it_exits(loop.run_in_executor(None, lambda: subprocess.run(
+                    cmd, capture_output=True, text=True, timeout=timeout,
+                    env={**os.environ, "PATH": f"/opt/homebrew/bin:{os.environ.get('PATH', '')}"},
+                )))
+                if proc.returncode != 0:
+                    return f"Error: video generation failed:\n{proc.stderr[-500:]}"
+            except subprocess.TimeoutExpired:
+                return f"Error: video generation timed out after {timeout // 60} minutes."
 
     if not Path(output_path).exists():
         return f"Error: output video was not created at {output_path}"
@@ -1569,21 +1727,44 @@ async def local_transcribe(
     language: str | None = None,
     model: str | None = None,
 ) -> str:
-    """Transcribe audio to text using local Whisper v3.
+    """Transcribe speech in an audio file to text.
+
+    Pass `language` whenever you know it. Named as one of the 14 languages
+    Cohere Transcribe 2.0 knows (ar, de, el, en, es, fr, it, ja, ko, nl,
+    pl, pt, vi, zh), the audio goes to Cohere, which makes about half of
+    Whisper's word errors. Any other language, or none, goes to Whisper
+    v3, which detects the language itself.
 
     Args:
         audio_path: Absolute path to an audio file (mp3, wav, m4a, etc).
-        language: Optional language hint (e.g. "en", "es", "ja").
-        model: Optional model name override. Must be a whisper model.
+        language: Language code of the speech (e.g. "en", "es", "ja").
+        model: Optional model override (a Whisper model or Cohere Transcribe).
     """
     try:
-        whisper_model, backend = pick_model("transcription", model)
+        selected, backend = pick_model("transcription", model, language=language)
     except ValueError:
         return "Error: no transcription model available."
 
     err = _validate_path(audio_path, allowed_exts=_AUDIO_EXTS)
     if err:
         return f"Error: {err}"
+
+    if is_cohere_transcribe(selected):
+        code = cohere_language(language)
+        if code is None:
+            return (f"Error: {selected} only transcribes speech whose `language` is one of "
+                    f"{', '.join(sorted(COHERE_TRANSCRIBE_LANGUAGES))} (got {language!r}). "
+                    f"Leave `model` unset and Whisper handles any language.")
+        with _gpu_request(backend, f"transcribe:{selected}"):
+            warning = _gpu_contention_warning(backend)
+            loop = asyncio.get_event_loop()
+            try:
+                result = await loop.run_in_executor(None, lambda: transcribe_in_process(
+                    model=selected, audio_path=audio_path, language=code))
+            except Exception as e:
+                return f"Error: Transcription ({selected}): {e}"
+        return f"{warning}[{selected} via {backend}]\n\n{result}"
+
     try:
         audio_data = Path(audio_path).read_bytes()
     except Exception as e:
@@ -1597,11 +1778,11 @@ async def local_transcribe(
 
     url = MLX_URL if backend == "mlx" else OLLAMA_URL
     try:
-        with _gpu_request(backend, f"transcribe:{whisper_model}"):
+        with _gpu_request(backend, f"transcribe:{selected}"):
             warning = _gpu_contention_warning(backend)
             async with httpx.AsyncClient(timeout=300) as client:
                 files = {"file": (Path(audio_path).name, audio_data, ct)}
-                data = {"model": whisper_model}
+                data = {"model": selected}
                 if language:
                     data["language"] = language
 
@@ -1612,13 +1793,13 @@ async def local_transcribe(
                 resp.raise_for_status()
                 result = resp.json().get("text", resp.text)
     except httpx.HTTPStatusError as e:
-        return f"Error: {_http_error_detail(e, f'Transcription ({whisper_model})')}"
+        return f"Error: {_http_error_detail(e, f'Transcription ({selected})')}"
     except httpx.ConnectError:
-        return f"Error: Transcription ({whisper_model}): cannot connect to {url} — is the backend running?"
+        return f"Error: Transcription ({selected}): cannot connect to {url} — is the backend running?"
     except httpx.TimeoutException:
-        return f"Error: Transcription ({whisper_model}): request timed out after 300s"
+        return f"Error: Transcription ({selected}): request timed out after 300s"
 
-    return f"{warning}[{whisper_model} via {backend}]\n\n{result}"
+    return f"{warning}[{selected} via {backend}]\n\n{result}"
 
 
 @mcp.tool()
@@ -1633,27 +1814,33 @@ async def local_speak(
 ) -> str:
     """Generate speech from text using a local TTS model.
 
-    Supports Voxtral (20 preset voices, 9 languages) and Chatterbox
-    (voice cloning, 23 languages). Audio is saved to disk.
+    The profile picks the model: Fish Audio Drama 3 (80+ languages, voice
+    cloning) on 128GB+ machines, Voxtral (9 languages, 20 preset voices)
+    below that. Chatterbox clones voices in 23 languages. Audio is saved
+    to disk.
 
     Args:
         text: Text to speak.
         output_path: Where to save audio. Defaults to /tmp/local_tts_<timestamp>.wav.
-        voice: Voice preset. Voxtral voices: casual_male, casual_female,
+        voice: Voice preset. Drama 3: female or male (any name ending in
+               _female/_male also works). Voxtral: casual_male, casual_female,
                cheerful_female, neutral_male, neutral_female, fr_male, fr_female,
                es_male, es_female, de_male, de_female, it_male, it_female,
                pt_male, pt_female, nl_male, nl_female, ar_male, hi_male, hi_female.
-               Ignored when ref_audio is provided (Chatterbox voice cloning).
+               Ignored when ref_audio is provided.
         model: Optional model override. Defaults to profile-selected TTS model.
-               Use "mlx-community/chatterbox-fp16" for voice cloning.
         language: Language code (e.g. "en", "fr", "es", "de"). Default "en".
-        ref_audio: Path to a reference audio file for voice cloning (Chatterbox).
-        ref_text: Optional transcript of the reference audio (improves cloning).
+        ref_audio: Path to a reference clip to clone. Drama 3 clones it; with
+                   a profile pick that can't (Voxtral), Chatterbox does.
+        ref_text: Transcript of the reference clip. Pass it with ref_audio:
+                  without it, Drama 3 first downloads Whisper and transcribes
+                  the clip itself.
     """
+    requested_model = model
     try:
         model, backend = pick_model("tts", model)
     except ValueError:
-        return "Error: no TTS model available. Need Voxtral or Chatterbox downloaded."
+        return "Error: no TTS model available: download the profile's TTS pick first."
     if not output_path:
         import time as _time
         output_path = f"/tmp/local_tts_{int(_time.time())}.wav"
@@ -1664,57 +1851,30 @@ async def local_speak(
         err = _validate_path(ref_audio, allowed_exts=_AUDIO_EXTS)
         if err:
             return f"Error: {err}"
-
-    out_dir = os.path.dirname(output_path) or "/tmp"
-    prefix = Path(output_path).stem
-    fmt = Path(output_path).suffix.lstrip(".") or "wav"
+        try:
+            model = tts_model_for_reference_clip(model, named_by_caller=model == requested_model)
+        except ValueError as e:
+            return f"Error: {e}"
+    elif tts_needs_reference_voice(model):
+        try:
+            ref_audio, ref_text = tts_reference_voice(voice)
+        except ValueError as e:
+            return f"Error: {e}"
 
     logging.info("TTS %s: %s", model.split("/")[-1], text[:60])
-
-    def _generate():
-        from mlx_audio.tts.generate import generate_audio
-        kwargs = dict(
-            text=text,
-            model=model,
-            voice=voice,
-            lang_code=language,
-            output_path=out_dir,
-            file_prefix=prefix,
-            audio_format=fmt,
-            verbose=False,
-            play=False,
-        )
-        if ref_audio:
-            kwargs["ref_audio"] = ref_audio
-        if ref_text:
-            kwargs["ref_text"] = ref_text
-        generate_audio(**kwargs)
 
     with _gpu_request(backend, f"tts:{model.split('/')[-1]}"):
         warning = _gpu_contention_warning(backend)
         loop = asyncio.get_event_loop()
         try:
-            await loop.run_in_executor(None, _generate)
+            await loop.run_in_executor(None, lambda: synthesize_speech(
+                text=text, model=model, voice=voice, language=language,
+                output_path=output_path, ref_audio=ref_audio, ref_text=ref_text))
         except Exception as e:
             return f"Error generating speech: {e}"
 
-    # generate_audio appends _000 to the prefix
-    actual_path = os.path.join(out_dir, f"{prefix}_000.{fmt}")
-    if os.path.exists(actual_path):
-        final_path = output_path
-        os.rename(actual_path, final_path)
-    elif os.path.exists(output_path):
-        final_path = output_path
-    else:
-        import glob
-        candidates = glob.glob(os.path.join(out_dir, f"{prefix}*"))
-        if candidates:
-            final_path = max(candidates, key=os.path.getmtime)
-        else:
-            return f"Error: audio file was not created at {output_path}"
-
-    size = Path(final_path).stat().st_size
-    return f"{warning}[{model.split('/')[-1]} via {backend}]\n\nAudio saved to {final_path} ({size} bytes)"
+    size = Path(output_path).stat().st_size
+    return f"{warning}[{model.split('/')[-1]} via {backend}]\n\nAudio saved to {output_path} ({size} bytes)"
 
 
 @mcp.tool()
@@ -1724,6 +1884,7 @@ async def local_translate(
     source_language: str | None = None,
     file_paths: list[str] | None = None,
     model: str | None = None,
+    max_tokens: int = 8192,
 ) -> str:
     """Translate text between languages using a local multilingual model.
 
@@ -1736,6 +1897,7 @@ async def local_translate(
         source_language: Optional source language. Auto-detected if omitted.
         file_paths: Optional list of file paths to translate instead of inline text.
         model: Optional model override.
+        max_tokens: Maximum tokens to generate, thinking included (default 8192).
     """
     model_name, backend = pick_model("translation", model)
 
@@ -1761,7 +1923,7 @@ async def local_translate(
         {"role": "user", "content": content},
     ]
 
-    result = await chat(model_name, backend, messages, 8192,
+    result = await chat(model_name, backend, messages, max_tokens,
                         think=thinking_enabled("translation"))
     return f"[{model_name} via {backend}]\n\n{result}"
 
@@ -1772,6 +1934,7 @@ async def local_candidates(
     models: list[str] | None = None,
     system_prompt: str | None = None,
     max_models: int = 3,
+    max_tokens: int = 8192,
 ) -> str:
     """Run the same prompt against multiple local models in parallel.
 
@@ -1783,6 +1946,7 @@ async def local_candidates(
         models: Optional list of specific model names. Defaults to a diverse set.
         system_prompt: Optional system prompt applied to all models.
         max_models: Maximum number of models to query (default 3).
+        max_tokens: Maximum tokens each model generates, thinking included (default 8192).
     """
     if models:
         selected = [(m, _models[m]["backend"]) for m in models if m in _models]
@@ -1803,7 +1967,7 @@ async def local_candidates(
 
     async def query_one(model_name: str, backend: str) -> str:
         try:
-            result = await chat(model_name, backend, messages, 4096,
+            result = await chat(model_name, backend, messages, max_tokens,
                                 think=thinking_enabled("reasoning"))
             return f"### {model_name} [{backend}]\n\n{result}"
         except Exception as e:
@@ -2053,6 +2217,7 @@ async def local_dispatch(
     model: str | None = None,
     context_files: list[str] | None = None,
     task_type: str = "reasoning",
+    max_tokens: int = 8192,
 ) -> str:
     """Start a local model working on a task in the background. Returns immediately.
 
@@ -2069,6 +2234,7 @@ async def local_dispatch(
         model: Optional model override. Defaults to best reasoning model.
         context_files: Optional file paths to include as context.
         task_type: Task type for model selection (reasoning, code, general). Default: reasoning.
+        max_tokens: Maximum tokens to generate, thinking included (default 8192).
     """
     model_name, backend = pick_model(task_type, model)
     job_id = uuid.uuid4().hex[:8]
@@ -2109,7 +2275,7 @@ async def local_dispatch(
 
     async def _run():
         try:
-            result = await chat(model_name, backend, messages, 8192,
+            result = await chat(model_name, backend, messages, max_tokens,
                                 think=thinking_enabled(task_type))
             _jobs[job_id]["result"] = f"[{model_name} via {backend}]\n\n{result}"
             _jobs[job_id]["status"] = "done"

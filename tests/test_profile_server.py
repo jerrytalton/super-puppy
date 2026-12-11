@@ -4,6 +4,7 @@ Tests use Flask's test client — no live Ollama/MLX needed.
 """
 
 import contextlib
+import subprocess
 import json
 import sys
 from pathlib import Path
@@ -66,6 +67,10 @@ def profiles_dir(tmp_path):
     with patch.object(ps, "PROFILES_FILE", pf), \
          patch.object(ps, "MCP_PREFS_FILE", mf):
         yield tmp_path
+
+
+def _active_profile(**tasks):
+    return {"version": 999, "active": "p", "profiles": {"p": {"tasks": tasks}}}
 
 
 FAKE_MODELS = {
@@ -202,20 +207,45 @@ class TestChatDs4Dispatch:
                      [{"role": "user", "content": "ping"}], think=True)
         assert "thinking" not in captured["body"]
 
-    def test_chat_ds4_falls_back_to_reasoning_content(self):
+    def test_chat_ds4_reasoning_without_an_answer_is_an_error(self):
+        """The Playground showed ds4's reasoning_content as the answer; the
+        MCP raises. Same rule for both (lib/chat_replies)."""
         raw = ('{"choices":[{"message":{"content":"",'
                '"reasoning_content":"all reasoning, no answer"}}]}')
         with patch.object(ps.requests, "post",
                           return_value=self._resp(raw)):
-            out = ps._chat("glm-5.2", "ds4",
-                           [{"role": "user", "content": "hi"}])
-        assert out == "all reasoning, no answer"
+            with pytest.raises(RuntimeError, match="no answer"):
+                ps._chat("glm-5.2", "ds4", [{"role": "user", "content": "hi"}])
+
+
+class TestPlaygroundChatReplies:
+    """The Playground's _chat returned Qwen's reasoning with the answer on
+    MLX and an empty string from Ollama, where the MCP strips the one and
+    raises on the other."""
+
+    @staticmethod
+    def _chat(model, backend, reply):
+        resp = MagicMock()
+        resp.json.return_value = reply
+        with patch.object(ps.requests, "post", return_value=resp):
+            return ps._chat(model, backend, [{"role": "user", "content": "What is 17*23?"}])
+
+    def test_mlx_qwen_reasoning_is_not_the_answer(self):
+        reply = {"choices": [{"message": {"content": "17*23 = 340 + 51\n</think>\n\n391"},
+                              "finish_reason": "stop"}],
+                 "usage": {"completion_tokens": 40}}
+        assert self._chat("qwen3.5-small", "mlx", reply) == "391"
+
+    def test_ollama_empty_reply_is_an_error(self):
+        reply = {"message": {"content": "", "thinking": "hmm"}, "done_reason": "stop"}
+        with pytest.raises(RuntimeError, match="no answer"):
+            self._chat("qwen3.8:27b", "ollama", reply)
 
     def test_chat_stream_ds4_think_false_sends_native_thinking_disabled(self):
         """Streaming ds4 dispatch must wire the same native thinking
         control as non-streaming: think=False → `"thinking": {"type":
         "disabled"}`, never the broken MLX chat_template_kwargs shim."""
-        lines = [b"data: [DONE]"]
+        lines = [b'data: {"choices":[{"delta":{"content":"hi"}}]}', b"data: [DONE]"]
         resp = MagicMock()
         resp.raise_for_status = MagicMock()
         resp.iter_lines.return_value = iter(lines)
@@ -233,7 +263,7 @@ class TestChatDs4Dispatch:
         assert "chat_template_kwargs" not in captured["body"]
 
     def test_chat_stream_ds4_think_true_omits_thinking_key(self):
-        lines = [b"data: [DONE]"]
+        lines = [b'data: {"choices":[{"delta":{"content":"hi"}}]}', b"data: [DONE]"]
         resp = MagicMock()
         resp.raise_for_status = MagicMock()
         resp.iter_lines.return_value = iter(lines)
@@ -267,25 +297,6 @@ class TestChatDs4Dispatch:
         assert "Hel\\u0001lo" in joined or "Hello" in joined.replace("\\u0001", "")
         assert '"done": true' in joined
 
-    def test_chat_stream_ds4_falls_back_to_reasoning_content(self):
-        """The streaming branch must read reasoning_content when content is empty.
-        glm-5.2 on ds4 always thinks, so deltas often have text only in reasoning_content."""
-        lines = [
-            b'data: {"choices":[{"delta":{"reasoning_content":"Think"}}]}',
-            b'data: {"choices":[{"delta":{"reasoning_content":"ing"}}]}',
-            b"data: [DONE]",
-        ]
-        resp = MagicMock()
-        resp.raise_for_status = MagicMock()
-        resp.iter_lines.return_value = iter(lines)
-        with patch.object(ps.requests, "post", return_value=resp):
-            events = list(ps._chat_stream(
-                "glm-5.2", "ds4", [{"role": "user", "content": "hi"}]))
-        joined = "".join(events)
-        assert '"token": "Think"' in joined
-        assert '"token": "ing"' in joined
-        assert '"done": true' in joined
-
     def test_chat_stream_ds4_timeout_is_600_not_300(self):
         """No SSE chunk flows during prefill, and a 131072-ctx prompt measured
         323s of prefill — a 300s first-chunk read timeout kills exactly the
@@ -293,7 +304,7 @@ class TestChatDs4Dispatch:
         queueing adds to first-byte time). Pin 600 so a regression fails."""
         resp = MagicMock()
         resp.raise_for_status = MagicMock()
-        resp.iter_lines.return_value = iter([b"data: [DONE]"])
+        resp.iter_lines.return_value = iter([b'data: {"choices":[{"delta":{"content":"hi"}}]}', b"data: [DONE]"])
         with patch.object(ps.requests, "post", return_value=resp) as mock_post:
             list(ps._chat_stream(
                 "glm-5.2", "ds4", [{"role": "user", "content": "hi"}]))
@@ -376,6 +387,25 @@ class TestRemoteFetchAuth:
                           side_effect=lambda existing: (called.append(1) or {})):
             ps._fetch_all_models()
         assert called, "Local mode should still scan local HF cache."
+
+
+class TestOllamaParameterCounts:
+    def test_tag_without_a_size_label_uses_the_exact_count(self):
+        """/api/tags leaves parameter_size empty for Ollama's safetensors
+        (MLX-engine) tags. The Playground then guessed from the file size at
+        2 bytes a parameter, putting qwen3.8:27b-mlx at 9.1B: under the
+        reasoning floor, the task the 64GB and 128GB profiles give it."""
+        tags = {"models": [{"name": "qwen3.8:27b-mlx", "size": 18_200_000_000,
+                            "details": {"parameter_size": "", "quantization_level": "nvfp4"}}]}
+        show = {"model_info": {"general.parameter_count": 27_781_081_984,
+                               "qwen3_5.context_length": 262144},
+                "details": {"family": "qwen3_5"}}
+        with patch.object(ps, "ollama_get",
+                          side_effect=lambda path, **kw: tags if path == "/api/tags" else {}), \
+             patch.object(ps, "ollama_post", return_value=show):
+            info = ps._fetch_ollama_models()["qwen3.8:27b-mlx"]
+        assert info["total_params_b"] == 27.8
+        assert "reasoning" in ps.get_eligible_tasks("qwen3.8:27b-mlx", info)
 
 
 class TestRequestsErrorDetail:
@@ -646,6 +676,29 @@ class TestPickModelForTask:
         assert name == "black-forest-labs/FLUX.2-klein-4B"
         assert backend == "mflux"
 
+    def test_gated_image_pick_needs_its_weights_on_disk(self):
+        """Download-on-demand can't fetch a gated repo whose license this
+        machine's HF login hasn't accepted: mflux 401s after the upsampler
+        has already run. Until the weights are on disk (the puller fetches
+        them once the license is accepted), the pick is its fallback."""
+        for task in ("image_gen", "image_edit"):
+            with patch.object(ps, "load_default_prefs",
+                              return_value={task: [
+                                  "black-forest-labs/flux-3-image-klein",
+                                  "black-forest-labs/FLUX.2-klein-4B"]}), \
+                 patch.object(ps, "get_all_models", return_value=FAKE_MODELS):
+                name, backend, warning = ps._pick_model_for_task(task)
+            assert name == "black-forest-labs/FLUX.2-klein-4B", task
+
+    def test_ungated_image_pick_still_downloads_on_demand(self):
+        with patch.object(ps, "load_default_prefs",
+                          return_value={"image_gen": [
+                              "inclusionAI/Ming-Image-0.2-Design",
+                              "black-forest-labs/FLUX.2-klein-4B"]}), \
+             patch.object(ps, "get_all_models", return_value=FAKE_MODELS):
+            name, backend, warning = ps._pick_model_for_task("image_gen")
+        assert name == "inclusionAI/Ming-Image-0.2-Design"
+
     def test_image_gen_ollama_only_pref_returns_none(self):
         """With nothing but an Ollama image tag, report no model rather
         than dispatching into a backend that 400s."""
@@ -715,6 +768,14 @@ class TestProfilesCRUD:
 
 # ── Flask routes ────────────────────────────────────────────────────
 
+def test_profile_server_writes_profiles_outside_the_real_config_dir():
+    """See TestSuiteConfigIsolation in test_core: the profile server binds
+    PROFILES_FILE at import, so check the module's own copy."""
+    real = Path("~/.config/local-models").expanduser()
+    assert real not in ps.PROFILES_FILE.parents
+    assert real not in ps.MCP_PREFS_FILE.parents
+
+
 class TestRoutes:
     def test_api_system(self, client):
         with patch.object(ps, "get_system_info",
@@ -771,6 +832,28 @@ class TestRoutes:
         data = ps.load_profiles()
         assert data["profiles"]["custom"]["max_ram_gb"] == 128
         assert data["profiles"]["custom"]["thinking"]["code"] is True
+
+    def test_activating_from_the_ui_keeps_the_presets_fallbacks(self, client, profiles_dir):
+        """profiles.html's Activate posts the whole profile, then activates
+        it. The save kept only the fields the editor shows, so the 32GB
+        tier lost klein-4B behind gated FLUX 3 and Whisper behind Cohere."""
+        from lib.models import FLUX2_KLEIN_4B_REPO
+        profile = client.get("/api/profiles").get_json()["profiles"]["32gb"]
+        with patch.object(ps, "get_all_models", return_value=FAKE_MODELS):
+            client.post("/api/profiles", json={"name": "32gb", **profile})
+            client.post("/api/profiles/32gb/activate")
+        saved = ps.load_profiles()["profiles"]["32gb"]
+        assert saved["fallbacks"] == profile["fallbacks"]
+        assert saved["warm"] == profile["warm"]
+        prefs = ps.load_default_prefs()
+        assert FLUX2_KLEIN_4B_REPO in prefs["image_gen"]
+        assert "whisper-v3-turbo" in prefs["transcription"]
+
+    def test_saving_from_the_editor_keeps_fields_it_does_not_show(self, client, profiles_dir):
+        client.post("/api/profiles", json={"name": "32gb", "label": "32 GB", "tasks": {"code": "qwen3:8b"}})
+        saved = ps.load_profiles()["profiles"]["32gb"]
+        assert saved["tasks"] == {"code": "qwen3:8b"}
+        assert "transcription" in saved["fallbacks"]
 
     def test_api_profiles_save_requires_name(self, client, profiles_dir):
         resp = client.post("/api/profiles", json={"label": "No name"})
@@ -1090,7 +1173,8 @@ class TestRoutes:
         with patch.object(ps, "get_all_models", return_value=FAKE_MODELS), \
              patch.object(ps, "load_default_prefs", return_value=prefs), \
              patch.object(ps, "_is_safe_test_path", return_value=True), \
-             patch.dict(sys.modules, {"mlx_audio": MagicMock(),
+             patch.dict(sys.modules, {"mlx": MagicMock(), "mlx.core": MagicMock(),
+                                      "mlx_audio": MagicMock(),
                                       "mlx_audio.tts": MagicMock(),
                                       "mlx_audio.tts.generate": mock_module}):
             resp = client.post("/api/test", json={
@@ -1101,6 +1185,336 @@ class TestRoutes:
         kwargs = mock_gen.call_args[1]
         assert "chatterbox" in kwargs.get("model", "")
         assert kwargs.get("ref_audio") == "/tmp/ref.wav"
+
+    def test_api_test_speak_clones_with_drama_when_it_is_the_pick(self, client):
+        """The Playground swapped in Chatterbox for every clip, so on
+        128/512GB it cloned with a different model than local_speak."""
+        calls = []
+
+        def fake_generate_audio(**kwargs):
+            calls.append(kwargs)
+            Path(kwargs["output_path"], f"{kwargs['file_prefix']}.wav").write_bytes(b"RIFF")
+            return True
+
+        with patch.object(ps, "_is_safe_test_path", return_value=True):
+            resp = self._speak_with(client, "mlx-community/fish-audio-drama-3-4bit",
+                                    fake_generate_audio, ref_audio="/tmp/ref.wav")
+        Path(resp.get_json()["audio_path"]).unlink()
+        assert calls[0]["model"] == "mlx-community/fish-audio-drama-3-4bit"
+        assert calls[0]["ref_audio"] == "/tmp/ref.wav"
+
+    def test_api_test_speak_clip_for_a_named_model_that_cannot_clone_is_an_error(self, client):
+        """Named: the user picked Voxtral over the profile's Drama 3."""
+        from lib.models import DRAMA3_TTS_REPO
+        voxtral = "mlx-community/Voxtral-4B-TTS-2603-mlx-bf16"
+        calls = []
+        with patch.object(ps, "_is_safe_test_path", return_value=True), \
+             patch.object(ps, "load_profiles", return_value=_active_profile(tts=DRAMA3_TTS_REPO)):
+            resp = self._speak_with(client, voxtral, lambda **kw: calls.append(kw),
+                                    ref_audio="/tmp/ref.wav", model=voxtral)
+        assert "clone" in resp.get_json()["error"], resp.get_json()
+        assert calls == []
+
+    def test_api_test_speak_clip_from_the_ui_clones_like_local_speak(self, client):
+        """The UI sends the profile's pick as `model` on every request, so
+        on 32/64GB a clip errored ("Voxtral can't clone") where local_speak
+        cloned with Chatterbox."""
+        voxtral = "mlx-community/Voxtral-4B-TTS-2603-mlx-bf16"
+        calls = []
+
+        def fake_generate_audio(**kwargs):
+            calls.append(kwargs)
+            Path(kwargs["output_path"], f"{kwargs['file_prefix']}.wav").write_bytes(b"RIFF")
+            return True
+
+        with patch.object(ps, "_is_safe_test_path", return_value=True), \
+             patch.object(ps, "load_profiles", return_value=_active_profile(tts=voxtral)):
+            resp = self._speak_with(client, voxtral, fake_generate_audio,
+                                    ref_audio="/tmp/ref.wav", model=voxtral)
+        assert "audio_path" in resp.get_json(), resp.get_json()
+        Path(resp.get_json()["audio_path"]).unlink()
+        assert "chatterbox" in calls[0]["model"]
+
+    def _speak_with(self, client, model_id, fake_generate_audio, **body):
+        import sys
+        models = {**FAKE_MODELS, model_id: {
+            **FAKE_MODELS["mlx-community/Voxtral-4B-TTS-2603-mlx-bf16"], "name": model_id}}
+        fake_module = MagicMock(generate_audio=fake_generate_audio)
+        with patch.object(ps, "get_all_models", return_value=models), \
+             patch.object(ps, "load_default_prefs", return_value={"tts": [model_id]}), \
+             patch.dict(sys.modules, {"mlx": MagicMock(), "mlx.core": MagicMock(),
+                                      "mlx_audio": MagicMock(),
+                                      "mlx_audio.tts": MagicMock(),
+                                      "mlx_audio.tts.generate": fake_module}):
+            return client.post("/api/test", json={"tool": "speak", "text": "hello", **body})
+
+    def test_api_test_speak_drama_gets_reference_clip(self, client):
+        """Drama 3 invents a new voice per call without a reference clip."""
+        from lib.models import tts_reference_voice
+        calls = []
+
+        def fake_generate_audio(**kwargs):
+            calls.append(kwargs)
+            Path(kwargs["output_path"], f"{kwargs['file_prefix']}.wav").write_bytes(b"RIFF")
+            return True
+
+        resp = self._speak_with(client, "mlx-community/fish-audio-drama-3-4bit",
+                                fake_generate_audio, voice="neutral_male")
+        assert "audio_path" in resp.get_json()
+        Path(resp.get_json()["audio_path"]).unlink()
+        clip, transcript = tts_reference_voice("male")
+        assert calls[0]["ref_audio"] == clip
+        assert calls[0]["ref_text"] == transcript
+
+    def test_api_test_speak_null_voice_uses_the_default(self, client):
+        calls = []
+
+        def fake_generate_audio(**kwargs):
+            calls.append(kwargs)
+            Path(kwargs["output_path"], f"{kwargs['file_prefix']}.wav").write_bytes(b"RIFF")
+            return True
+
+        resp = self._speak_with(client, "mlx-community/fish-audio-drama-3-4bit",
+                                fake_generate_audio, voice=None)
+        assert resp.status_code == 200
+        Path(resp.get_json()["audio_path"]).unlink()
+        assert calls[0]["voice"] == "casual_male"
+
+    def test_api_test_speak_reports_missing_audio(self, client):
+        """mlx-audio's generate_audio catches its own errors (e.g. a
+        tokenizer it can't read), prints them and returns False."""
+        resp = self._speak_with(client, "mlx-community/Voxtral-4B-TTS-2603-mlx-bf16",
+                                lambda **kwargs: False)
+        assert "error" in resp.get_json()
+        assert "audio_path" not in resp.get_json()
+
+    def test_api_test_speak_keeps_every_chunk(self, client, stub_tts_model):
+        """Real generate_audio over conftest's stand-in model, which splits
+        the text into two one-second chunks the way Drama 3 does."""
+        import soundfile as sf
+        model_id = "mlx-community/Voxtral-4B-TTS-2603-mlx-bf16"
+        with patch.object(ps, "get_all_models", return_value=FAKE_MODELS), \
+             patch.object(ps, "load_default_prefs", return_value={"tts": [model_id]}):
+            resp = client.post("/api/test", json={"tool": "speak", "text": "hello"})
+        audio_path = Path(resp.get_json()["audio_path"])
+        try:
+            assert sf.info(audio_path).duration == pytest.approx(2.0)
+        finally:
+            audio_path.unlink()
+
+    def _run_image_tool(self, client, tmp_path, tool, image_model, caption="A detailed caption.",
+                        source_size=(64, 64), exif_orientation=None, prefs=None, **body):
+        models = {**FAKE_MODELS, image_model: {**FAKE_MODELS["black-forest-labs/FLUX.2-klein-4B"],
+                                               "name": image_model}}
+        commands = []
+
+        def fake_mflux(cmd, **kw):
+            commands.append(cmd)
+            flag = next((f for f in ("--image-paths", "--image-path") if f in cmd), None)
+            if flag:
+                with Image.open(cmd[cmd.index(flag) + 1]) as image:
+                    # The size mflux edits at: it turns the image by its EXIF Orientation tag.
+                    received.append(ImageOps.exif_transpose(image).size)
+            Path(cmd[cmd.index("--output") + 1]).write_bytes(b"PNG")
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+        from PIL import Image, ImageOps
+        received = []
+        src = tmp_path / "in.jpg" if exif_orientation else tmp_path / "in.png"
+        exif = Image.Exif()
+        if exif_orientation:
+            exif[0x0112] = exif_orientation
+        Image.new("RGB", source_size, "red").save(src, exif=exif)
+        self.received = received
+        with patch.object(ps, "get_all_models", return_value=models), \
+             patch.object(ps, "load_default_prefs",
+                          return_value=prefs or {tool: [image_model], "vision": ["qwen3-vl:32b"]}), \
+             patch.object(ps, "_is_safe_test_path", return_value=True), \
+             patch.object(ps.subprocess, "run", fake_mflux), \
+             patch("requests.post") as upsampler:
+            upsampler.return_value.json.return_value = {"message": {"content": caption}}
+            resp = client.post("/api/test", json={"tool": tool, "prompt": "a fox",
+                                                  "image_path": str(src), **body})
+        return resp.get_json(), commands, upsampler
+
+    def _image_steps(self, client, tmp_path, tool, model):
+        data, commands, _ = self._run_image_tool(client, tmp_path, tool, model)
+        assert "error" not in data, data
+        cmd = commands[-1]
+        return int(cmd[cmd.index("--steps") + 1]) if "--steps" in cmd else None
+
+    def test_api_test_image_edit_runs_large_photos_at_one_megapixel(self, client, tmp_path):
+        """A 12MP photo took FLUX 3 507s to edit on an M3 Ultra; mflux feeds
+        the source in at up to 4MP whatever --width/--height say."""
+        for source, expected in (((4032, 3024), (1168, 880)), ((640, 480), (640, 480))):
+            data, commands, _ = self._run_image_tool(
+                client, tmp_path, "image_edit", "black-forest-labs/flux-3-image-klein", source_size=source)
+            assert "error" not in data, data
+            assert self.received[-1] == expected
+            assert "--width" not in commands[-1]
+
+    def test_api_test_image_edit_turns_portrait_phone_photos_upright(self, client, tmp_path):
+        data, _, _ = self._run_image_tool(
+            client, tmp_path, "image_edit", "black-forest-labs/flux-3-image-klein",
+            source_size=(4032, 3024), exif_orientation=6)
+        assert "error" not in data, data
+        assert self.received[-1] == (880, 1168)
+
+    def test_api_test_skips_image_models_whose_mflux_binary_is_missing(self, tmp_path, monkeypatch):
+        bin_dir = tmp_path / "bin"
+        bin_dir.mkdir()
+        for name in ("mflux-generate-flux2", "mflux-generate-flux2-edit"):
+            (bin_dir / name).write_text("#!/bin/sh\n")
+            (bin_dir / name).chmod(0o755)
+        monkeypatch.setenv("PATH", str(bin_dir))
+        flux3, klein = "black-forest-labs/flux-3-image-klein", "black-forest-labs/FLUX.2-klein-4B"
+        models = {**FAKE_MODELS, flux3: {**FAKE_MODELS[klein], "name": flux3}}
+        with patch.object(ps, "get_all_models", return_value=models), \
+             patch.object(ps, "load_default_prefs",
+                          return_value={"image_gen": [flux3, klein], "image_edit": [flux3, klein]}):
+            assert ps._pick_model_for_task("image_gen")[0] == klein
+            assert ps._pick_model_for_task("image_edit")[0] == klein
+
+    def test_api_test_image_requests_from_the_ui_fall_back_like_the_mcp(self, client, tmp_path, monkeypatch):
+        """The UI sends the profile's pick as `model`, and an explicit model
+        skipped the binary check: after a failed mflux upgrade the
+        Playground ran the 18GB upsampler for FLUX 3 and then failed, where
+        local_image fell back to klein."""
+        bin_dir = tmp_path / "bin"
+        bin_dir.mkdir()
+        for name in ("mflux-generate-flux2", "mflux-generate-flux2-edit"):
+            (bin_dir / name).write_text("#!/bin/sh\n")
+            (bin_dir / name).chmod(0o755)
+        monkeypatch.setenv("PATH", str(bin_dir))
+        flux3, klein = "black-forest-labs/flux-3-image-klein", "black-forest-labs/FLUX.2-klein-4B"
+        prefs = {"image_gen": [flux3, klein], "image_edit": [flux3, klein], "vision": ["qwen3-vl:32b"]}
+        for tool in ("image_gen", "image_edit"):
+            with patch.object(ps, "load_profiles", return_value=_active_profile(**{tool: flux3})):
+                data, commands, upsampler = self._run_image_tool(
+                    client, tmp_path, tool, flux3, prefs=prefs, model=flux3)
+            assert "error" not in data, data
+            assert commands[-1][0].startswith("mflux-generate-flux2"), commands[-1]
+
+    def test_api_test_a_named_image_model_without_its_binary_fails_before_upsampling(
+            self, client, tmp_path, monkeypatch):
+        bin_dir = tmp_path / "bin"
+        bin_dir.mkdir()
+        monkeypatch.setenv("PATH", str(bin_dir))
+        flux3, klein = "black-forest-labs/flux-3-image-klein", "black-forest-labs/FLUX.2-klein-4B"
+        with patch.object(ps, "load_profiles", return_value=_active_profile(image_gen=klein)):
+            data, commands, upsampler = self._run_image_tool(client, tmp_path, "image_gen", flux3, model=flux3)
+        assert "mflux-generate-flux3 is not installed" in data["error"], data
+        assert commands == [] and not upsampler.called
+
+    def test_api_test_with_no_mflux_says_to_install_it(self, client, tmp_path, monkeypatch):
+        monkeypatch.setenv("PATH", str(tmp_path))
+        for tool, binary in (("image_gen", "mflux-generate-flux3"), ("image_edit", "mflux-generate-flux3-edit")):
+            data, commands, _ = self._run_image_tool(
+                client, tmp_path, tool, "black-forest-labs/flux-3-image-klein")
+            assert commands == []
+            assert f"{binary} is not installed" in data["error"], data
+            assert f"mflux=={ps.MFLUX_VERSION}" in data["error"], data
+
+    def test_api_test_media_jobs_wait_for_one_running_in_another_process(self, client, tmp_path):
+        """The MCP's one-image-at-a-time lock didn't reach the Playground,
+        so a Playground run could start beside an MCP one."""
+        import fcntl
+        import threading
+        from PIL import Image
+        from lib.models import CONFIG_DIR
+        src = tmp_path / "in.png"
+        Image.new("RGB", (64, 64), "red").save(src)
+        klein, wan = "black-forest-labs/FLUX.2-klein-4B", "AITRADER/Wan2.2-T2V-A14B-mlx-bf16"
+        models = {**FAKE_MODELS, wan: {**FAKE_MODELS[klein], "name": wan, "backend": "mlx-video"}}
+        prefs = {"image_gen": [klein], "image_edit": [klein], "video": [wan]}
+        for tool in ("image_gen", "image_edit", "video"):
+            started = threading.Event()
+
+            def fake_generator(cmd, **kw):
+                started.set()
+                out = next(cmd[i + 1] for i, a in enumerate(cmd) if a in ("--output", "--output-path"))
+                Path(out).write_bytes(b"out")
+                return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+            with patch.object(ps, "get_all_models", return_value=models), \
+                 patch.object(ps, "load_default_prefs", return_value=prefs), \
+                 patch.object(ps, "_is_safe_test_path", return_value=True), \
+                 patch.object(ps.subprocess, "run", fake_generator):
+                # Its own client: the fixture's keeps request contexts on the main thread.
+                worker = threading.Thread(target=lambda: ps.app.test_client().post("/api/test", json={
+                    "tool": tool, "prompt": "a fox", "image_path": str(src) if tool == "image_edit" else ""}))
+                with open(CONFIG_DIR / "media_job.lock", "a") as held:
+                    fcntl.flock(held, fcntl.LOCK_EX)
+                    worker.start()
+                    started_early = started.wait(timeout=0.3)
+                worker.join(timeout=10)
+            assert started.is_set(), f"{tool} never ran after the lock was released"
+            assert not started_early, tool
+
+    def test_api_test_image_tools_leave_steps_to_mflux(self, client, tmp_path):
+        """mflux runs each model at its own schedule (klein 4, FLUX 3 16);
+        the playground's fixed 20 and 8 overrode it."""
+        for tool in ("image_gen", "image_edit"):
+            for model in ("black-forest-labs/flux-3-image-klein", "black-forest-labs/FLUX.2-klein-4B"):
+                assert self._image_steps(client, tmp_path, tool, model) is None, (tool, model)
+
+    def test_api_test_flux3_draws_the_upsamplers_caption(self, client, tmp_path):
+        """FLUX 3 Klein's card: always expand the request first."""
+        import base64
+        for tool in ("image_gen", "image_edit"):
+            data, commands, upsampler = self._run_image_tool(
+                client, tmp_path, tool, "black-forest-labs/flux-3-image-klein")
+            assert "error" not in data, data
+            assert commands[-1][commands[-1].index("--prompt") + 1] == "A detailed caption."
+            sent = upsampler.call_args.kwargs["json"]
+            assert sent["model"] == "qwen3-vl:32b"
+        source = (tmp_path / "in.png").read_bytes()
+        assert sent["messages"][1]["images"] == [base64.b64encode(source).decode()]
+
+    def test_api_test_model_override_does_not_become_the_upsampler(self, client, tmp_path):
+        """The playground's override applies to the image task, never to the
+        vision model expanding its prompt."""
+        flux3 = "black-forest-labs/flux-3-image-klein"
+        data, commands, upsampler = self._run_image_tool(client, tmp_path, "image_gen", flux3, model=flux3)
+        assert "error" not in data, data
+        assert upsampler.call_args.kwargs["json"]["model"] == "qwen3-vl:32b"
+
+    def test_api_test_failed_upsampling_draws_nothing(self, client, tmp_path):
+        data, commands, _ = self._run_image_tool(
+            client, tmp_path, "image_gen", "black-forest-labs/flux-3-image-klein", caption="")
+        assert "error" in data and commands == []
+
+    def _transcribe_with(self, client, tmp_path, **body):
+        cohere = "mlx-community/cohere-transcribe-2.0-8bit"
+        models = {**FAKE_MODELS, cohere: {**FAKE_MODELS["whisper-v3"], "name": cohere,
+                                          "backend": "mlx-audio"}}
+        audio = tmp_path / "clip.wav"
+        audio.write_bytes(b"RIFF")
+        with patch.object(ps, "get_all_models", return_value=models), \
+             patch.object(ps, "load_default_prefs", return_value={"transcription": [cohere, "whisper-v3"]}), \
+             patch.object(ps, "_is_safe_test_path", return_value=True), \
+             patch.object(ps, "transcribe_in_process",
+                          side_effect=lambda **kw: f"cohere heard it in {kw['language']}"), \
+             patch("requests.post") as post:
+            post.return_value.json.return_value = {"text": "whisper heard it"}
+            resp = client.post("/api/test", json={"tool": "transcribe", "audio_path": str(audio), **body})
+        return resp.get_json(), post
+
+    def test_api_test_transcribe_sends_a_language_cohere_knows_to_cohere(self, client, tmp_path):
+        body, _ = self._transcribe_with(client, tmp_path, language="de")
+        assert body["result"] == "cohere heard it in de"
+
+    def test_api_test_transcribe_sends_other_languages_to_whisper(self, client, tmp_path):
+        """Cohere turns audio in a language it doesn't know into text in
+        the wrong script, without saying so."""
+        body, post = self._transcribe_with(client, tmp_path, language="hi")
+        assert body["result"] == "whisper heard it"
+        assert post.call_args.kwargs["data"]["language"] == "hi"
+
+    def test_api_test_transcribe_without_a_language_goes_to_whisper(self, client, tmp_path):
+        body, post = self._transcribe_with(client, tmp_path, language="")
+        assert body["result"] == "whisper heard it"
+        assert "language" not in post.call_args.kwargs["data"]
 
     def test_tools_page(self, client):
         resp = client.get("/tools")
@@ -1259,6 +1673,69 @@ class TestFetchDs4Models:
                           return_value={"qwen3.6:27b": {"backend": "ollama"}}):
             missing, _ = ps._check_missing_models({"general": ["glm-5.2"]})
         assert missing == []
+
+
+class TestMissingModelCheckReadsTheDisk:
+    def test_downloaded_laya_repo_is_not_missing_while_laya_loads(self, tmp_path):
+        """laya lists a model only once it has loaded it (~24s after startup;
+        the English model only after its first request). A model list built
+        before then made the Profiles page offer to download a repo already
+        on disk, and the download finished at once and changed nothing."""
+        snapshot = tmp_path / "models--convaiinnovations--laya-multilingual" / "snapshots" / "abc"
+        snapshot.mkdir(parents=True)
+        (snapshot / "model.safetensors").write_bytes(b"x")
+
+        def snapshot_dir(repo):
+            return tmp_path / f"models--{repo.replace('/', '--')}" / "snapshots"
+
+        with patch.object(ps, "get_all_models",
+                          return_value={"qwen3.6:27b": {"backend": "ollama"}}), \
+             patch.object(ps, "_hf_snapshot_dir", side_effect=snapshot_dir):
+            missing, _ = ps._check_missing_models(
+                {"decision": ["convaiinnovations/laya-multilingual", "convaiinnovations/laya"]})
+        assert missing == ["convaiinnovations/laya"]
+
+
+class TestModelListWhileBackendsStart:
+    """The Playground starts before ds4 (~70s to load) and laya (~24s). A
+    list built in that window was served for a full minute, so a page
+    opened right after a restart showed glm-5.2 as broken and laya's model
+    as needing a download."""
+
+    OLLAMA_ONLY = {"qwen3.6:27b": {"backend": "ollama"}}
+    EVERYTHING = {**OLLAMA_ONLY, "glm-5.2": {"backend": "ds4"},
+                  "convaiinnovations/laya-multilingual": {"backend": "laya"}}
+
+    def _lists_after(self, seconds, *fetched, ds4_here=True):
+        clock = [1000.0]
+        lists = iter(fetched)
+        with patch.object(ps, "_model_cache", {"data": None, "ts": 0, "ttl": ps._MODEL_CACHE_TTL}), \
+             patch.object(ps, "_fetch_all_models", side_effect=lambda: next(lists)), \
+             patch.object(ps, "ds4_installed", return_value=ds4_here), \
+             patch.object(ps, "OLLAMA_URL", "http://localhost:11434"), \
+             patch.object(ps.time, "time", side_effect=lambda: clock[0]):
+            first = ps.get_all_models()
+            clock[0] += seconds
+            return first, ps.get_all_models()
+
+    def test_list_without_ds4_is_rebuilt_within_seconds(self):
+        no_ds4 = {k: v for k, v in self.EVERYTHING.items() if v["backend"] != "ds4"}
+        _, later = self._lists_after(10, no_ds4, self.EVERYTHING)
+        assert "glm-5.2" in later
+
+    def test_list_without_laya_is_rebuilt_within_seconds(self):
+        no_laya = {k: v for k, v in self.EVERYTHING.items() if v["backend"] != "laya"}
+        _, later = self._lists_after(10, no_laya, self.EVERYTHING)
+        assert "convaiinnovations/laya-multilingual" in later
+
+    def test_complete_list_is_kept_for_a_minute(self):
+        first, later = self._lists_after(30, self.EVERYTHING, self.OLLAMA_ONLY)
+        assert later is first
+
+    def test_ds4_counts_only_where_it_is_installed(self):
+        no_ds4 = {k: v for k, v in self.EVERYTHING.items() if v["backend"] != "ds4"}
+        first, later = self._lists_after(30, no_ds4, self.OLLAMA_ONLY, ds4_here=False)
+        assert later is first
 
 
 class TestDs4InstalledGatesMlxGlm52Fallback:
@@ -1892,6 +2369,88 @@ class TestDiagnosticsDs4:
              patch.object(ps, "get_all_models", return_value={}):
             d = client.get("/api/diagnostics").get_json()
         assert d["services"]["ds4"] is None
+
+
+def test_api_tasks_shows_the_thinking_default_the_mcp_uses(client):
+    from lib.models import thinking_default
+    with patch.object(ps, "load_default_prefs", return_value={}):
+        tasks = client.get("/api/tasks").get_json()
+    assert {t: info["thinking"] for t, info in tasks.items()} == {t: thinking_default(t) for t in tasks}
+
+
+class TestStreamedChatReplies:
+    """The Playground's chat tools stream through _chat_stream, which read
+    replies its own way: ds4's reasoning and a Qwen model's reasoning on MLX
+    streamed as the answer, and an Ollama reply with no answer showed as a
+    blank result. It now judges a reply by lib/chat_replies.py, like _chat."""
+
+    MESSAGES = [{"role": "user", "content": "What is 17*23?"}]
+
+    @staticmethod
+    def _stream(model, backend, lines, think=True):
+        resp = MagicMock()
+        resp.iter_lines.return_value = iter(lines)
+        events = []
+        with patch.object(ps.requests, "post", return_value=resp):
+            try:
+                for event in ps._chat_stream(model, backend, TestStreamedChatReplies.MESSAGES, think=think):
+                    events.append(json.loads(event.removeprefix("data: ")))
+            except RuntimeError as e:
+                events.append({"error": str(e)})
+        return events
+
+    @staticmethod
+    def _answer(events):
+        return "".join(e.get("token", "") for e in events)
+
+    @staticmethod
+    def _sse(choice):
+        return b"data: " + json.dumps({"choices": [choice]}).encode()
+
+    def test_ds4_reasoning_is_thinking_not_the_answer(self):
+        events = self._stream("glm-5.2", "ds4", [
+            self._sse({"delta": {"reasoning_content": "17*23 = 340 + 51"}}),
+            self._sse({"delta": {"content": "391"}, "finish_reason": "stop"}),
+            b"data: [DONE]"])
+        assert self._answer(events) == "391"
+        assert {"thinking": True} in events
+        assert events[-1] == {"done": True}
+
+    def test_ds4_cut_off_mid_thought_is_an_error(self):
+        events = self._stream("glm-5.2", "ds4", [
+            self._sse({"delta": {"reasoning_content": "1. Identify the core question"}}),
+            self._sse({"delta": {}, "finish_reason": "length"}),
+            b"data: [DONE]"])
+        assert "never answered" in events[-1]["error"]
+        assert self._answer(events) == ""
+
+    def test_mlx_qwen_reasoning_is_thinking_not_the_answer(self):
+        events = self._stream("qwen3.5-small", "mlx", [
+            self._sse({"delta": {"content": "17*23 = 340 + 51\n</th"}}),
+            self._sse({"delta": {"content": "ink>\n\n39"}}),
+            self._sse({"delta": {"content": "1"}, "finish_reason": "stop"}),
+            b"data: [DONE]"])
+        assert self._answer(events) == "391"
+        assert {"thinking": True} in events
+
+    def test_mlx_qwen_with_thinking_off_streams_everything(self):
+        events = self._stream("qwen3.5-small", "mlx", [
+            self._sse({"delta": {"content": "391"}, "finish_reason": "stop"}),
+            b"data: [DONE]"], think=False)
+        assert self._answer(events) == "391"
+
+    def test_ollama_reply_with_no_answer_is_an_error(self):
+        lines = [json.dumps({"message": {"content": "", "thinking": "Let me multiply"}, "done": False}).encode(),
+                 json.dumps({"message": {"content": ""}, "done": True, "done_reason": "length"}).encode()]
+        events = self._stream("qwen3.8:27b", "ollama", lines)
+        assert "never answered" in events[-1]["error"]
+
+    def test_ollama_answer_cut_off_is_marked(self):
+        lines = [json.dumps({"message": {"content": "The answer is"}, "done": False}).encode(),
+                 json.dumps({"message": {"content": ""}, "done": True, "done_reason": "length"}).encode()]
+        answer = self._answer(self._stream("qwen3.8:27b", "ollama", lines))
+        assert answer.startswith("The answer is")
+        assert "[Cut off at the token limit: this answer is incomplete.]" in answer
 
 
 class TestStreamedChatLogging:
