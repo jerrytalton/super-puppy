@@ -302,18 +302,23 @@ HF_HUB_CACHE_PATH = os.path.expanduser("~/.cache/huggingface/hub")
 
 
 def gpu_active_counts(timeout=5.0):
-    """Per-backend in-flight MCP request counts from /gpu (auth-exempt).
+    """Per-backend in-flight MCP request counts from /gpu.
 
     Fails open to {} — no MCP server means no MCP-dispatched inference.
     Timeout must exceed the endpoint's own internal 2s MLX probe.
     """
     try:
         with urllib.request.urlopen(
-                urllib.request.Request("http://127.0.0.1:8100/gpu"),
+                urllib.request.Request(
+                    "http://127.0.0.1:8100/gpu",
+                    headers={"Authorization": f"Bearer {_AUTH_TOKEN}"}),
                 timeout=timeout) as r:
             data = json.loads(r.read())
         return {k: int(v.get("active", 0))
                 for k, v in data.items() if isinstance(v, dict)}
+    except urllib.error.HTTPError as e:
+        logging.warning("MCP /gpu answered HTTP %d; reading it as idle", e.code)
+        return {}
     except Exception:
         return {}
 
@@ -2628,8 +2633,12 @@ class LocalModelsApp(rumps.App):
             # it would strand remote clients forever, so relaunch it instead.
             # `:8100` is the serve port; it's matched by the `{fqdn}:*` allowlist
             # glob a correct launch installs, so a healthy orphan never fails it.
+            # It must also take our token: /api/mcp-models doesn't check it,
+            # and one holding an old token refuses this Mac's Claude clients
+            # and the menu bar's /gpu reads.
             if get_mcp_models("http://127.0.0.1:8100", timeout=2) and (
-                    not ts_fqdn or mcp_accepts_host(f"{ts_fqdn}:8100")):
+                    not ts_fqdn or mcp_accepts_host(f"{ts_fqdn}:8100")) and \
+                    not mcp_rejects_token("http://127.0.0.1:8100", timeout=2):
                 self._mcp_proc_pid = orphan_pid
                 self._configure_claude_mcp("http://127.0.0.1:8100/mcp")
                 logging.info(
@@ -4149,10 +4158,16 @@ class LocalModelsApp(rumps.App):
         """Check if the MCP server has active GPU requests (real inference)."""
         try:
             resp = urllib.request.urlopen(
-                "http://127.0.0.1:8100/gpu", timeout=2)
+                urllib.request.Request(
+                    "http://127.0.0.1:8100/gpu",
+                    headers={"Authorization": f"Bearer {_AUTH_TOKEN}"}),
+                timeout=2)
             data = json.loads(resp.read())
             return data.get("ollama", {}).get("active", 0) > 0 \
                 or data.get("mlx", {}).get("active", 0) > 0
+        except urllib.error.HTTPError as e:
+            logging.warning("MCP /gpu answered HTTP %d; reading it as idle", e.code)
+            return False
         except Exception:
             return False
 

@@ -76,6 +76,7 @@ class TestStartMcpServerAdoptsHealthyOrphan:
 
         with patch("app.menubar.subprocess.check_output", check_output), \
              patch("app.menubar.get_mcp_models", get_models), \
+             patch("app.menubar.mcp_rejects_token", return_value=False), \
              patch("app.menubar.os.kill", os_kill), \
              patch("app.menubar.os.getpid", return_value=1), \
              patch("app.menubar.subprocess.Popen", popen), \
@@ -132,6 +133,29 @@ class TestStartMcpServerAdoptsHealthyOrphan:
 
         assert any(c.args and c.args[0] == 9999 for c in os_kill.call_args_list), \
             "Orphan that 421s on the Tailscale Host must be SIGTERM'd, not adopted"
+        popen.assert_called_once()
+        assert app._mcp_proc is popen_proc
+
+    def test_orphan_that_rejects_our_token_is_not_adopted(self):
+        """One still holding an old token answers the tokenless
+        /api/mcp-models, but refuses this Mac's Claude clients and the menu
+        bar's /gpu reads, which then see a busy server as idle."""
+        app = _mcp_app()
+        os_kill = MagicMock()
+        popen_proc = MagicMock(pid=12345)
+        popen = MagicMock(return_value=popen_proc)
+        with patch("app.menubar.subprocess.check_output", MagicMock(return_value="9999\n")), \
+             patch("app.menubar.get_mcp_models", MagicMock(return_value=["qwen3.5"])), \
+             patch("app.menubar.mcp_rejects_token", return_value=True), \
+             patch("app.menubar.os.kill", os_kill), \
+             patch("app.menubar.os.getpid", return_value=1), \
+             patch("app.menubar.subprocess.Popen", popen), \
+             patch("app.menubar.time.sleep", lambda *a, **k: None), \
+             patch("builtins.open", MagicMock()), \
+             patch.object(menubar.LocalModelsApp, "_configure_claude_mcp", MagicMock()):
+            app._start_mcp_server()
+
+        assert any(c.args and c.args[0] == 9999 for c in os_kill.call_args_list)
         popen.assert_called_once()
         assert app._mcp_proc is popen_proc
 

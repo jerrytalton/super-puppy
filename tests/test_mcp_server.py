@@ -878,9 +878,22 @@ class TestAuthMiddlewareDispatch:
             "/mcp", headers={"authorization": f"Bearer {server.MCP_AUTH_TOKEN}"})
         call_next.assert_called_once_with(req)
 
-    def test_exempt_paths_skip_auth(self):
-        for path in ("/gpu", "/activity", "/api/mcp-models"):
-            result, call_next, req = self._call(path, headers={})
+    def test_the_media_model_list_skips_auth(self):
+        """It names only the media models. The menu bar reads it without
+        the token, and so do releases before v1.0.21 checking whether the
+        desktop is up."""
+        result, call_next, req = self._call("/api/mcp-models", headers={})
+        call_next.assert_called_once_with(req)
+
+    def test_activity_and_gpu_need_the_token(self):
+        """They list recent requests, their errors, the machines that sent
+        them and the work in flight, and tailscale serve makes every
+        tailnet device a localhost caller."""
+        for path in ("/gpu", "/activity"):
+            result, call_next, _ = self._call(path, headers={})
+            call_next.assert_not_called()
+            result, call_next, req = self._call(
+                path, headers={"authorization": f"Bearer {server.MCP_AUTH_TOKEN}"})
             call_next.assert_called_once_with(req)
 
     def test_well_known_skips_auth(self):

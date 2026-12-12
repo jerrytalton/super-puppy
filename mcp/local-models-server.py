@@ -234,7 +234,10 @@ def _validate_paths(paths: list[str], must_exist: bool = True,
     return None
 
 
-_AUTH_EXEMPT_PATHS = {"/gpu", "/activity", "/api/mcp-models"}
+# Only the media models' names. The menu bar reads it without the token
+# (adopting a running server, its model list), and so do releases before
+# v1.0.21 checking whether the desktop is up.
+_AUTH_EXEMPT_PATHS = {"/api/mcp-models"}
 _MAX_SESSIONS = 1000
 _authenticated_sessions: OrderedDict[str, None] = OrderedDict()
 _session_lock = threading.Lock()
@@ -2497,7 +2500,7 @@ def main():
         from starlette.routing import Route
         app = mcp.streamable_http_app()
         app.add_middleware(BearerAuthMiddleware)
-        # Add unauthenticated status endpoint
+        # Status routes; only /api/mcp-models skips the token (_AUTH_EXEMPT_PATHS).
         app.routes.append(Route("/gpu", _gpu_status))
         app.routes.append(Route("/activity", _activity_status))
         app.routes.append(Route("/api/mcp-models", _mcp_models))

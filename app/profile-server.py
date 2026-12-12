@@ -3464,7 +3464,8 @@ def api_gpu():
     # Check if other things are using the GPU (MCP server tasks)
     other_active = False
     try:
-        resp = requests.get(f"http://127.0.0.1:{MCP_PORT}/gpu", timeout=2)
+        resp = requests.get(f"http://127.0.0.1:{MCP_PORT}/gpu", timeout=2,
+                            headers={"Authorization": f"Bearer {_PROFILE_AUTH_TOKEN}"})
         mcp = resp.json()
         other_active = (mcp.get("ollama", {}).get("active", 0) > 0
                         or mcp.get("mlx", {}).get("active", 0) > 0)
@@ -3491,7 +3492,8 @@ def api_activity():
     active = []
     server_uptime_s = 0
     try:
-        resp = requests.get(f"http://127.0.0.1:{MCP_PORT}/activity?period=1", timeout=3)
+        resp = requests.get(f"http://127.0.0.1:{MCP_PORT}/activity?period=1", timeout=3,
+                            headers={"Authorization": f"Bearer {_PROFILE_AUTH_TOKEN}"})
         mcp_data = resp.json()
         active = mcp_data.get("active", [])
         server_uptime_s = mcp_data.get("server_uptime_s", 0)
@@ -3654,7 +3656,8 @@ def api_diagnostics():
         pass
     mcp_up = False
     try:
-        resp = requests.get(f"http://127.0.0.1:{MCP_PORT}/activity", timeout=2)
+        resp = requests.get(f"http://127.0.0.1:{MCP_PORT}/activity", timeout=2,
+                            headers={"Authorization": f"Bearer {_PROFILE_AUTH_TOKEN}"})
         mcp_up = resp.ok
     except Exception:
         pass
