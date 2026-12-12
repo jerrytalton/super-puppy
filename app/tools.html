@@ -857,6 +857,41 @@ function stopTimer(tool, t0, status, model) {
   }
 }
 
+// A finished run's output, as the HTML that restoring the tool puts back
+// with innerHTML, for when the user has switched to another tool.
+function _stashedOutputHtml(data) {
+  // JSON.stringify quotes the URL for the inline handler, and escaping it
+  // keeps a quote in a media path from ending the attribute or the string.
+  const download = (url, filename, label) =>
+    `<a href="#" onclick="downloadFile(${_escAttr(JSON.stringify(url))},'${filename}');return false" class="download-btn">${label}</a>`;
+  let html, cls = 'output-box';
+  if (data.error) {
+    html = _escAttr(data.error); cls = 'output-box error';
+  } else if (data.audio_path) {
+    const audioUrl = _authedMediaUrl('audio', data.audio_path);
+    html = _escAttr(data.result ?? '') +
+      `<audio controls src="${_escAttr(audioUrl)}" style="display:block;margin-top:8px;width:100%"></audio>` +
+      download(audioUrl, 'audio.wav', 'Download audio');
+  } else if (data.image_path) {
+    const imgUrl = _authedMediaUrl('image', data.image_path);
+    html = _escAttr(data.result ?? '') +
+      `<img src="${_escAttr(imgUrl)}">` +
+      download(imgUrl, 'image.png', 'Download image');
+  } else if (data.video_path) {
+    const vidUrl = _authedMediaUrl('video', data.video_path);
+    html = _escAttr(data.result ?? '') +
+      `<video controls src="${_escAttr(vidUrl)}" style="display:block;margin-top:8px;width:100%;max-height:400px"></video>` +
+      download(vidUrl, 'video.mp4', 'Download video');
+  } else if (data.embeddings) {
+    const dims = data.dimensions || '?', count = data.count || '?';
+    html = _escAttr(`${count} embedding(s), ${dims} dimensions\n\n` +
+      `First vector (truncated): [${data.embeddings[0]?.slice(0, 8).map(v => v.toFixed(4)).join(', ')}...]`);
+  } else {
+    html = _escAttr(data.result || JSON.stringify(data, null, 2));
+  }
+  return {html, cls};
+}
+
 function _escAttr(s) {
   return String(s).replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;');
 }
@@ -1096,8 +1131,8 @@ async function run() {
         stopTimer(runTool, t0, status, model);
       } else {
         toolState[runTool] = {...(toolState[runTool] || {}),
-          output: streamText, outputClass: 'output-box',
-          log: `Stream complete`, status: `${((Date.now() - t0) / 1000).toFixed(1)}s · ${model || '?'}`};
+          output: _escAttr(streamText), outputClass: 'output-box',
+          log: `Stream complete`, status: `${((Date.now() - t0) / 1000).toFixed(1)}s · ${_escAttr(model || '?')}`};
       }
 
     } else {
@@ -1118,31 +1153,7 @@ async function run() {
       }
       if (selected !== runTool) {
         // User switched tools — stash result without touching the DOM
-        let html, cls = 'output-box';
-        if (data.error) {
-          html = data.error; cls = 'output-box error';
-        } else if (data.audio_path) {
-          const audioUrl = _authedMediaUrl('audio', data.audio_path);
-          html = data.result +
-            `<audio controls src="${audioUrl}" style="display:block;margin-top:8px;width:100%"></audio>` +
-            `<a href="#" onclick="downloadFile('${audioUrl}','audio.wav');return false" class="download-btn">Download audio</a>`;
-        } else if (data.image_path) {
-          const imgUrl = _authedMediaUrl('image', data.image_path);
-          html = data.result +
-            `<img src="${imgUrl}">` +
-            `<a href="#" onclick="downloadFile('${imgUrl}','image.png');return false" class="download-btn">Download image</a>`;
-        } else if (data.video_path) {
-          const vidUrl = _authedMediaUrl('video', data.video_path);
-          html = data.result +
-            `<video controls src="${vidUrl}" style="display:block;margin-top:8px;width:100%;max-height:400px"></video>` +
-            `<a href="#" onclick="downloadFile('${vidUrl}','video.mp4');return false" class="download-btn">Download video</a>`;
-        } else if (data.embeddings) {
-          const dims = data.dimensions || '?', count = data.count || '?';
-          html = `${count} embedding(s), ${dims} dimensions\n\n` +
-            `First vector (truncated): [${data.embeddings[0]?.slice(0, 8).map(v => v.toFixed(4)).join(', ')}...]`;
-        } else {
-          html = data.result || JSON.stringify(data, null, 2);
-        }
+        const {html, cls} = _stashedOutputHtml(data);
         toolState[runTool] = {...(toolState[runTool] || {}), output: html, outputClass: cls};
         btn.disabled = false;
         return;
