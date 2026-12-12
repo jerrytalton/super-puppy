@@ -13,6 +13,7 @@ import argparse
 import copy
 import errno
 import fcntl
+import hmac
 import json
 import logging
 import os
@@ -1492,6 +1493,13 @@ _ALLOW_NO_AUTH = os.environ.get("SP_ALLOW_NO_AUTH") == "1"
 _AUTH_EXEMPT_PATHS = {"/api/identity"}
 
 
+def _same_secret(given: str, expected: str) -> bool:
+    """Constant-time, so response timing can't reveal how much of a guess
+    was right. As bytes: compare_digest raises on non-ASCII str."""
+    return hmac.compare_digest(given.encode("utf-8", "surrogatepass"),
+                               expected.encode("utf-8", "surrogatepass"))
+
+
 @app.before_request
 def _check_auth():
     global _last_request
@@ -1506,7 +1514,7 @@ def _check_auth():
         return
 
     auth = request.headers.get("Authorization", "")
-    if auth == f"Bearer {_PROFILE_AUTH_TOKEN}":
+    if _same_secret(auth, f"Bearer {_PROFILE_AUTH_TOKEN}"):
         return
 
     # Native <img>/<audio>/<video>/<a download> can't set headers; accept
@@ -1514,7 +1522,7 @@ def _check_auth():
     # here means an attacker who somehow learns the token still can't
     # use it as a clickable URL against arbitrary mutation routes.
     if (request.method == "GET"
-            and request.args.get("token") == _PROFILE_AUTH_TOKEN):
+            and _same_secret(request.args.get("token", ""), _PROFILE_AUTH_TOKEN)):
         return
 
     return jsonify({"error": "unauthorized"}), 403

@@ -156,7 +156,7 @@ Single source of truth for constants and logic used by menubar, MCP server, and 
 
 The `mcp/local-models-server.py` MCP server runs as a persistent streamable-HTTP service on port 8100, managed by the menu bar app. It exposes Ollama, MLX, ds4 (glm-5.2 on the 512GB tier), laya (typed decisions via `local_decide`), and local tool models (TTS via mlx-audio, image editing via mflux) as MCP tools. Claude connects via `type: "http"` to `http://127.0.0.1:8100/mcp` (local) or `https://{fqdn}:8100/mcp` (remote). Wrapper script is `bin/local-models-mcp-detect`.
 
-Every route needs the token except `/api/mcp-models`, which lists only the media models' names and is what the menu bar probes before a token could tell it anything (adopting a running server; whether the desktop is up). `/gpu` and `/activity` (recent requests, their errors, the machines that sent them, the work in flight) needed none through v1.13.0; the menu bar and the profile server send the token to them.
+Every route needs the token except `/api/mcp-models`, which lists only the media models' names and is what the menu bar probes before a token could tell it anything (adopting a running server; whether the desktop is up). `/gpu` and `/activity` (recent requests, their errors, the machines that sent them, the work in flight) needed none through v1.13.0; the menu bar and the profile server send the token to them. Both servers compare tokens in constant time (`hmac.compare_digest`, on bytes: on a non-ASCII `str` it raises, which would turn a garbage header into a 500).
 
 Dependencies are pinned to exact versions in PEP 723 inline metadata.
 

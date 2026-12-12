@@ -13,6 +13,7 @@ import anyio
 import asyncio
 import base64
 import fcntl
+import hmac
 import json
 import logging
 import os
@@ -294,7 +295,10 @@ class BearerAuthMiddleware(BaseHTTPMiddleware):
                     return await call_next(request)
             return JSONResponse({"error": "unauthorized"}, status_code=403)
         auth = request.headers.get("authorization", "")
-        if auth == f"Bearer {MCP_AUTH_TOKEN}":
+        # Constant-time, so response timing can't reveal how much of a guess
+        # was right. As bytes: compare_digest raises on non-ASCII str.
+        if hmac.compare_digest(auth.encode("utf-8", "surrogatepass"),
+                               f"Bearer {MCP_AUTH_TOKEN}".encode("utf-8", "surrogatepass")):
             # Track session ID from authenticated /mcp init requests
             if path == "/mcp" and session_id:
                 with _session_lock:

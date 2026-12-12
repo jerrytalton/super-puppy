@@ -1947,6 +1947,19 @@ class TestProfileServerAuth:
                               environ_base={"REMOTE_ADDR": "100.64.0.5"})
         assert resp.status_code == 200
 
+    def test_a_non_ascii_token_is_refused_not_an_error(self, client):
+        """hmac.compare_digest raises TypeError on non-ASCII str."""
+        with patch.object(ps, "_PROFILE_AUTH_TOKEN", "secret-token"):
+            header = client.get("/api/system",
+                                headers={"Authorization": "Bearer s\u00e9cret-token"})
+            query = client.get("/api/system?token=s%C3%A9cret-token")
+        assert (header.status_code, query.status_code) == (403, 403)
+
+    def test_the_token_in_the_query_still_works_for_a_get(self, client):
+        with patch.object(ps, "_PROFILE_AUTH_TOKEN", "secret-token"):
+            resp = client.get("/api/system?token=secret-token")
+        assert resp.status_code == 200
+
     def test_remote_with_wrong_token_rejected(self, client):
         with patch.object(ps, "_PROFILE_AUTH_TOKEN", "secret-token"):
             resp = client.get("/api/system",

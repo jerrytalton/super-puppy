@@ -869,6 +869,12 @@ class TestAuthMiddlewareDispatch:
         result, call_next, _ = self._call("/mcp", headers={})
         call_next.assert_not_called()
 
+    def test_a_non_ascii_token_is_refused_not_an_error(self):
+        """hmac.compare_digest raises TypeError on non-ASCII str."""
+        result, call_next, _ = self._call(
+            "/mcp", headers={"authorization": "Bearer t\u00e9st"})
+        call_next.assert_not_called()
+
     def test_rejects_wrong_token(self):
         result, call_next, _ = self._call("/mcp", headers={"authorization": "Bearer wrong-token"})
         call_next.assert_not_called()
