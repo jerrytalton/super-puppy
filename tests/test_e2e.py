@@ -211,9 +211,10 @@ class TestMCPAuth:
         )
         assert status == 403, f"Expected 403 for wrong bearer token, got {status}"
 
-    def test_gpu_endpoint_exempt_from_auth(self, mcp_base):
-        status, body, _ = http_get(f"{mcp_base}/gpu")
-        assert status == 200, f"Expected 200 for auth-exempt /gpu, got {status}"
+    def test_status_endpoints_need_the_token(self, mcp_base):
+        for path in ("/gpu", "/activity"):
+            status, _, _ = http_get(f"{mcp_base}{path}")
+            assert status == 403, f"Expected 403 for {path} without a token, got {status}"
 
     def test_mcp_models_endpoint_exempt_from_auth(self, mcp_base):
         status, body, _ = http_get(f"{mcp_base}/api/mcp-models")
@@ -231,8 +232,9 @@ class TestMCPModels:
         assert "models" in data, "Response missing 'models' key"
         assert isinstance(data["models"], list), "'models' should be a list"
 
-    def test_gpu_returns_json_with_backend_keys(self, mcp_base):
-        status, body, _ = http_get(f"{mcp_base}/gpu")
+    def test_gpu_returns_json_with_backend_keys(self, mcp_base, auth_token):
+        status, body, _ = http_get(f"{mcp_base}/gpu",
+                                   headers={"Authorization": f"Bearer {auth_token}"})
         assert status == 200
         data = json.loads(body)
         assert "ollama" in data, "GPU status missing 'ollama' key"

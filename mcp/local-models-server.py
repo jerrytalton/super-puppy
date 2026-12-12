@@ -13,6 +13,7 @@ import anyio
 import asyncio
 import base64
 import fcntl
+import hmac
 import json
 import logging
 import os
@@ -234,7 +235,10 @@ def _validate_paths(paths: list[str], must_exist: bool = True,
     return None
 
 
-_AUTH_EXEMPT_PATHS = {"/gpu", "/activity", "/api/mcp-models"}
+# Only the media models' names. The menu bar reads it without the token
+# (adopting a running server, its model list), and so do releases before
+# v1.0.21 checking whether the desktop is up.
+_AUTH_EXEMPT_PATHS = {"/api/mcp-models"}
 _MAX_SESSIONS = 1000
 _authenticated_sessions: OrderedDict[str, None] = OrderedDict()
 _session_lock = threading.Lock()
@@ -291,7 +295,10 @@ class BearerAuthMiddleware(BaseHTTPMiddleware):
                     return await call_next(request)
             return JSONResponse({"error": "unauthorized"}, status_code=403)
         auth = request.headers.get("authorization", "")
-        if auth == f"Bearer {MCP_AUTH_TOKEN}":
+        # Constant-time, so response timing can't reveal how much of a guess
+        # was right. As bytes: compare_digest raises on non-ASCII str.
+        if hmac.compare_digest(auth.encode("utf-8", "surrogatepass"),
+                               f"Bearer {MCP_AUTH_TOKEN}".encode("utf-8", "surrogatepass")):
             # Track session ID from authenticated /mcp init requests
             if path == "/mcp" and session_id:
                 with _session_lock:
@@ -2497,7 +2504,7 @@ def main():
         from starlette.routing import Route
         app = mcp.streamable_http_app()
         app.add_middleware(BearerAuthMiddleware)
-        # Add unauthenticated status endpoint
+        # Status routes; only /api/mcp-models skips the token (_AUTH_EXEMPT_PATHS).
         app.routes.append(Route("/gpu", _gpu_status))
         app.routes.append(Route("/activity", _activity_status))
         app.routes.append(Route("/api/mcp-models", _mcp_models))

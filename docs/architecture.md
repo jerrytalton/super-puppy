@@ -27,7 +27,7 @@ The central coordinator. Launches via a native macOS app bundle (`SuperPuppy.app
 
 ### MCP server (`mcp/local-models-server.py`)
 
-Persistent streamable-HTTP service on port 8100. Discovers models from Ollama, MLX, ds4, and laya at startup and every 30s after, so late-starting backends and newly pulled models appear without a restart. Exposes 18 tools (generation, vision, image, audio, video, embeddings, typed decisions via `local_decide`, etc.) as MCP resources. Requires bearer token auth — fails closed without a token. Session IDs are tracked per-connection.
+Persistent streamable-HTTP service on port 8100. Discovers models from Ollama, MLX, ds4, and laya at startup and every 30s after, so late-starting backends and newly pulled models appear without a restart. Exposes 18 tools (generation, vision, image, audio, video, embeddings, typed decisions via `local_decide`, etc.) as MCP resources. Requires bearer token auth — fails closed without a token — on every route but `/api/mcp-models` (the media models' names, read without the token by the menu bar on this Mac and by releases before v1.0.21 checking whether the desktop is up); `/gpu` and `/activity` needed none through v1.13.0. Session IDs are tracked per-connection.
 
 ### Profile server (`app/profile-server.py`)
 
@@ -48,7 +48,7 @@ All services bind to `127.0.0.1`. Remote access uses Tailscale exclusively — n
 
 Ollama (11434) and MLX (8000) are internal-only too: neither checks a token, so serving them let any tailnet device run models without one. A client's profile server gets its model list from the desktop's profile server only (an empty list when that refuses or is unreachable) and forwards every model call there, and a client's own MCP server uses only its local backends. ds4-server (8002, glm-5.2 on the 512GB tier) is internal-only and never added to `tailscale serve`; remote clients reach glm-5.2 through the MCP server (8100) and profile server (8101). laya-server (8003, typed decisions) is likewise internal-only — but unlike ds4 it runs on every tier (it's ~1GB), resident only where it serves (server/offline mode, not on a client that routes decisions to the desktop).
 
-Both the MCP server and profile server enforce bearer token auth on **every** request. There is no localhost shortcut: `tailscale serve` proxies remote requests as if they originated from `127.0.0.1`, so trusting the loopback address would silently bypass auth for any tailnet peer. Native `<img>`/`<audio>`/`<video>` elements that can't set headers may pass `?token=` on GETs only.
+Both the MCP server and profile server enforce bearer token auth on every request except the few routes listed under each server above. There is no localhost shortcut: `tailscale serve` proxies remote requests as if they originated from `127.0.0.1`, so trusting the loopback address would silently bypass auth for any tailnet peer. Native `<img>`/`<audio>`/`<video>` elements that can't set headers may pass `?token=` on GETs only.
 
 ## Usage Telemetry Data Flow
 
@@ -94,7 +94,7 @@ Crash rollback: if the app dies within 90 seconds of an update (`UPDATE_CRASH_WI
 
 ## Security Model
 
-- **Auth**: MCP server and profile server both require a bearer token (`MCP_AUTH_TOKEN`, sourced from 1Password) on **every** request — no localhost shortcut. Both fail closed: refuse to start without a token unless `SP_ALLOW_NO_AUTH=1` is set explicitly.
+- **Auth**: MCP server and profile server both require a bearer token (`MCP_AUTH_TOKEN`, sourced from 1Password) on every request except the few routes listed under each server — no localhost shortcut. Both fail closed: refuse to start without a token unless `SP_ALLOW_NO_AUTH=1` is set explicitly.
 - **Network**: All services localhost-only. Tailscale provides encrypted, peer-authenticated remote access. `tailscale serve` listens on https only.
 - **Path validation**: MCP tools that accept file paths validate them against `$HOME` and `/tmp` — no traversal outside these roots. Roots configurable via `MCP_ALLOWED_PATHS` in `network.conf`. Per-tool extension allowlists (`_IMAGE_EXTS`, `_AUDIO_EXTS`, `_VIDEO_EXTS`, `_TEXT_EXTS`) gate the file types each tool can read, so a prompt-injected call can't feed `~/.ssh/id_rsa` or `~/.aws/credentials` to a model.
 - **Playground path restriction**: The Playground web UI restricts file access to `/tmp/` only (uploaded files), with an extension allowlist, a 100 MB cap, and a randomized basename per upload.

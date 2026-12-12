@@ -13,6 +13,7 @@ import argparse
 import copy
 import errno
 import fcntl
+import hmac
 import json
 import logging
 import os
@@ -1515,6 +1516,13 @@ _PHONE_PAGE_PATHS = frozenset({
 })
 
 
+def _same_secret(given: str, expected: str) -> bool:
+    """Constant-time, so response timing can't reveal how much of a guess
+    was right. As bytes: compare_digest raises on non-ASCII str."""
+    return hmac.compare_digest(given.encode("utf-8", "surrogatepass"),
+                               expected.encode("utf-8", "surrogatepass"))
+
+
 @app.before_request
 def _check_auth():
     global _last_request
@@ -1532,7 +1540,7 @@ def _check_auth():
         return
 
     auth = request.headers.get("Authorization", "")
-    if auth == f"Bearer {_PROFILE_AUTH_TOKEN}":
+    if _same_secret(auth, f"Bearer {_PROFILE_AUTH_TOKEN}"):
         return
 
     # Native <img>/<audio>/<video>/<a download> can't set headers; accept
@@ -1540,7 +1548,7 @@ def _check_auth():
     # here means an attacker who somehow learns the token still can't
     # use it as a clickable URL against arbitrary mutation routes.
     if (request.method == "GET"
-            and request.args.get("token") == _PROFILE_AUTH_TOKEN):
+            and _same_secret(request.args.get("token", ""), _PROFILE_AUTH_TOKEN)):
         return
 
     return jsonify({"error": "unauthorized"}), 403
@@ -3495,7 +3503,8 @@ def api_gpu():
     # Check if other things are using the GPU (MCP server tasks)
     other_active = False
     try:
-        resp = requests.get(f"http://127.0.0.1:{MCP_PORT}/gpu", timeout=2)
+        resp = requests.get(f"http://127.0.0.1:{MCP_PORT}/gpu", timeout=2,
+                            headers={"Authorization": f"Bearer {_PROFILE_AUTH_TOKEN}"})
         mcp = resp.json()
         other_active = (mcp.get("ollama", {}).get("active", 0) > 0
                         or mcp.get("mlx", {}).get("active", 0) > 0)
@@ -3522,7 +3531,8 @@ def api_activity():
     active = []
     server_uptime_s = 0
     try:
-        resp = requests.get(f"http://127.0.0.1:{MCP_PORT}/activity?period=1", timeout=3)
+        resp = requests.get(f"http://127.0.0.1:{MCP_PORT}/activity?period=1", timeout=3,
+                            headers={"Authorization": f"Bearer {_PROFILE_AUTH_TOKEN}"})
         mcp_data = resp.json()
         active = mcp_data.get("active", [])
         server_uptime_s = mcp_data.get("server_uptime_s", 0)
@@ -3685,7 +3695,8 @@ def api_diagnostics():
         pass
     mcp_up = False
     try:
-        resp = requests.get(f"http://127.0.0.1:{MCP_PORT}/activity", timeout=2)
+        resp = requests.get(f"http://127.0.0.1:{MCP_PORT}/activity", timeout=2,
+                            headers={"Authorization": f"Bearer {_PROFILE_AUTH_TOKEN}"})
         mcp_up = resp.ok
     except Exception:
         pass

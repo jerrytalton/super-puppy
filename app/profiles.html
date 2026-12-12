@@ -603,7 +603,7 @@ function _patchPullRow(p) {
   } else {
     statusText = p.total ? `${pctStr}% · ${doneStr} of ${totalStr}`
                          : `${doneStr} downloaded`;
-    if (p.message && p.kind === 'ollama') statusText += ` · ${esc(p.message)}`;
+    if (p.message && p.kind === 'ollama') statusText += ` · ${p.message}`;
   }
   const statusEl = row.querySelector('.pull-status');
   statusEl.className = 'pull-status ' + statusCls;
@@ -1116,7 +1116,8 @@ async function doPull(models, overlay) {
 function esc(s) {
   const d = document.createElement('div');
   d.textContent = s;
-  return d.innerHTML;
+  // innerHTML leaves quotes alone, and esc() also fills quoted attributes.
+  return d.innerHTML.replace(/"/g, '&quot;').replace(/'/g, '&#39;');
 }
 
 function fmtSize(gb) {

@@ -9,6 +9,8 @@ import subprocess
 import threading
 import time
 import types
+import urllib.error
+import urllib.request
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -1973,6 +1975,29 @@ class TestWarmGate:
             assert menubar.gpu_active_counts() == {"ollama": 2, "mlx": 0}
         req = mock_open.call_args[0][0]
         assert req.get_full_url() == "http://127.0.0.1:8100/gpu"
+
+    def test_gpu_active_counts_reads_an_mcp_that_checks_the_token(self):
+        payload = json.dumps({"ollama": {"active": 1, "tasks": []}}).encode()
+
+        def mcp_checking_the_token(req, timeout=None):
+            if req.get_header("Authorization") != "Bearer sekret":
+                raise urllib.error.HTTPError(req.get_full_url(), 403, "Forbidden", {}, None)
+            return self._fake_response(payload)
+
+        with patch.object(menubar, "_AUTH_TOKEN", "sekret"), \
+             patch.object(menubar.urllib.request, "urlopen", side_effect=mcp_checking_the_token):
+            assert menubar.gpu_active_counts() == {"ollama": 1}
+
+    def test_a_refused_gpu_read_is_logged(self, caplog):
+        """Read as idle, a busy MCP server no longer holds off a warm load,
+        so a refusal must not be silent."""
+        def refusing(req, timeout=None):
+            raise urllib.error.HTTPError(req.get_full_url(), 403, "Forbidden", {}, None)
+
+        with patch.object(menubar.urllib.request, "urlopen", side_effect=refusing), \
+             caplog.at_level("WARNING"):
+            assert menubar.gpu_active_counts() == {}
+        assert "403" in caplog.text
 
     def test_gpu_active_counts_fails_open(self):
         with patch.object(menubar.urllib.request, "urlopen", side_effect=OSError("down")):

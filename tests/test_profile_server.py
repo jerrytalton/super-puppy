@@ -10,6 +10,7 @@ import json
 import sys
 import threading
 import types
+import urllib.parse
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -1976,6 +1977,19 @@ class TestProfileServerAuth:
                               environ_base={"REMOTE_ADDR": "100.64.0.5"})
         assert resp.status_code == 200
 
+    def test_a_non_ascii_token_is_refused_not_an_error(self, client):
+        """hmac.compare_digest raises TypeError on non-ASCII str."""
+        with patch.object(ps, "_PROFILE_AUTH_TOKEN", "secret-token"):
+            header = client.get("/api/system",
+                                headers={"Authorization": "Bearer s\u00e9cret-token"})
+            query = client.get("/api/system?token=s%C3%A9cret-token")
+        assert (header.status_code, query.status_code) == (403, 403)
+
+    def test_the_token_in_the_query_still_works_for_a_get(self, client):
+        with patch.object(ps, "_PROFILE_AUTH_TOKEN", "secret-token"):
+            resp = client.get("/api/system?token=secret-token")
+        assert resp.status_code == 200
+
     def test_remote_with_wrong_token_rejected(self, client):
         with patch.object(ps, "_PROFILE_AUTH_TOKEN", "secret-token"):
             resp = client.get("/api/system",
@@ -2522,6 +2536,50 @@ class TestShareUrl:
         with patch.object(ps, "_PROFILE_AUTH_TOKEN", "sekret"):
             resp = client.get("/api/share-url")
         assert resp.status_code == 403
+
+
+class TestCallsToAnMcpThatChecksTheToken:
+    """The MCP's /gpu and /activity need the token, so the profile server
+    must send it, or it reads a busy MCP as idle and a running one as down."""
+
+    @staticmethod
+    def _fake_get(url, headers=None, timeout=None):
+        resp = MagicMock()
+        if urllib.parse.urlsplit(url).path in ("/gpu", "/activity") and \
+                (headers or {}).get("Authorization") != "Bearer sekret":
+            resp.ok, resp.status_code = False, 403
+            resp.json.return_value = {"error": "unauthorized"}
+        else:
+            resp.ok, resp.status_code = True, 200
+            resp.json.return_value = {
+                "ollama": {"active": 1}, "mlx": {"active": 0},
+                "active": [{"description": "local_generate", "backend": "ollama"}],
+                "server_uptime_s": 60}
+        return resp
+
+    def test_gpu_sees_the_mcp_busy(self, client):
+        with patch.object(ps, "_PROFILE_AUTH_TOKEN", "sekret"), \
+             patch.object(ps, "_proxy_to_desktop", return_value=None), \
+             patch.object(ps.requests, "get", side_effect=self._fake_get):
+            d = client.get("/api/gpu", headers={"Authorization": "Bearer sekret"}).get_json()
+        assert d["other_active"] is True
+
+    def test_activity_shows_what_the_mcp_is_running(self, client):
+        with patch.object(ps, "_PROFILE_AUTH_TOKEN", "sekret"), \
+             patch.object(ps, "_proxy_to_desktop", return_value=None), \
+             patch.object(ps.activity, "query_activity", return_value={}), \
+             patch.object(ps.activity, "last_activity_at", return_value=None), \
+             patch.object(ps.requests, "get", side_effect=self._fake_get):
+            d = client.get("/api/activity", headers={"Authorization": "Bearer sekret"}).get_json()
+        assert [a.get("description") for a in d["active"]] == ["local_generate"]
+
+    def test_diagnostics_sees_the_mcp_up(self, client):
+        with patch.object(ps, "_PROFILE_AUTH_TOKEN", "sekret"), \
+             patch.object(ps.requests, "get", side_effect=self._fake_get), \
+             patch.object(ps, "ollama_get", return_value=None), \
+             patch.object(ps, "get_all_models", return_value={}):
+            d = client.get("/api/diagnostics", headers={"Authorization": "Bearer sekret"}).get_json()
+        assert d["services"]["mcp"] is True
 
 
 class TestDiagnosticsDs4:

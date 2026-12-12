@@ -158,6 +158,8 @@ Single source of truth for constants and logic used by menubar, MCP server, and 
 
 The `mcp/local-models-server.py` MCP server runs as a persistent streamable-HTTP service on port 8100, managed by the menu bar app. It exposes Ollama, MLX, ds4 (glm-5.2 on the 512GB tier), laya (typed decisions via `local_decide`), and local tool models (TTS via mlx-audio, image editing via mflux) as MCP tools. Claude connects via `type: "http"` to `http://127.0.0.1:8100/mcp` (local) or `https://{fqdn}:8100/mcp` (remote). Wrapper script is `bin/local-models-mcp-detect`.
 
+Every route needs the token except `/api/mcp-models`, which lists only the media models' names: the menu bar reads it without the token (adopting a running server, which it also checks takes the token, via `mcp_rejects_token`; its model list), and so do releases before v1.0.21 checking whether the desktop is up. `/gpu` and `/activity` (recent requests, their errors, the machines that sent them, the work in flight) needed none through v1.13.0; the menu bar and the profile server send the token to them. Both servers compare tokens in constant time (`hmac.compare_digest`, on bytes: on a non-ASCII `str` it raises, which would turn a garbage header into a 500).
+
 Dependencies are pinned to exact versions in PEP 723 inline metadata.
 
 ## Testing
@@ -174,12 +176,13 @@ Run all tests: `uv run --with pytest --with flask --with pyyaml --with requests 
 - `tests/test_image_prompts.py` — the prompt-upsampler request (FLUX 3 card decoding, an edit's image and scaffold, `keep_alive: 0`) and caption parsing
 - `tests/test_stt.py` — `lib/stt.transcribe_in_process` over a stand-in for mlx-audio's STT loader (language passthrough, buffer-cache release)
 - `tests/test_playground_coverage.py` — 4 tests ensuring MCP tools have playground UI and API routes
+- `tests/test_html_escaping.py` — runs each page's `esc()` in node (skips without it): its output must be safe inside a quoted attribute
 - `tests/test_tools_smoke_laptop.py` — 11 live smoke tests (32gb tier), marked `@pytest.mark.smoke`. Drives each task through the real profile-server → Ollama/MLX/mflux stack, with the model map derived from `DEFAULT_PROFILES` so it can't drift. Included in the default `pytest tests/` run; skips cleanly if services are down or a model isn't pulled. Excluded from the pre-commit hook because cold loads make it occasionally flaky.
 - `tests/test_tools_smoke_everyday.py` — same but for the 512gb tier's bigger models. Marked `@pytest.mark.smoke` and `@pytest.mark.slow`; excluded by default. Run with `pytest -m slow` or `pytest -m ''`. Requires ds4 on the 512GB tier (fails loud if ds4-server is installed but down).
 - `tests/test_tools_correctness.py` — release-gated output-correctness cases (`correctness` marker, run by `bin/release.sh`), including one pinned ds4 glm-5.2 chat case so releases gate on the live ds4 path.
 - `tests/test_e2e.py` — 43 end-to-end tests against live services
 - `tests/test_error_handling.py` — 24 tests for error handling and model validation
-- `tests/test_remote_access.sh` — bash script testing Tailscale HTTPS endpoints
+- `tests/test_remote_access.sh` — run by hand from any Mac on the tailnet: what the desktop's served ports answer with and without the token, and that no backend port is served
 
 Smoke tests intentionally **do not mock** `requests`/`subprocess` — they're the insurance against dispatch bugs and wire-format regressions that mocked unit tests can't see. When they fail, the output is the bug report: the test name is the task, and the error text is what the user would see. Shared machinery lives in `tests/_smoke_helpers.py`.
 

@@ -18,6 +18,8 @@ import os
 import subprocess
 import sys
 import time
+import urllib.error
+import urllib.request
 from pathlib import Path
 from unittest.mock import MagicMock, call, patch
 
@@ -978,6 +980,30 @@ class TestMcpRecentlyActive:
     def test_unreachable_returns_false(self, app_instance):
         with patch("urllib.request.urlopen", side_effect=ConnectionError):
             assert app_instance._mcp_recently_active() is False
+
+    def test_a_refused_gpu_read_is_logged(self, app_instance, caplog):
+        def refusing(req, timeout=None):
+            raise urllib.error.HTTPError("http://127.0.0.1:8100/gpu", 403, "Forbidden", {}, None)
+
+        with patch("urllib.request.urlopen", side_effect=refusing), \
+             caplog.at_level("WARNING"):
+            assert app_instance._mcp_recently_active() is False
+        assert "403" in caplog.text
+
+    def test_reads_an_mcp_that_checks_the_token(self, app_instance):
+        """Read as idle, a busy MCP server would no longer hold off an
+        auto-update."""
+        body = json.dumps({"ollama": {"active": 1}, "mlx": {"active": 0}}).encode()
+
+        def mcp_checking_the_token(req, timeout=None):
+            if not isinstance(req, urllib.request.Request) or \
+                    req.get_header("Authorization") != "Bearer sekret":
+                raise urllib.error.HTTPError("http://127.0.0.1:8100/gpu", 403, "Forbidden", {}, None)
+            return type("R", (), {"read": lambda self: body})()
+
+        with patch.object(menubar, "_AUTH_TOKEN", "sekret"), \
+             patch("urllib.request.urlopen", side_effect=mcp_checking_the_token):
+            assert app_instance._mcp_recently_active() is True
 
 
 # ---------------------------------------------------------------------------
