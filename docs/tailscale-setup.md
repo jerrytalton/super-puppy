@@ -34,14 +34,14 @@ Allows SSH between tailnet machines without sshd. `install.sh` attempts this aut
 
 ### 5. Enable Remote Access
 
-In the Super Puppy menu bar on the desktop: click **Remote Access** to toggle it on. This runs `tailscale serve` to proxy all service ports over HTTPS:
+In the Super Puppy menu bar on the desktop: click **Remote Access** to toggle it on. This runs `tailscale serve` to proxy the two servers that check the access token over HTTPS:
 
 | Port | Service |
 |------|---------|
 | 8100 | MCP server |
 | 8101 | Profile server / Playground |
-| 11434 | Ollama |
-| 8000 | MLX |
+
+Ollama (11434) and MLX (8000) are not served: neither checks a token, so other devices reach models through the MCP and profile servers, which do.
 
 No manual cert management needed — Tailscale handles TLS automatically.
 
@@ -49,7 +49,7 @@ No manual cert management needed — Tailscale handles TLS automatically.
 
 All services bind to `127.0.0.1` (localhost only). `tailscale serve` intercepts incoming Tailscale traffic and proxies it to localhost with TLS termination. Remote clients use `https://{fqdn}:{port}`.
 
-When Remote Access is toggled off, `tailscale serve reset` removes all proxies.
+When Remote Access is toggled off, Super Puppy removes its own proxies. Entries other apps added with `tailscale serve` stay.
 
 ## Accessing from iPhone/iPad
 

@@ -45,10 +45,8 @@ All services bind to `127.0.0.1`. Remote access uses Tailscale exclusively — n
 |------|---------|
 | 8100 | MCP server |
 | 8101 | Profile server / Playground |
-| 11434 | Ollama |
-| 8000 | MLX |
 
-ds4-server (8002, glm-5.2 on the 512GB tier) is internal-only and never added to `tailscale serve`; remote clients reach glm-5.2 through the MCP server (8100) and profile server (8101). laya-server (8003, typed decisions) is likewise internal-only — but unlike ds4 it runs on every tier (it's ~1GB), resident only where it serves (server/offline mode, not on a client that routes decisions to the desktop).
+Ollama (11434) and MLX (8000) are internal-only too: neither checks a token, so serving them let any tailnet device run models without one. A client's profile server gets its model list from the desktop's profile server only (an empty list when that refuses or is unreachable) and forwards every model call there, and a client's own MCP server uses only its local backends. ds4-server (8002, glm-5.2 on the 512GB tier) is internal-only and never added to `tailscale serve`; remote clients reach glm-5.2 through the MCP server (8100) and profile server (8101). laya-server (8003, typed decisions) is likewise internal-only — but unlike ds4 it runs on every tier (it's ~1GB), resident only where it serves (server/offline mode, not on a client that routes decisions to the desktop).
 
 Both the MCP server and profile server enforce bearer token auth on **every** request. There is no localhost shortcut: `tailscale serve` proxies remote requests as if they originated from `127.0.0.1`, so trusting the loopback address would silently bypass auth for any tailnet peer. Native `<img>`/`<audio>`/`<video>` elements that can't set headers may pass `?token=` on GETs only.
 
@@ -74,11 +72,11 @@ The MCP server reads the `X-SP-Client` header off each request (validated, `unkn
 
 | Mode | Condition | Behavior |
 |------|-----------|----------|
-| **Server** | `IS_SERVER=true` in network.conf | Runs all services locally. Tailscale exposes them when Remote Access is on. |
+| **Server** | `IS_SERVER=true` in network.conf | Runs all services locally. Tailscale exposes the MCP and profile servers when Remote Access is on. |
 | **Client** | Server reachable via Tailscale | Routes MCP requests to server. |
 | **Offline** | Server unreachable | Falls back to local Ollama/MLX. |
 
-Clients discover the server by querying `tailscale status --json` for a peer matching the configured `TAILSCALE_HOSTNAME`. The MCP wrapper script (`bin/local-models-mcp-detect`) handles this transparently.
+Clients discover the server by querying `tailscale status --json` for a peer matching the configured `TAILSCALE_HOSTNAME` (the menu bar app, `resolve_desktop_tailscale`). The MCP wrapper script (`bin/local-models-mcp-detect`) launches a Mac's own MCP server against its own backends only.
 
 ## Auto-update
 

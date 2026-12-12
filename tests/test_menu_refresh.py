@@ -14,6 +14,7 @@ fails loudly in CI instead of silently piling up in macOS unified logs.
 
 import io
 import json
+import logging
 import sys
 import urllib.error
 from unittest.mock import MagicMock, patch
@@ -412,30 +413,130 @@ class TestForceLocalDoesNotTrapTheUser:
         assert app.remote_reachable is False
 
 
+def _fake_tailscale(handlers_by_port, fail=()):
+    """A stand-in for the tailscale CLI whose serve config proxies each port
+    in handlers_by_port to that target. Returns (fake_run, calls)."""
+    calls = []
+    # With nothing served, `tailscale serve status --json` prints null.
+    status = {"TCP": {p: {"HTTPS": True} for p in handlers_by_port},
+              "Web": {f"desk.tail.ts.net:{p}": {"Handlers": {"/": {"Proxy": t}}}
+                      for p, t in handlers_by_port.items()}} if handlers_by_port else None
+
+    def fake_run(argv, **kwargs):
+        calls.append(argv)
+        m = MagicMock()
+        m.returncode = 1 if any(f in argv for f in fail) else 0
+        m.stdout = json.dumps(status) if argv[2:] == ["status", "--json"] else ""
+        m.stderr = "error: failed to remove web serve: handler does not exist"
+        return m
+
+    return fake_run, calls
+
+
+def _served(calls):
+    return [argv[argv.index("--https") + 1] for argv in calls if "--bg" in argv]
+
+
+def _turned_off(calls):
+    return [argv[2].split("=", 1)[1] for argv in calls if argv[-1] == "off"]
+
+
 class TestTailscaleServeExcludesInternalPorts:
     """The internal-only backends (ds4:8002, laya:8003) must NEVER be exposed
     via `tailscale serve` — the design's security invariant. A future edit
     adding one to the serve tuple should fail this."""
 
-    def test_laya_and_ds4_ports_never_served(self):
+    @staticmethod
+    def _app():
         app = _bare_app()
         app._profile_fixed_port = 8101
         app.ollama_port = "11434"
         app.mlx_port = "8000"
-        served = []
+        return app
 
-        def fake_run(argv, **kwargs):
-            # argv: ["tailscale","serve","--bg","--https","<port>", "http://..."]
-            if "serve" in argv:
-                served.append(argv[argv.index("--https") + 1])
-            m = MagicMock()
-            m.returncode = 0
-            return m
-
+    def test_laya_and_ds4_ports_never_served(self):
+        fake_run, calls = _fake_tailscale({})
         with patch("app.menubar.subprocess.run", side_effect=fake_run):
-            app._start_tailscale_serve()
+            self._app()._start_tailscale_serve()
 
-        assert "8003" not in served, "laya (8003) must never be tailscale-served"
-        assert "8002" not in served, "ds4 (8002) must never be tailscale-served"
-        # sanity: the public ports ARE served
-        assert {"8100", "8101", "11434", "8000"} <= set(served)
+        assert "8003" not in _served(calls), "laya (8003) must never be tailscale-served"
+        assert "8002" not in _served(calls), "ds4 (8002) must never be tailscale-served"
+
+    def test_only_the_token_checking_servers_are_served(self):
+        """MLX and Ollama check no token, so serving them let any tailnet
+        device run models without one."""
+        fake_run, calls = _fake_tailscale({})
+        with patch("app.menubar.subprocess.run", side_effect=fake_run):
+            self._app()._start_tailscale_serve()
+
+        assert sorted(_served(calls)) == ["8100", "8101"]
+
+    def test_starting_removes_the_old_backend_entries_and_nothing_else(self):
+        """A desktop that served MLX and Ollama before upgrading drops them,
+        and an entry another app added (here 443) stays. `tailscale serve
+        reset` used to clear every entry on the Mac."""
+        fake_run, calls = _fake_tailscale({
+            "443": "http://127.0.0.1:3000",
+            "8000": "http://127.0.0.1:8000",
+            "11434": "http://127.0.0.1:11434",
+            "8100": "http://127.0.0.1:8100",
+        })
+        with patch("app.menubar.subprocess.run", side_effect=fake_run):
+            self._app()._start_tailscale_serve()
+
+        assert sorted(_turned_off(calls)) == ["11434", "8000"]
+        assert not any("reset" in argv for argv in calls)
+        assert sorted(_served(calls)) == ["8100", "8101"]
+
+    def test_a_port_proxying_somewhere_else_is_not_ours(self):
+        fake_run, calls = _fake_tailscale({"8000": "http://127.0.0.1:9000"})
+        with patch("app.menubar.subprocess.run", side_effect=fake_run):
+            self._app()._start_tailscale_serve()
+
+        assert _turned_off(calls) == []
+
+    def test_stopping_removes_only_our_entries(self):
+        fake_run, calls = _fake_tailscale({
+            "443": "http://127.0.0.1:3000",
+            "8100": "http://127.0.0.1:8100",
+            "8101": "http://127.0.0.1:8101",
+        })
+        with patch("app.menubar.subprocess.run", side_effect=fake_run):
+            self._app()._stop_tailscale_serve()
+
+        assert sorted(_turned_off(calls)) == ["8100", "8101"]
+        assert not any("reset" in argv for argv in calls)
+
+    def test_nothing_served_is_not_a_failure(self, caplog):
+        fake_run, calls = _fake_tailscale({})
+        with patch("app.menubar.subprocess.run", side_effect=fake_run), \
+             caplog.at_level(logging.WARNING):
+            app = self._app()
+            assert app._start_tailscale_serve() is True
+            assert app._stop_tailscale_serve() is True
+        assert caplog.text == ""
+
+    @pytest.mark.parametrize("turning_on", [True, False])
+    def test_the_toggle_says_when_tailscale_serve_failed(self, turning_on):
+        """Only the log knew: turning Remote Access off said "disabled"
+        while the desktop went on serving."""
+        fake_run, _ = _fake_tailscale({}, fail=("status", "--bg"))
+        app = self._app()
+        app.remote_access_enabled = not turning_on
+        with patch("app.menubar.subprocess.run", side_effect=fake_run), \
+             patch.object(app, "_save_remote_access_pref"), \
+             patch.object(app, "_ensure_profile_server"), \
+             patch.object(app, "_update_menu"), \
+             patch.object(menubar.rumps, "notification") as notify:
+            app._toggle_remote_access(None)
+        subtitle = notify.call_args[0][1]
+        assert "failed" in subtitle and "Remote access" in subtitle
+
+    def test_a_failed_removal_says_so(self, caplog):
+        fake_run, calls = _fake_tailscale(
+            {"8000": "http://127.0.0.1:8000"}, fail=("off",))
+        with patch("app.menubar.subprocess.run", side_effect=fake_run), \
+             caplog.at_level(logging.WARNING):
+            self._app()._start_tailscale_serve()
+
+        assert "handler does not exist" in caplog.text

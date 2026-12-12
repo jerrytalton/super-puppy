@@ -2472,7 +2472,9 @@ class LocalModelsApp(rumps.App):
         if reachable:
             self.desktop_ip = ts_ip
             self.desktop_fqdn = ts_fqdn
-            # Use HTTPS via Tailscale FQDN (tailscale serve proxies these ports)
+            # Not reachable: these ports aren't tailscale-served. The profile
+            # server reads OLLAMA_URL's host as the desktop's, and as the
+            # sign that it is in client mode.
             fqdn = self.desktop_fqdn or ts_ip
             self.ollama_remote = f"https://{fqdn}:{self.ollama_port}"
             self.mlx_remote = f"https://{fqdn}:{self.mlx_port}"
@@ -2734,27 +2736,37 @@ class LocalModelsApp(rumps.App):
         self._save_remote_access_pref(self.remote_access_enabled)
         if self.remote_access_enabled:
             self._ensure_profile_server()
-            self._start_tailscale_serve()
+            served = self._start_tailscale_serve()
         else:
-            self._stop_tailscale_serve()
+            served = self._stop_tailscale_serve()
         status = "enabled" if self.remote_access_enabled else "disabled"
         try:
-            rumps.notification("Super Puppy", f"Remote access {status}", "")
+            if served:
+                rumps.notification("Super Puppy", f"Remote access {status}", "")
+            else:
+                rumps.notification(
+                    "Super Puppy", f"Remote access {status}, but tailscale serve failed",
+                    "Details in /tmp/local-models-menubar.log; "
+                    "`tailscale serve status` shows what is served.")
         except RuntimeError:
             pass
         self._update_menu()
 
-    def _start_tailscale_serve(self):
-        """Expose MCP and profile server ports via Tailscale serve."""
-        # Reset any stale proxies first
-        try:
-            subprocess.run(
-                ["tailscale", "serve", "reset"],
-                capture_output=True, timeout=10)
-        except Exception as e:
-            logging.warning("tailscale serve reset failed: %s", e)
-        for port in (8100, self._profile_fixed_port,
-                     int(self.ollama_port), int(self.mlx_port)):
+    def _start_tailscale_serve(self) -> bool:
+        """Expose the MCP and profile servers via Tailscale serve, and say
+        whether every step worked.
+
+        Only those two: they check the token. MLX and Ollama check none, so
+        serving them let any tailnet device run models without it; client
+        mode reaches them through these two instead.
+        """
+        served = (8100, self._profile_fixed_port)
+        ours = self._our_tailscale_serve_ports()
+        ok = ours is not None
+        for port in ours or []:
+            if port not in {str(p) for p in served}:
+                ok = self._remove_tailscale_serve(port) and ok
+        for port in served:
             try:
                 result = subprocess.run(
                     ["tailscale", "serve", "--bg", "--https",
@@ -2763,19 +2775,67 @@ class LocalModelsApp(rumps.App):
                 if result.returncode != 0:
                     logging.warning("tailscale serve %d failed: %s",
                                     port, result.stderr.strip())
+                    ok = False
                 else:
                     logging.info("tailscale serve %d: ok", port)
             except Exception as e:
                 logging.warning("tailscale serve %d failed: %s", port, e)
+                ok = False
+        return ok
 
-    def _stop_tailscale_serve(self):
-        """Remove Tailscale serve proxies."""
+    def _stop_tailscale_serve(self) -> bool:
+        """Remove Super Puppy's Tailscale serve proxies, and say whether
+        every step worked."""
+        ours = self._our_tailscale_serve_ports()
+        if ours is None:
+            return False
+        ok = True
+        for port in ours:
+            ok = self._remove_tailscale_serve(port) and ok
+        return ok
+
+    def _our_tailscale_serve_ports(self) -> list[str] | None:
+        """Served ports that proxy to Super Puppy's own server on the same
+        port: the two it serves, and Ollama and MLX, which it served through
+        v1.13.0. Not `tailscale serve reset`, which also removes what other
+        apps serve from this Mac. None when the config can't be read."""
+        candidates = {"8100", str(self._profile_fixed_port),
+                      str(self.ollama_port), str(self.mlx_port)}
         try:
-            subprocess.run(
-                ["tailscale", "serve", "reset"],
-                capture_output=True, timeout=10)
+            result = subprocess.run(
+                ["tailscale", "serve", "status", "--json"],
+                capture_output=True, text=True, encoding='utf-8', timeout=10)
+            if result.returncode != 0:
+                logging.warning("tailscale serve status failed: %s",
+                                result.stderr.strip())
+                return None
+            # With nothing served it prints null.
+            web = (json.loads(result.stdout or "null") or {}).get("Web") or {}
         except Exception as e:
-            logging.warning("tailscale serve reset failed: %s", e)
+            logging.warning("tailscale serve status failed: %s", e)
+            return None
+        ours = []
+        for host_port, entry in web.items():
+            port = host_port.rsplit(":", 1)[-1]
+            proxies = {h.get("Proxy") for h in (entry.get("Handlers") or {}).values()}
+            if port in candidates and proxies == {f"http://127.0.0.1:{port}"}:
+                ours.append(port)
+        return ours
+
+    def _remove_tailscale_serve(self, port: str) -> bool:
+        try:
+            result = subprocess.run(
+                ["tailscale", "serve", f"--https={port}", "--yes", "off"],
+                capture_output=True, text=True, encoding='utf-8', timeout=10)
+            if result.returncode != 0:
+                logging.warning("tailscale serve %s off failed: %s",
+                                port, result.stderr.strip())
+                return False
+            logging.info("tailscale serve %s: off", port)
+            return True
+        except Exception as e:
+            logging.warning("tailscale serve %s off failed: %s", port, e)
+            return False
 
     def _copy_diagnostics(self, _):
         """Copy diagnostic info to clipboard for remote debugging."""
