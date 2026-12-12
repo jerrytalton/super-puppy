@@ -1212,13 +1212,14 @@ class TestWarmTickWiring:
 
 
 class TestCopyPlaygroundUrl:
-    """The copied Playground URL must carry the auth token — the profile
-    server has required it since c923ac6, and a tokenless bookmark yields
-    {"error":"unauthorized"} on every phone that saved it."""
+    """The copied Playground URL must carry the auth token: the page's API
+    calls need it, and a phone that opens a tokenless link has nothing to
+    save."""
 
     def _run_copy(self, token):
         app = object.__new__(menubar.LocalModelsApp)
         app.profile_port = 8101
+        app.remote_access_enabled = True
         pbcopy_calls = []
 
         def fake_run(cmd, **kw):
@@ -1238,10 +1239,22 @@ class TestCopyPlaygroundUrl:
 
     def test_copied_url_includes_auth_token(self):
         assert self._run_copy("sekret") == \
-            "https://box.tail.ts.net:8101/tools?token=sekret"
+            "https://box.tail.ts.net:8101/tools#token=sekret"
 
     def test_copied_url_omits_empty_token(self):
         assert self._run_copy("") == "https://box.tail.ts.net:8101/tools"
+
+    def test_remote_access_off_copies_nothing(self):
+        """Tailscale serves the Playground only while Remote Access is on,
+        so a link copied with it off can't open on the phone."""
+        app = object.__new__(menubar.LocalModelsApp)
+        app.profile_port = 8101
+        app.remote_access_enabled = False
+        with patch.object(menubar.subprocess, "run") as run, \
+             patch.object(menubar.rumps, "notification") as notify:
+            app._copy_playground_url(None)
+        assert not any(c.args[0] == ["pbcopy"] for c in run.call_args_list)
+        assert "Remote Access" in notify.call_args.args[2]
 
 
 # ---------------------------------------------------------------------------

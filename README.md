@@ -101,7 +101,7 @@ The menu bar app serves a web-based Playground where you can test any capability
 
 <p align="center"><img src="docs/playground.png" width="520" alt="Playground — testing image generation with a local diffusion model"></p>
 
-The Playground is a PWA — on iOS or iPadOS, open it in Safari and tap "Add to Home Screen" to install it as a standalone app. On Android, Chrome will prompt you to install it. Your phone becomes a frontend to your desktop's GPU.
+The Playground is a PWA — on iOS or iPadOS, open its phone link (Tools → Copy Phone Link in the Super Puppy menu) in Safari and tap "Add to Home Screen" to install it as a standalone app; the first time you open the app, paste the same link. On Android, Chrome will prompt you to install it. Your phone becomes a frontend to your desktop's GPU.
 
 ### MCP Tools for Claude Code
 

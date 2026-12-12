@@ -300,18 +300,18 @@ let _authToken = '';
   // every /api/* fetch 403s and the dashboard renders empty.
   if (typeof window.__SP_TOKEN__ === 'string' && window.__SP_TOKEN__) {
     _authToken = window.__SP_TOKEN__;
-    sessionStorage.setItem('sp_token', _authToken);
     return;
   }
   const params = new URLSearchParams(location.search);
   if (params.has('token')) {
     _authToken = params.get('token');
-    sessionStorage.setItem('sp_token', _authToken);
     params.delete('token');
     history.replaceState(null, '', location.pathname + (params.toString() ? '?' + params : ''));
     return;
   }
-  _authToken = sessionStorage.getItem('sp_token') || '';
+  // Only the Playground stores the token, once the server has accepted it,
+  // and asks for a link when there is none.
+  _authToken = localStorage.getItem('sp_token') || '';
 })();
 
 function _authHeaders(opts = {}) {

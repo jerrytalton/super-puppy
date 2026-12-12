@@ -1896,6 +1896,9 @@ class LocalModelsApp(rumps.App):
                                               callback=self.open_audit))
         self.menu_tools_sub.add(rumps.MenuItem("Diagnostics",
                                               callback=self.open_diagnostics))
+        if self.desktop:
+            self.menu_tools_sub.add(rumps.MenuItem(
+                "Copy Phone Link", callback=self._copy_playground_url))
         self.menu_autopull_toggle = rumps.MenuItem(
             "Auto-Download Models", callback=self._toggle_autopull)
         self.menu_tools_sub.add(self.menu_autopull_toggle)
@@ -2830,6 +2833,11 @@ class LocalModelsApp(rumps.App):
         if not self.profile_port:
             rumps.notification("Super Puppy", "No URL", "Profile server not running")
             return
+        if not self.remote_access_enabled:
+            rumps.notification("Super Puppy", "No phone link",
+                               "Turn on Remote Access first: Tailscale serves "
+                               "the Playground only while it's on.")
+            return
         # Tailscale serve provides HTTPS on the fixed port
         try:
             result = subprocess.run(
@@ -2844,12 +2852,11 @@ class LocalModelsApp(rumps.App):
         except Exception:
             url = f"http://127.0.0.1:{self.profile_port}/tools"
 
-        # The profile server requires the bearer token on every request; a
-        # tokenless bookmark 403s. ?token= is the designed GET-only flow for
-        # clients that can't set headers (phones bookmarking this URL).
+        # The page loads without the token but its API calls need it. The
+        # fragment never reaches the server, so it stays out of request logs.
         display_url = url
         if _AUTH_TOKEN:
-            url += f"?token={_AUTH_TOKEN}"
+            url += f"#token={_AUTH_TOKEN}"
         subprocess.run(["pbcopy"], input=url.encode(), check=True)
         rumps.notification("Super Puppy", "URL copied",
                            f"{display_url} (auth token included)"

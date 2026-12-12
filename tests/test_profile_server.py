@@ -4,6 +4,7 @@ Tests use Flask's test client — no live Ollama/MLX needed.
 """
 
 import contextlib
+import logging
 import subprocess
 import json
 import sys
@@ -1953,15 +1954,58 @@ class TestProfileServerAuth:
                               environ_base={"REMOTE_ADDR": "100.64.0.5"})
         assert resp.status_code == 403
 
-    def test_static_pages_require_auth(self, client):
-        """HTML pages also require the bearer.  The menubar's WKWebView sets
-        Authorization on the initial NSURLRequest; tailnet peers without the
-        token see 403."""
+    PHONE_PAGES = ("/tools", "/profiles", "/activity",
+                   "/manifest.json", "/sw.js",
+                   "/pwa/icon-152.png", "/pwa/icon-180.png",
+                   "/pwa/icon-192.png", "/pwa/icon-512.png")
+
+    def test_phone_pages_load_without_token(self, client):
+        """A home-screen web app opens the manifest's tokenless start_url
+        with storage separate from Safari's, so the Playground has to load
+        before it can ask for the link. Its nav reaches Models and Activity,
+        and the browser fetches the manifest, service worker and icons
+        without the page's header."""
+        assert set(self.PHONE_PAGES) == ps._PHONE_PAGE_PATHS
         with patch.object(ps, "_PROFILE_AUTH_TOKEN", "secret-token"):
-            for path in ("/", "/profiles", "/tools"):
+            for path in self.PHONE_PAGES:
+                resp = client.get(path,
+                                  environ_base={"REMOTE_ADDR": "100.64.0.5"})
+                assert resp.status_code == 200, \
+                    f"{path} must load without a token"
+
+    def test_phone_pages_never_carry_the_token(self, client):
+        """They load for anyone on the tailnet, so a page that templated
+        the token in would hand it out."""
+        with patch.object(ps, "_PROFILE_AUTH_TOKEN", "secret-token"):
+            for path in self.PHONE_PAGES:
+                resp = client.get(path,
+                                  headers={"Authorization": "Bearer secret-token"})
+                assert b"secret-token" not in resp.data, path
+
+    def test_everything_else_still_requires_the_token(self, client):
+        """Only those exact paths are open: not the API, not the Mac-only
+        pages, not other files under /pwa/, not near-miss spellings."""
+        with patch.object(ps, "_PROFILE_AUTH_TOKEN", "secret-token"):
+            for path in ("/api/system", "/api/share-url", "/api/models",
+                         "/", "/audit", "/diagnostics", "/pwa/icon-1024.png",
+                         "/pwa/../profile-server.py", "/tools/",
+                         "/tools.html", "/Tools"):
                 resp = client.get(path,
                                   environ_base={"REMOTE_ADDR": "100.64.0.5"})
                 assert resp.status_code == 403, f"{path} must require auth"
+
+    def test_phone_pages_refuse_to_be_framed(self, client):
+        """They load without the token now, so another site could frame
+        them and trick a click on Run or Delete."""
+        with patch.object(ps, "_PROFILE_AUTH_TOKEN", "secret-token"):
+            resp = client.get("/tools")
+        assert "frame-ancestors 'none'" in resp.headers["Content-Security-Policy"]
+
+    def test_phone_pages_open_only_to_reads(self, client):
+        with patch.object(ps, "_PROFILE_AUTH_TOKEN", "secret-token"):
+            resp = client.post("/tools", json={},
+                               environ_base={"REMOTE_ADDR": "100.64.0.5"})
+        assert resp.status_code == 403
 
     def test_identity_route_exempt(self, client):
         """/api/identity is the orphan-detection handshake — its per-launch
@@ -2007,6 +2051,23 @@ class TestProfileServerAuth:
             resp = client.get("/api/system",
                               environ_base={"REMOTE_ADDR": "100.64.0.5"})
         assert resp.status_code == 200
+
+
+class TestLogsRedactTokens:
+    """Werkzeug logs every request line, query string included, and media
+    URLs carry ?token= because an <img> can't send a header: the profile
+    server's log, readable by every account on the Mac, held the token."""
+
+    def test_logged_request_lines_and_errors_carry_no_token(self, caplog):
+        with caplog.at_level(logging.INFO):
+            logging.getLogger("werkzeug").info(
+                '%s - - [%s] "%s" %s %s', "127.0.0.1", "11/Dec/2026 09:33:16",
+                "GET /api/test/image?path=/tmp/a.png&token=s3cret-value HTTP/1.1",
+                "200", "-")
+            logging.warning("Desktop unreachable: https://desk.tail.ts.net:8101"
+                            "/api/test/image?token=s3cret-value&path=x")
+        assert "s3cret-value" not in caplog.text
+        assert caplog.text.count("token=REDACTED") == 2
 
 
 class TestClientModeMediaProxy:
@@ -2404,9 +2465,9 @@ class TestAuditRoutes:
 
 
 class TestShareUrl:
-    """/api/share-url hands out the canonical tokened Playground URL so
-    phones can bookmark a link that actually authenticates (the page strips
-    ?token= from the address bar, so address-bar bookmarks are tokenless)."""
+    """/api/share-url hands out the canonical tokened Playground URL. The
+    token rides in the fragment, which the browser never sends to a server:
+    it can't land in a request log, a Referer or the service worker's cache."""
 
     def test_share_url_uses_tailscale_fqdn_and_token(self, client):
         with patch.object(ps, "_tailscale_fqdn", return_value="box.tail.ts.net"), \
@@ -2416,7 +2477,7 @@ class TestShareUrl:
                               headers={"Authorization": "Bearer sekret"})
         assert resp.status_code == 200
         assert resp.get_json() == {
-            "url": "https://box.tail.ts.net:8101/tools?token=sekret"}
+            "url": "https://box.tail.ts.net:8101/tools#token=sekret"}
 
     def test_share_url_falls_back_to_localhost_without_fqdn(self, client):
         with patch.object(ps, "_tailscale_fqdn", return_value=""), \
@@ -2425,7 +2486,7 @@ class TestShareUrl:
             resp = client.get("/api/share-url",
                               headers={"Authorization": "Bearer sekret"})
         assert resp.status_code == 200
-        assert resp.get_json()["url"].endswith("/tools?token=sekret")
+        assert resp.get_json()["url"].endswith("/tools#token=sekret")
         assert resp.get_json()["url"].startswith("http://localhost")
 
     def test_share_url_requires_auth(self, client):

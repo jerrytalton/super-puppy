@@ -114,6 +114,23 @@ logging.basicConfig(
     stream=sys.stderr,
 )
 
+
+class _RedactTokens(logging.Filter):
+    """Werkzeug logs every request line, query string included, and media
+    URLs carry ?token= because an <img> can't send a header. The log is
+    readable by every account on the Mac."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        message = record.getMessage()
+        if "token=" in message:
+            record.msg = re.sub(r"token=[^&\s\"']+", "token=REDACTED", message)
+            record.args = ()
+        return True
+
+
+for _logger_name in ("", "werkzeug"):
+    logging.getLogger(_logger_name).addFilter(_RedactTokens())
+
 # ── Config ───────────────────────────────────────────────────────────
 
 OLLAMA_URL = os.environ.get("OLLAMA_URL", "http://localhost:11434")
@@ -1491,6 +1508,18 @@ _ALLOW_NO_AUTH = os.environ.get("SP_ALLOW_NO_AUTH") == "1"
 # handshake is the auth.
 _AUTH_EXEMPT_PATHS = {"/api/identity"}
 
+# A home-screen web app opens the manifest's tokenless start_url, with
+# storage separate from Safari's, so the Playground must load before it can
+# ask for the link; its nav reaches Models and Activity. These are static
+# files from the public repo that hold no data: every /api/ route still
+# needs the token.
+_PHONE_PAGE_PATHS = frozenset({
+    "/tools", "/profiles", "/activity",
+    "/manifest.json", "/sw.js",
+    "/pwa/icon-152.png", "/pwa/icon-180.png",
+    "/pwa/icon-192.png", "/pwa/icon-512.png",
+})
+
 
 @app.before_request
 def _check_auth():
@@ -1503,6 +1532,9 @@ def _check_auth():
         return jsonify({"error": "auth not configured"}), 503
 
     if request.path in _AUTH_EXEMPT_PATHS:
+        return
+
+    if request.method in ("GET", "HEAD") and request.path in _PHONE_PAGE_PATHS:
         return
 
     auth = request.headers.get("Authorization", "")
@@ -1531,7 +1563,9 @@ def _check_auth():
 # <link rel="manifest"> tag every page includes. Inline styles/scripts and
 # onclick="..." handlers already in tools.html/profiles.html are allowed by
 # 'unsafe-inline' on script-src/style-src (no nonces/hashes are used, so
-# 'unsafe-inline' is not ignored here).
+# 'unsafe-inline' is not ignored here). `frame-ancestors 'none'` because the
+# phone pages load without the token, so another site could otherwise frame
+# them and trick a click.
 _CSP = (
     "default-src 'none'; "
     "script-src 'self' 'unsafe-inline'; "
@@ -1539,7 +1573,8 @@ _CSP = (
     "img-src 'self' data:; "
     "connect-src 'self'; "
     "media-src 'self'; "
-    "manifest-src 'self'"
+    "manifest-src 'self'; "
+    "frame-ancestors 'none'"
 )
 
 
@@ -1603,8 +1638,10 @@ def _tailscale_fqdn():
 def api_share_url():
     """Canonical tokened Playground URL for phone/tablet bookmarking.
 
-    The page strips ?token= from the address bar after load, so a bookmark
-    saved there is tokenless and 403s. The caller already authenticated to
+    The page strips the token from the address bar after load, so its own
+    URL carries none to share. The token rides in the fragment, which the
+    browser never sends to a server: it can't land in a request log, a
+    Referer or the service worker's cache. The caller already authenticated to
     reach this route, so returning the token is not an escalation; served
     over the tailnet FQDN so the link works off-machine.
     """
@@ -1613,7 +1650,7 @@ def api_share_url():
         base = f"https://{fqdn}:{PORT}/tools"
     else:
         base = f"http://localhost:{PORT}/tools"
-    return jsonify({"url": f"{base}?token={_PROFILE_AUTH_TOKEN}"})
+    return jsonify({"url": f"{base}#token={_PROFILE_AUTH_TOKEN}"})
 
 
 def _write_profile_pidfile():

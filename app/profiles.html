@@ -350,24 +350,20 @@ async function _initAuth() {
   // page JS runs (see menubar.py _open_webview).
   if (typeof window.__SP_TOKEN__ === 'string' && window.__SP_TOKEN__) {
     _authToken = window.__SP_TOKEN__;
-    sessionStorage.setItem('sp_token', _authToken);
     return;
   }
   const params = new URLSearchParams(location.search);
   if (params.has('token')) {
     _authToken = params.get('token');
-    sessionStorage.setItem('sp_token', _authToken);
     params.delete('token');
     const clean = params.toString();
     history.replaceState(null, '', location.pathname + (clean ? '?' + clean : ''));
     return;
   }
-  const stored = sessionStorage.getItem('sp_token');
+  // Only the Playground stores the token, once the server has accepted it,
+  // and asks for a link when there is none.
+  const stored = localStorage.getItem('sp_token');
   if (stored) { _authToken = stored; }
-  // No /api/auth-token fallback: every API call requires the bearer token,
-  // and there's no public path to bootstrap it from the browser.  If we got
-  // here without a token, fetches will 401 — which is the correct behavior
-  // for a tab opened outside the menu bar app.
 }
 
 function _authHeaders(opts = {}) {
