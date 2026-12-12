@@ -180,7 +180,7 @@ Run all tests: `uv run --with pytest --with flask --with pyyaml --with requests 
 - `tests/test_tools_correctness.py` — release-gated output-correctness cases (`correctness` marker, run by `bin/release.sh`), including one pinned ds4 glm-5.2 chat case so releases gate on the live ds4 path.
 - `tests/test_e2e.py` — 43 end-to-end tests against live services
 - `tests/test_error_handling.py` — 24 tests for error handling and model validation
-- `tests/test_remote_access.sh` — bash script testing Tailscale HTTPS endpoints
+- `tests/test_remote_access.sh` — run by hand from any Mac on the tailnet: what the desktop's served ports answer with and without the token, and that no backend port is served
 
 Smoke tests intentionally **do not mock** `requests`/`subprocess` — they're the insurance against dispatch bugs and wire-format regressions that mocked unit tests can't see. When they fail, the output is the bug report: the test name is the task, and the error text is what the user would see. Shared machinery lives in `tests/_smoke_helpers.py`.
 
