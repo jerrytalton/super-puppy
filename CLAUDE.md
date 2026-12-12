@@ -191,7 +191,7 @@ Smoke tests intentionally **do not mock** `requests`/`subprocess` — they're th
 
 - **Remote / Local toggle** — switch between desktop and local models. "Local (override)" shown when user forced local but desktop is reachable; Remote is greyed out as "token rejected" when the desktop refuses this Mac's token. Switching keeps this Mac's active profile.
 - **Service status** — green/yellow/red dots for Ollama, MLX, ds4 (512GB tier only), MCP. Shows "restarting…" during auto-restart, "not shared" when MCP is unreachable in client mode.
-- **Copy Phone Link** (Tools, desktop only) — copies the Playground's tailnet URL with the token, to open on a phone. Refuses while Remote Access is off, since Tailscale serves the Playground only then.
+- **Copy Phone Link** (Tools, desktop only) — copies the Playground's tailnet URL with the token, to open on a phone. Refuses while Remote Access is off, since Tailscale serves the Playground only then, and when it can't read this Mac's Tailscale name: it used to copy a `127.0.0.1` link instead, which on a phone points at the phone.
 - **Copy Diagnostics** — dumps mode, versions, service status, recent log lines to clipboard for remote debugging.
 - **Version display** — from git tags (e.g. `v1.0.0`), shown in menu.
 - **Notification debounce** — connectivity changes throttled to 60-second minimum interval.

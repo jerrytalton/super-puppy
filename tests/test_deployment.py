@@ -1250,7 +1250,7 @@ class TestCopyPlaygroundUrl:
 
         def fake_run(cmd, **kw):
             if cmd[0] == "tailscale":
-                m = MagicMock()
+                m = MagicMock(returncode=0)
                 m.stdout = json.dumps({"Self": {"DNSName": "box.tail.ts.net."}})
                 return m
             pbcopy_calls.append((cmd, kw))
@@ -1281,6 +1281,34 @@ class TestCopyPlaygroundUrl:
             app._copy_playground_url(None)
         assert not any(c.args[0] == ["pbcopy"] for c in run.call_args_list)
         assert "Remote Access" in notify.call_args.args[2]
+
+    @pytest.mark.parametrize("tailscale_status", [
+        # What the menu bar hit: its Python decoded as ASCII, and a tailnet
+        # device's name has a curly apostrophe.
+        UnicodeDecodeError("ascii", b"\xe2", 0, 1, "ordinal not in range(128)"),
+        MagicMock(returncode=1, stdout="", stderr="failed to connect"),
+        MagicMock(returncode=0, stdout=json.dumps({"Self": {"DNSName": ""}})),
+    ], ids=["undecodable", "failed", "no-name"])
+    def test_no_tailscale_name_copies_nothing(self, tailscale_status):
+        """A phone can't open a 127.0.0.1 link: that address is the phone
+        itself. Without this Mac's Tailscale name there is no link to copy."""
+        app = object.__new__(menubar.LocalModelsApp)
+        app.profile_port = 8101
+        app.remote_access_enabled = True
+
+        def fake_run(cmd, **kw):
+            if cmd[0] == "tailscale":
+                if isinstance(tailscale_status, Exception):
+                    raise tailscale_status
+                return tailscale_status
+            return MagicMock()
+
+        with patch.object(menubar.subprocess, "run", side_effect=fake_run) as run, \
+             patch.object(menubar, "_AUTH_TOKEN", "sekret"), \
+             patch.object(menubar.rumps, "notification") as notify:
+            app._copy_playground_url(None)
+        assert not any(c.args[0] == ["pbcopy"] for c in run.call_args_list)
+        assert "Tailscale name" in notify.call_args.args[2]
 
 
 # ---------------------------------------------------------------------------
