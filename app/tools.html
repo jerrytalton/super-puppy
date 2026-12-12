@@ -1154,8 +1154,9 @@ async function run() {
       if (selected !== runTool) {
         // User switched tools — stash result without touching the DOM
         const {html, cls} = _stashedOutputHtml(data);
-        toolState[runTool] = {...(toolState[runTool] || {}), output: html, outputClass: cls};
-        btn.disabled = false;
+        toolState[runTool] = {...(toolState[runTool] || {}), output: html, outputClass: cls,
+          log: data.error ? `Error: ${data.error}` : `Response received · model: ${data.model || '?'}`,
+          status: `${((Date.now() - t0) / 1000).toFixed(1)}s · ${_escAttr(data.model || '?')}`};
         return;
       }
       if (data.warning) log(`⚠ ${data.warning}`);
@@ -1223,11 +1224,18 @@ async function run() {
         status.textContent = 'Failed';
       }
     }
+  } finally {
+    // Also for a run that finished on another tool, which stops neither its
+    // timer nor its GPU poller and returns early: without this the poller
+    // ran until a reload and the tool stayed marked running.
+    clearInterval(_timers[runTool]);
+    delete _timers[runTool];
+    stopGpuPoller(runTool);
+    _abortController = null;
+    document.getElementById('cancel-btn').style.display = 'none';
+    delete _running[runTool];
+    if (selected === runTool) btn.disabled = false;
   }
-  _abortController = null;
-  document.getElementById('cancel-btn').style.display = 'none';
-  delete _running[runTool];
-  if (selected === runTool) btn.disabled = false;
 }
 
 let _screenshotPath = null;
