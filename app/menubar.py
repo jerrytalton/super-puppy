@@ -228,6 +228,8 @@ SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 REPO_DIR = os.path.dirname(SCRIPT_DIR)
 if REPO_DIR not in sys.path:
     sys.path.insert(0, REPO_DIR)
+from lib.text_encoding import use_utf8_for_text_io
+use_utf8_for_text_io()  # before anything here reads a file or a command's output
 from lib.models import CLAUDE_CONFIG_FILE, ds4_dir, ds4_installed  # early import for MCP_TOOLS_FILE
 ICON_PATH = os.path.join(SCRIPT_DIR, "icon-menubar.png")
 ICONS_DIR = os.path.join(SCRIPT_DIR, "icons")
@@ -2718,8 +2720,11 @@ class LocalModelsApp(rumps.App):
             if result.returncode == 0:
                 data = json.loads(result.stdout)
                 return data.get("Self", {}).get("DNSName", "").rstrip(".")
-        except Exception:
-            pass
+            logging.warning("tailscale status exited %d: %s",
+                            result.returncode, result.stderr.strip()[:200])
+        except Exception as e:
+            logging.warning("tailscale status failed: %s: %s",
+                            type(e).__name__, e)
         return ""
 
     def _load_remote_access_pref(self):
@@ -2907,19 +2912,16 @@ class LocalModelsApp(rumps.App):
                                "Turn on Remote Access first: Tailscale serves "
                                "the Playground only while it's on.")
             return
-        # Tailscale serve provides HTTPS on the fixed port
-        try:
-            result = subprocess.run(
-                ["tailscale", "status", "--json"],
-                capture_output=True, text=True, timeout=3)
-            data = json.loads(result.stdout)
-            fqdn = data.get("Self", {}).get("DNSName", "").rstrip(".")
-            if fqdn:
-                url = f"https://{fqdn}:{self.profile_port}/tools"
-            else:
-                url = f"http://127.0.0.1:{self.profile_port}/tools"
-        except Exception:
-            url = f"http://127.0.0.1:{self.profile_port}/tools"
+        # A phone can't use a 127.0.0.1 link (that's the phone itself), so
+        # there is no fallback: without the Tailscale name, copy nothing.
+        fqdn = self._get_own_fqdn()
+        if not fqdn:
+            rumps.notification("Super Puppy", "No phone link",
+                               "Couldn't read this Mac's Tailscale name. Is "
+                               "Tailscale running and signed in? Details in "
+                               "/tmp/local-models-menubar.log.")
+            return
+        url = f"https://{fqdn}:{self.profile_port}/tools"
 
         # The page loads without the token but its API calls need it. The
         # fragment never reaches the server, so it stays out of request logs.
