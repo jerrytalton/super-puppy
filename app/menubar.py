@@ -228,6 +228,8 @@ SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 REPO_DIR = os.path.dirname(SCRIPT_DIR)
 if REPO_DIR not in sys.path:
     sys.path.insert(0, REPO_DIR)
+from lib.text_encoding import use_utf8_for_text_io
+use_utf8_for_text_io()  # before anything here reads a file or a command's output
 from lib.models import CLAUDE_CONFIG_FILE, ds4_dir, ds4_installed  # early import for MCP_TOOLS_FILE
 ICON_PATH = os.path.join(SCRIPT_DIR, "icon-menubar.png")
 ICONS_DIR = os.path.join(SCRIPT_DIR, "icons")

@@ -5,7 +5,7 @@ Local AI model infrastructure for Apple Silicon. Menu bar app + standard APIs + 
 ## Structure
 
 - `app/` — Menu bar app (Python/rumps, PEP 723 inline deps)
-- `app/SuperPuppy.app/` — macOS app bundle wrapping the menu bar app. A native C launcher (`super-puppy.c`) embeds Python via dlopen so macOS shows "Super Puppy" in Cmd-Tab and attributes screen recording permission to the app. Built by `install.sh`.
+- `app/SuperPuppy.app/` — macOS app bundle wrapping the menu bar app. A native C launcher (`super-puppy.c`) embeds Python via dlopen so macOS shows "Super Puppy" in Cmd-Tab and attributes screen recording permission to the app. Built by `install.sh`. It starts Python with `Py_Initialize`, which skips Python's switch to UTF-8, so under launchd's empty locale every text read in the menu bar decoded as ASCII and failed on the first non-ASCII byte (a tailnet device named "…’s iPhone" broke Copy Phone Link). `menubar.py` therefore switches the locale to UTF-8 before it reads anything (`lib/text_encoding.py`). The fix is not in the launcher, because a changed launcher is rebuilt and re-signed on every Mac, which revokes Screen Recording.
 - `mcp/` — MCP server exposing local models as tools for Claude Code
 - `lib/` — Shared Python library (model discovery, task filters, config paths)
 - `bin/` — Shell scripts symlinked to `~/.local/bin/`
@@ -177,6 +177,7 @@ Run all tests: `uv run --with pytest --with flask --with pyyaml --with requests 
 - `tests/test_stt.py` — `lib/stt.transcribe_in_process` over a stand-in for mlx-audio's STT loader (language passthrough, buffer-cache release)
 - `tests/test_playground_coverage.py` — 4 tests ensuring MCP tools have playground UI and API routes
 - `tests/test_html_escaping.py` — runs each page's `esc()` in node (skips without it): its output must be safe inside a quoted attribute
+- `tests/test_text_encoding.py` — a child Python started like the launcher (no locale, no UTF-8 switch) reads subprocess output and files as UTF-8 after `use_utf8_for_text_io()`
 - `tests/test_tools_smoke_laptop.py` — 11 live smoke tests (32gb tier), marked `@pytest.mark.smoke`. Drives each task through the real profile-server → Ollama/MLX/mflux stack, with the model map derived from `DEFAULT_PROFILES` so it can't drift. Included in the default `pytest tests/` run; skips cleanly if services are down or a model isn't pulled. Excluded from the pre-commit hook because cold loads make it occasionally flaky.
 - `tests/test_tools_smoke_everyday.py` — same but for the 512gb tier's bigger models. Marked `@pytest.mark.smoke` and `@pytest.mark.slow`; excluded by default. Run with `pytest -m slow` or `pytest -m ''`. Requires ds4 on the 512GB tier (fails loud if ds4-server is installed but down).
 - `tests/test_tools_correctness.py` — release-gated output-correctness cases (`correctness` marker, run by `bin/release.sh`), including one pinned ds4 glm-5.2 chat case so releases gate on the live ds4 path.
