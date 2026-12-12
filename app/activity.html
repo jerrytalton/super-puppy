@@ -387,7 +387,7 @@ function render(data) {
         <div class="active-dot" style="background:${color}"></div>
         <div class="active-info">
           <div class="active-desc">${esc(p.tool)}</div>
-          <div class="active-meta">${esc(p.model)} <span class="backend-tag backend-${r.backend}">${r.backend}</span> <span class="source-tag source-${src}">${src}</span></div>
+          <div class="active-meta">${esc(p.model)} <span class="backend-tag backend-${esc(r.backend)}">${esc(r.backend)}</span> <span class="source-tag source-${src}">${src}</span></div>
         </div>
         <div class="active-elapsed">${fmtDuration(r.elapsed_ms)}</div>
       </div>`;
@@ -449,7 +449,7 @@ function renderHistory(history) {
     return `<tr>
       <td>${esc(r.tool)}</td>
       <td title="${esc(r.model)}">${esc(r.model)}</td>
-      <td><span class="backend-tag backend-${r.backend}">${r.backend}</span></td>
+      <td><span class="backend-tag backend-${esc(r.backend)}">${esc(r.backend)}</span></td>
       <td class="${statusCls}"${title}>${statusIcon}</td>
       <td class="dur">${fmtDuration(r.duration_ms)}</td>
       <td>${fmtAgo(r.completed_at)}</td>
@@ -604,7 +604,8 @@ function esc(s) {
   if (!s) return '';
   const d = document.createElement('div');
   d.textContent = s;
-  return d.innerHTML;
+  // innerHTML leaves quotes alone, and esc() also fills quoted attributes.
+  return d.innerHTML.replace(/"/g, '&quot;').replace(/'/g, '&#39;');
 }
 
 async function poll() {
