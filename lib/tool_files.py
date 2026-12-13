@@ -29,6 +29,11 @@ TOOL_OUTPUT_FILE_ARG: dict[str, str] = {
 }
 
 
+# Some clients send a list as a JSON string, which FastMCP decodes later.
+_NO_FILE = (None, "", [], "[]", "null")
+
+
 def tool_call_uses_files(tool: str, arguments: Mapping[str, object]) -> bool:
     return tool in TOOL_OUTPUT_FILE_ARG or any(
-        arguments.get(arg) for arg in TOOL_INPUT_FILE_ARGS.get(tool, ()))
+        arguments.get(arg) not in _NO_FILE
+        for arg in TOOL_INPUT_FILE_ARGS.get(tool, ()))

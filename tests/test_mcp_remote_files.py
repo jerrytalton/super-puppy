@@ -140,23 +140,28 @@ def test_this_mac_can_still_use_files(server, desktop_file):
     assert REFUSAL not in result["content"][0]["text"]
 
 
-# Arguments that look like files but aren't.
-NOT_FILES = {("local_video", "audio_genre")}
+NOT_FILES = {
+    "audio_genre", "code", "expand_prompt", "focus", "height", "intent", "job_id",
+    "language", "max_models", "max_tokens", "model", "models", "num_frames", "prompt",
+    "query", "questions", "ref_text", "seed", "source_language", "state", "steps",
+    "strength", "system_prompt", "target_language", "task_type", "text", "texts",
+    "top_k", "voice", "width",
+}
 
 
-def test_every_file_argument_of_every_tool_is_listed():
-    """A new tool that takes a path but isn't in the tables would go back to
-    reading and writing the wrong Mac's files."""
+def test_every_argument_of_every_tool_is_classified():
+    """A new file argument that isn't in the tables would go back to reading
+    and writing the wrong Mac's files, so a new argument has to be sorted into
+    the tables or NOT_FILES before this passes."""
     tree = ast.parse((REPO / "mcp/local-models-server.py").read_text())
+    tools = [node for node in tree.body
+             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+             and any(ast.unparse(d).startswith("mcp.tool") for d in node.decorator_list)]
+    assert len(tools) >= 18
     inputs, outputs = {}, {}
-    for node in tree.body:
-        if not (isinstance(node, ast.AsyncFunctionDef)
-                and any(ast.unparse(d).startswith("mcp.tool") for d in node.decorator_list)):
-            continue
-        for arg in node.args.args:
-            if not any(word in arg.arg for word in ("path", "file", "audio", "image", "video")):
-                continue
-            if (node.name, arg.arg) in NOT_FILES:
+    for node in tools:
+        for arg in node.args.args + node.args.kwonlyargs:
+            if arg.arg in NOT_FILES:
                 continue
             if arg.arg.startswith("output"):
                 outputs[node.name] = arg.arg
@@ -169,6 +174,10 @@ def test_every_file_argument_of_every_tool_is_listed():
 @pytest.mark.parametrize("tool, arguments, uses_files", [
     ("local_generate", {"prompt": "hi"}, False),
     ("local_generate", {"prompt": "hi", "context_files": []}, False),
+    # Some clients send a list as a JSON string, which FastMCP decodes later.
+    ("local_generate", {"prompt": "hi", "context_files": "[]"}, False),
+    ("local_generate", {"prompt": "hi", "context_files": "null"}, False),
+    ("local_generate", {"prompt": "hi", "context_files": '["/tmp/a.py"]'}, True),
     ("local_generate", {"prompt": "hi", "context_files": ["/tmp/a.py"]}, True),
     ("local_video", {"prompt": "hi"}, True),
     ("local_collect", {"job_id": "abc"}, False),
