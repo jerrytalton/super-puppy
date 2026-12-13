@@ -42,7 +42,7 @@ as `OPENAI_API_KEY` for your whole shell: any program that ignores the address w
 
 | Ask for | You get |
 |---|---|
-| A job: `code`, `general`, `reasoning`, `long_context`, `translation`, `vision`, `embedding`, `unfiltered` | The model your active profile picks for it. Your app keeps working when you change picks |
+| A job: `code`, `general`, `reasoning`, `long_context`, `translation`, `vision`, `embedding`, `unfiltered`, and for [images and audio](#images-and-audio) `image_gen`, `image_edit`, `tts`, `transcription` | The model your active profile picks for it. Your app keeps working when you change picks |
 | An exact name, such as `qwen3.8:27b-mlx` | That model, or an error. Never a different one |
 
 `GET /v1/models` lists the jobs, the model each means now (`root`), and the Mac each model is on (`owned_by`). Every
@@ -75,8 +75,36 @@ above 1 aren't supported on any model. Also:
 - **Prompts and embedding texts that are too long** get a `400` with the code `context_length_exceeded`.
 - **In LangChain,** set `check_embedding_ctx_length=False` on `OpenAIEmbeddings`, which otherwise sends token numbers.
 
-The routes are `/v1/chat/completions`, `/v1/embeddings` and `/v1/models`. There is no `/v1/responses`, so tell newer
-OpenAI tools to use chat completions. Images and audio aren't available here yet.
+There is no `/v1/responses`, so tell newer OpenAI tools to use chat completions.
+
+## Images and audio
+
+```python
+from base64 import b64decode
+
+picture = client.images.generate(model="image_gen", prompt="a red sailing boat")
+open("boat.png", "wb").write(b64decode(picture.data[0].b64_json))
+
+edited = client.images.edit(model="image_edit", image=open("boat.png", "rb"), prompt="make the boat green")
+
+speech = client.audio.speech.create(model="tts", voice="nova", input="The harbour opens at seven.")
+speech.write_to_file("harbour.mp3")
+
+words = client.audio.transcriptions.create(
+    model="transcription", file=open("harbour.mp3", "rb"), language="en")
+print(words.text)
+```
+
+| Route | Good to know |
+|---|---|
+| `/v1/images/generations` | One 1024x1024 PNG per request, as `b64_json` (there are no URLs). Expect a minute or so, plus the wait: each Mac makes one image at a time |
+| `/v1/images/edits` | One image in, the same shape out, at up to one megapixel. No masks: say what to change |
+| `/v1/audio/speech` | `mp3` (the default), `wav`, `flac` or `opus`. All but `wav` need `ffmpeg`, which the installer adds. Voices: `casual_female` and `casual_male` work with every profile's model, and OpenAI's names (`alloy`, `nova`, …) are matched to one of them |
+| `/v1/audio/transcriptions` | `json` or `text`. **Say the `language`** when you know it: the best model must be told, and knows ar, de, el, en, es, fr, it, ja, ko, nl, pl, pt, vi and zh. Otherwise Whisper does it, on the MLX server |
+
+Prompts for images are rewritten into the detailed caption the models expect, as in Claude's tools. If yours is already
+one, send `expand_prompt: false` (`extra_body` in the Python client). Options that can't be honored, such as `n=2`,
+`quality`, `speed` or `srt` subtitles, get an error that names them.
 
 ## When the desktop is away
 
@@ -88,13 +116,16 @@ OpenAI tools to use chat completions. Images and audio aren't available here yet
 | `embedding` | Runs only if this Mac has the model the desktop was using. Otherwise `503` |
 
 The reply's headers say which Mac answered (`x-sp-served-by`) and, when it ran here unexpectedly, why
-(`x-sp-fallback-reason`). A stream whose first words took over 15 seconds doesn't have them. If the desktop drops out
-mid-reply, your app gets an error, not half an answer.
+(`x-sp-fallback-reason`). A stream whose first words took over 15 seconds doesn't have them. For images and audio,
+`x-sp-model` names the model.
+
+If the desktop drops out mid-reply, your app gets an error, not half an answer. The same goes for images and audio once
+the desktop has started on them: they aren't made twice unless your app asks again.
 
 ## Seeing what you use
 
-Each request is in the Activity page as `api-chat` or `api-embeddings`. Its input and output tokens are in
-`~/.config/local-models/activity.db`, on the Mac that ran it. A streamed reply that ends early, at a `stop` or because
+Each request is in the Activity page as `api-chat`, `api-embeddings`, `image`, `image_edit`, `tts` or `transcribe`. A
+chat's or embedding's tokens are in `~/.config/local-models/activity.db`, on the Mac that ran it. A streamed reply that ends early, at a `stop` or because
 your app left, has no token counts, and no usage chunk. To name your app there, send the header
 `X-SP-App: my-app`:
 

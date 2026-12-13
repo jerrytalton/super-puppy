@@ -60,12 +60,12 @@ _MCP_IMPORT_STUBS = {
     name: (_starlette_mock if name.startswith("starlette") else MagicMock())
     for name in (
         "httpx", "mcp", "mcp.server", "mcp.server.fastmcp",
-        "mcp.server.fastmcp.exceptions",
+        "mcp.server.fastmcp.exceptions", "mcp.types",
         "mcp.server.transport_security",
         "starlette", "starlette.middleware", "starlette.middleware.base",
         "starlette.responses",
         # Runs with its real dependencies in test_local_api.py.
-        "lib.local_api",
+        "lib.local_api", "lib.mac_to_mac", "lib.tool_forwarding",
         "torch", "sentence_transformers",
         "anyio",
     )

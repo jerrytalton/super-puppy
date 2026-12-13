@@ -64,7 +64,7 @@ The laptop's Super Puppy app automatically detects the desktop via Tailscale and
 
 The laptop needs the desktop's access token. The installer reads it from 1Password when you choose the client role; otherwise see [Remote is greyed out as "token rejected"](troubleshooting.md#remote-is-greyed-out-as-token-rejected).
 
-In Remote, Claude's tools can't use files on the laptop yet; choose **Local** for those ([details](troubleshooting.md#this-tool-ran-on-another-mac-which-cant-open-your-files)).
+Claude's tools read the laptop's files and save results there in both modes. In Remote the files are sent to the desktop for the length of the call, then deleted.
 
 To force local mode: click **Local** in the menu. The desktop stays available — click **Remote** to switch back anytime.
 

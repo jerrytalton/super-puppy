@@ -28,22 +28,35 @@ import uuid
 from collections import OrderedDict, defaultdict
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager, contextmanager
+from contextvars import ContextVar
 from pathlib import Path
 from typing import Any
 
 import httpx
 from mcp.server.fastmcp import FastMCP
 from mcp.server.fastmcp.exceptions import ToolError
+from mcp.types import CallToolResult, TextContent
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from lib import activity
-from lib.api_requests import ApiError
+from lib.api_media import MEDIA
+from lib.api_requests import ApiError, Target
 from lib.chat_replies import ds4_answer, mlx_answer, ollama_answer
-from lib.local_api import LocalApi, error_response
+from lib.local_api import LocalApi, error_response, read_route
+from lib.mac_to_mac import LostWhileWorking, NotServed, ReplyLost
 from lib.image_prompts import needs_prompt_upsampling, upsampled_prompt, upsampler_request
 from lib.media_jobs import open_media_job_lock
 from lib.stt import transcribe_in_process
-from lib.tool_files import tool_call_uses_files
+from lib.private_folders import remove_abandoned_folders
+from lib.tool_files import (
+    AUDIO_EXTS,
+    TOOL_INPUT_FILES,
+    TOOL_OUTPUT_FILE,
+    NewVersion,
+    default_output_path,
+    tool_call_uses_files,
+)
+from lib.tool_forwarding import ForwardedCalls, call_on_desktop, input_paths
 from lib.tts import synthesize_speech
 from lib.hf_scanner import (
     check_wan_snapshot_ready,
@@ -142,21 +155,92 @@ _SERVER_INSTRUCTIONS = (
 
 _REMOTE_FILES_REFUSED = (
     "This tool ran on another Mac, which can't open your files or save results "
-    "to your disk. To use files, choose Local in the Super Puppy menu on your "
-    "Mac, restart Claude Code, and try again. Tools without files work as they are."
+    "to your disk. Update Super Puppy on your Mac, then restart Claude Code."
 )
+
+_THIS_MAC = (re.sub(r"[^A-Za-z0-9._-]", "-", socket.gethostname().split(".")[0])[:64] or "this-mac")
+
+# The Mac a forwarded call came from. It has no MCP request to read that from.
+_forwarded_from: ContextVar[str] = ContextVar("forwarded_from", default="")
+
+# The Mac and app behind a tool that the local API is running.
+_api_caller: ContextVar[tuple[str, str] | None] = ContextVar("api_caller", default=None)
 
 
 class _LocalModelsMCP(FastMCP):
     async def call_tool(self, name: str, arguments: dict[str, Any]):
-        """Every tool call passes through here. File paths in a call from
-        another Mac mean that Mac's files, but would be resolved on this one:
-        at best "not found", at worst a different file at the same path."""
-        if _is_from_another_mac() and tool_call_uses_files(name, arguments):
-            logging.warning("refused %s from %s: it uses files on another Mac",
-                            name, _current_client() or "unknown-client")
-            raise ToolError(_REMOTE_FILES_REFUSED)
-        return await super().call_tool(name, arguments)
+        """Every tool call passes through here. In Remote it runs on the
+        desktop, with the caller's files; otherwise, or when the desktop can't
+        take it, on this Mac."""
+        if _is_from_another_mac():
+            # A Mac whose Super Puppy can't forward yet. Its paths would be
+            # resolved here: at best "not found", at worst a different file.
+            if tool_call_uses_files(name, arguments):
+                logging.warning("refused %s from %s: it uses files on another Mac",
+                                name, _current_client() or "unknown-client")
+                raise ToolError(_REMOTE_FILES_REFUSED)
+            return await super().call_tool(name, arguments)
+        route = read_route(MCP_ROUTE_FILE)
+        why_here = route.why_not_desktop
+        if name == "local_collect":
+            # The job is wherever it was started, which the mode may not say.
+            if arguments.get("job_id") in _jobs or not route.desktop_url:
+                return await super().call_tool(name, arguments)
+        elif route.state != "remote":
+            return await self._call_here(name, arguments, why_here)
+        try:
+            return await self._call_on_desktop(route, name, arguments)
+        except NotServed as error:
+            why_here = f"{route.desktop_name} couldn't take it ({error})"
+            if name == "local_collect":
+                raise ToolError(f"{why_here}. The job may still be there, so try again.") from error
+            return await self._call_here(name, arguments, why_here)
+
+    async def _call_here(self, name: str, arguments: dict[str, Any], why_here: str):
+        if not why_here:
+            return await super().call_tool(name, arguments)
+        logging.warning("ran %s here: %s", name, why_here)
+        note = f"[Ran on this Mac: {why_here}]\n\n"
+        try:
+            content, structured = await super().call_tool(name, arguments)
+        except ToolError as error:
+            raise ToolError(f"{note}{error}") from error
+        return ([TextContent(type="text", text=note + content[0].text), *content[1:]],
+                {"result": note + structured["result"]})
+
+    async def _call_on_desktop(self, route, name: str, arguments: dict[str, Any]) -> CallToolResult:
+        tool = self._tool_manager.get_tool(name)
+        if tool is None:
+            raise ToolError(f"Unknown tool: {name}")
+        # As the tool itself would read them: lists can arrive as JSON text.
+        parsed = tool.fn_metadata.pre_parse_json(arguments)
+        try:
+            tool.fn_metadata.arg_model.model_validate(parsed)
+        except ValueError as error:
+            raise ToolError(f"Error executing tool {name}: {error}") from error
+        _prepare_files(name, parsed)
+        headers = {"authorization": f"Bearer {MCP_AUTH_TOKEN}",
+                   "x-sp-client": _current_client() or _THIS_MAC}
+        with _forwarded_request(f"{name.removeprefix('local_')}:{route.desktop_name}", source="mcp"):
+            try:
+                return CallToolResult.model_validate(
+                    await call_on_desktop(route.desktop_url, headers, name, parsed))
+            except (LostWhileWorking, ReplyLost) as error:
+                raise ToolError(
+                    f"The connection to {route.desktop_name} broke off while it was working "
+                    f"({error}). It may have finished there, so this wasn't run again.") from error
+            except (ApiError, OSError) as error:
+                raise ToolError(str(error)) from error
+
+    async def run_forwarded(self, name: str, arguments: dict[str, Any], machine: str) -> str:
+        """Run another Mac's call. Its files are already here."""
+        _forwarded_from.set(machine or "unknown-client")
+        try:
+            content, structured = await super().call_tool(name, arguments)
+            result = CallToolResult(content=list(content), structuredContent=structured)
+        except ToolError as error:
+            result = CallToolResult(content=[TextContent(type="text", text=str(error))], isError=True)
+        return result.model_dump_json(exclude_none=True)
 
 
 mcp = _LocalModelsMCP("local-models", host=MCP_HOST, port=MCP_PORT,
@@ -188,7 +272,6 @@ _ALLOWED_ROOTS: tuple[Path, ...] = _load_allowed_roots()
 
 
 _IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".tiff", ".tif"}
-_AUDIO_EXTS = {".wav", ".mp3", ".m4a", ".flac", ".ogg", ".webm", ".mp4"}
 _VIDEO_EXTS = {".mp4", ".mov", ".webm", ".mkv", ".avi", ".m4v"}
 
 # Tools that ingest the contents of arbitrary files (translate, summarize,
@@ -264,6 +347,52 @@ def _validate_paths(paths: list[str], must_exist: bool = True,
     return None
 
 
+def _prepare_output(path: str) -> str | None:
+    """Make the folder for a tool's result. Returns why it can't be saved
+    there, which is worth knowing before minutes of work."""
+    error = _validate_path(path, must_exist=False)
+    if error:
+        return error
+    target = Path(path).resolve()
+    if target.is_dir():
+        return f"Can't save to {path}: it is a folder"
+    if target.exists() and not os.access(target, os.W_OK):
+        return f"Can't replace {path}: it is read-only"
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+    except OSError as e:
+        return f"Can't save to {path}: {e}"
+    return None if os.access(target.parent, os.W_OK) else f"Can't save to {target.parent}"
+
+
+_INPUT_EXTS = {"text": _TEXT_EXTS, "image": _IMAGE_EXTS, "audio": AUDIO_EXTS}
+
+
+def _prepare_files(tool: str, arguments: dict[str, Any]) -> None:
+    """Refuse here what the tool would refuse: sent first, a secret file would
+    already have left this Mac. Paths become the real ones that were checked:
+    after a link, `..` means another folder than the text suggests."""
+    if tool in TOOL_INPUT_FILES:
+        argument, kind = TOOL_INPUT_FILES[tool]
+        paths = input_paths(tool, arguments)
+        error = _validate_paths(paths, allowed_exts=_INPUT_EXTS[kind])
+        if error:
+            raise ToolError(error)
+        unreadable = next((path for path in paths if not Path(path).is_file()), None)
+        if unreadable:
+            raise ToolError(f"Error: not a file: {unreadable}")
+        if paths:
+            arguments[argument] = (os.path.realpath(paths[0]) if isinstance(arguments[argument], str)
+                                   else [os.path.realpath(path) for path in arguments[argument]])
+    if tool in TOOL_OUTPUT_FILE:
+        argument, _ = TOOL_OUTPUT_FILE[tool]
+        target = arguments.get(argument) or default_output_path(tool)
+        error = _prepare_output(target)
+        if error:
+            raise ToolError(f"Error: {error}")
+        arguments[argument] = os.path.realpath(target)
+
+
 # Only the media models' names. The menu bar reads it without the token
 # (adopting a running server, its model list), and so do releases before
 # v1.0.21 checking whether the desktop is up.
@@ -298,6 +427,8 @@ def _current_client() -> str:
     Returns "" outside any request context (nothing to attribute) or when the
     header is absent/invalid; callers stamp that as "unknown-client".
     """
+    if _forwarded_from.get():
+        return _forwarded_from.get()
     try:
         request = mcp.get_context().request_context.request
     except (LookupError, ValueError):
@@ -382,6 +513,8 @@ class _gpu_request:
 
     def __init__(self, backend: str, description: str, *, source: str = "mcp",
                  machine: str = "", app: str = ""):
+        if _api_caller.get():
+            source, (machine, app) = "api", _api_caller.get()
         self.backend = backend
         self.description = description
         self.source = source
@@ -438,10 +571,10 @@ class _gpu_request:
 
 
 @contextmanager
-def _forwarded_request(description: str):
+def _forwarded_request(description: str, source: str):
     """Count a request the desktop is running for this Mac, so an update waits
     for it. The desktop logs it."""
-    entry = {"description": description, "started": time.time(), "source": "api"}
+    entry = {"description": description, "started": time.time(), "source": source}
     with _gpu_lock:
         _gpu_active["desktop"] += 1
         _gpu_active_details["desktop"].append(entry)
@@ -1021,7 +1154,8 @@ async def local_models_status() -> str:
     mlx = {k: v for k, v in _models.items() if v["backend"] == "mlx"}
     ds4 = {k: v for k, v in _models.items() if v["backend"] == "ds4"}
 
-    lines = [f"Ollama ({OLLAMA_URL}): {len(ollama)} models",
+    lines = [f"Models on {_THIS_MAC}:",
+             f"Ollama ({OLLAMA_URL}): {len(ollama)} models",
              f"MLX ({MLX_URL}): {len(mlx)} models"]
     if ds4:
         lines.append(f"ds4 ({DS4_URL}): {len(ds4)} models")
@@ -1422,13 +1556,17 @@ async def _one_media_job_at_a_time() -> AsyncIterator[None]:
 
 
 async def _until_it_exits(generator_run: asyncio.Future):
-    """Await mflux or mlx-video running on a worker thread. Cancelling the
-    call doesn't stop it there, so a cancelled call keeps the media lock
-    until the generator exits; the next job would otherwise load beside it."""
+    """Await a generator running on a worker thread. Cancelling the call
+    doesn't stop it there, so a cancelled call keeps the media lock and its
+    files until the generator exits; the next job would otherwise load beside
+    it, and what it writes late would be left behind."""
     try:
         return await asyncio.shield(generator_run)
     except asyncio.CancelledError:
-        await asyncio.wait([generator_run])
+        # MCP's cancel is repeated until the call ends, so a bare wait here
+        # would be cancelled too.
+        with anyio.CancelScope(shield=True):
+            await asyncio.wait([generator_run])
         raise
 
 
@@ -1494,9 +1632,8 @@ async def local_image(
         return _missing_mflux_error(mflux_binary("image_gen", selected))
 
     if not output_path:
-        import time as _time
-        output_path = f"/tmp/local_image_{int(_time.time())}.png"
-    err = _validate_path(output_path, must_exist=False)
+        output_path = default_output_path("local_image")
+    err = _prepare_output(output_path)
     if err:
         return f"Error: {err}"
 
@@ -1513,13 +1650,13 @@ async def local_image(
             caption_note = f"Prompt expanded by {upsampler}:\n{prompt}\n\n"
 
         if backend == "mflux":
-            with _gpu_request("mlx", f"image:{selected}"):
+            with _gpu_request("mlx", f"image:{selected}"), NewVersion(output_path) as new:
                 warning = _gpu_contention_warning("mlx")
                 loop = asyncio.get_event_loop()
                 binary, extra_args = mflux_command(selected)
                 try:
                     proc = await _until_it_exits(loop.run_in_executor(None, lambda: subprocess.run(
-                        [binary, *extra_args, "--prompt", prompt, "--output", output_path],
+                        [binary, *extra_args, "--prompt", prompt, "--output", str(new.path)],
                         capture_output=True, text=True, timeout=600,
                         env={**os.environ, "PATH": f"/opt/homebrew/bin:{os.environ.get('PATH', '')}"},
                     )))
@@ -1529,9 +1666,10 @@ async def local_image(
                     return _missing_mflux_error(binary)
                 except subprocess.TimeoutExpired:
                     return "Error: image generation timed out after 10 minutes."
+                if not new.path.exists():
+                    return f"Error: {binary} exited without drawing an image"
+                new.keep()
 
-            if not Path(output_path).exists():
-                return f"Error: output image was not created at {output_path}"
             size = Path(output_path).stat().st_size
             return f"{warning}[{selected} via mflux]\n\n{caption_note}Image saved to {output_path} ({size} bytes)"
 
@@ -1612,9 +1750,8 @@ async def local_image_edit(
         return f"Error: {err}"
 
     if not output_path:
-        import time as _time
-        output_path = f"/tmp/local_edit_{int(_time.time())}.png"
-    err = _validate_path(output_path, must_exist=False)
+        output_path = default_output_path("local_image_edit")
+    err = _prepare_output(output_path)
     if err:
         return f"Error: {err}"
 
@@ -1643,7 +1780,7 @@ async def _edit_image(selected: str, backend: str, source: str, prompt: str, out
                         f"request into one failed: {e}. Pass expand_prompt=False to send the request as written.")
             caption_note = f"Request expanded by {upsampler}:\n{prompt}\n\n"
 
-        with _gpu_request(backend, f"image_edit:{selected}"):
+        with _gpu_request(backend, f"image_edit:{selected}"), NewVersion(output_path) as new:
             warning = _gpu_contention_warning(backend)
 
             edit = mflux_edit_command(selected)
@@ -1651,7 +1788,7 @@ async def _edit_image(selected: str, backend: str, source: str, prompt: str, out
                 edit.binary, *edit.extra_args,
                 edit.image_flag, source,
                 "--prompt", prompt,
-                "--output", output_path,
+                "--output", str(new.path),
             ]
             if steps:
                 cmd += ["--steps", str(steps)]
@@ -1672,9 +1809,9 @@ async def _edit_image(selected: str, backend: str, source: str, prompt: str, out
                 return _missing_mflux_error(edit.binary)
             except subprocess.TimeoutExpired:
                 return "Error: image editing timed out after 10 minutes."
-
-        if not Path(output_path).exists():
-            return f"Error: output image was not created at {output_path}"
+            if not new.path.exists():
+                return f"Error: {edit.binary} exited without drawing an image"
+            new.keep()
 
         size = Path(output_path).stat().st_size
         return f"{warning}[{selected} via {backend}]\n\n{caption_note}Edited image saved to {output_path} ({size} bytes)"
@@ -1723,9 +1860,8 @@ async def local_video(
             return f"Error: {err}"
 
     if not output_path:
-        import time as _time
-        output_path = f"/tmp/local_video_{int(_time.time())}.mp4"
-    err = _validate_path(output_path, must_exist=False)
+        output_path = default_output_path("local_video")
+    err = _prepare_output(output_path)
     if err:
         return f"Error: {err}"
 
@@ -1733,7 +1869,7 @@ async def local_video(
     logging.info("generate video %s (%s, %s): %s", selected, backend, mode, prompt[:50])
 
     async with _one_media_job_at_a_time():
-        with _gpu_request("mlx", f"video:{selected}"):
+        with _gpu_request("mlx", f"video:{selected}"), NewVersion(output_path) as new:
             warning = _gpu_contention_warning("mlx")
             loop = asyncio.get_event_loop()
 
@@ -1742,7 +1878,7 @@ async def local_video(
                 cmd = [
                     sys.executable, "-m", "mlx_video.generate_av",
                     "--prompt", prompt,
-                    "--output-path", output_path,
+                    "--output-path", str(new.path),
                 ]
                 if width:
                     cmd.extend(["--width", str(width)])
@@ -1756,7 +1892,7 @@ async def local_video(
                 cmd = [
                     sys.executable, "-m", "mlx_video.generate",
                     "--prompt", prompt,
-                    "--output-path", output_path,
+                    "--output-path", str(new.path),
                 ]
                 if image_path:
                     cmd.extend(["--image", image_path])
@@ -1783,7 +1919,7 @@ async def local_video(
                     sys.executable, "-m", "mlx_video.generate_wan",
                     "--model-dir", str(snapshot),
                     "--prompt", prompt,
-                    "--output-path", output_path,
+                    "--output-path", str(new.path),
                 ]
                 if image_path:
                     cmd.extend(["--image", image_path])
@@ -1804,9 +1940,9 @@ async def local_video(
                     return f"Error: video generation failed:\n{proc.stderr[-500:]}"
             except subprocess.TimeoutExpired:
                 return f"Error: video generation timed out after {timeout // 60} minutes."
-
-    if not Path(output_path).exists():
-        return f"Error: output video was not created at {output_path}"
+            if not new.path.exists():
+                return "Error: the generator exited without writing a video"
+            new.keep()
 
     size = Path(output_path).stat().st_size
     mb = size / (1024 * 1024)
@@ -1837,7 +1973,7 @@ async def local_transcribe(
     except ValueError:
         return "Error: no transcription model available."
 
-    err = _validate_path(audio_path, allowed_exts=_AUDIO_EXTS)
+    err = _validate_path(audio_path, allowed_exts=AUDIO_EXTS)
     if err:
         return f"Error: {err}"
 
@@ -1934,13 +2070,12 @@ async def local_speak(
     except ValueError:
         return "Error: no TTS model available: download the profile's TTS pick first."
     if not output_path:
-        import time as _time
-        output_path = f"/tmp/local_tts_{int(_time.time())}.wav"
-    err = _validate_path(output_path, must_exist=False)
+        output_path = default_output_path("local_speak")
+    err = _prepare_output(output_path)
     if err:
         return f"Error: {err}"
     if ref_audio:
-        err = _validate_path(ref_audio, allowed_exts=_AUDIO_EXTS)
+        err = _validate_path(ref_audio, allowed_exts=AUDIO_EXTS)
         if err:
             return f"Error: {err}"
         try:
@@ -1955,15 +2090,16 @@ async def local_speak(
 
     logging.info("TTS %s: %s", model.split("/")[-1], text[:60])
 
-    with _gpu_request(backend, f"tts:{model.split('/')[-1]}"):
+    with _gpu_request(backend, f"tts:{model.split('/')[-1]}"), NewVersion(output_path) as new:
         warning = _gpu_contention_warning(backend)
         loop = asyncio.get_event_loop()
         try:
-            await loop.run_in_executor(None, lambda: synthesize_speech(
+            await _until_it_exits(loop.run_in_executor(None, lambda: synthesize_speech(
                 text=text, model=model, voice=voice, language=language,
-                output_path=output_path, ref_audio=ref_audio, ref_text=ref_text))
+                output_path=str(new.path), ref_audio=ref_audio, ref_text=ref_text)))
         except Exception as e:
             return f"Error generating speech: {e}"
+        new.keep()
 
     size = Path(output_path).stat().st_size
     return f"{warning}[{model.split('/')[-1]} via {backend}]\n\nAudio saved to {output_path} ({size} bytes)"
@@ -2597,16 +2733,70 @@ def _active_profile_picks() -> dict[str, str]:
     return (data.get("profiles", {}).get(data.get("active")) or {}).get("tasks", {})
 
 
+class _ApiMediaTools:
+    """The image and audio tools, for the local API."""
+
+    def _jobs(self, name: object) -> set[str]:
+        info = _models.get(name) if isinstance(name, str) else None
+        if not info:
+            return set()
+        if info["backend"] == "mlx":
+            # The MLX server answers only to the names in its settings, which
+            # carry no task. One found in the Hugging Face cache does.
+            return {"transcription"} if "whisper" in name.lower() and not info.get("task") else set()
+        # Most image models are listed under one task and do both.
+        images = {"image_gen", "image_edit"}
+        return images if info.get("task") in images else {info.get("task")} & MEDIA.keys()
+
+    def names(self) -> list[str]:
+        return sorted(name for name in _models if self._jobs(name))
+
+    def find(self, job: str, requested: object, language: object) -> Target:
+        if requested != job:
+            if job not in self._jobs(requested):
+                raise ApiError(404, f"There is no model named '{requested}' for {MEDIA[job].path}. Use a name "
+                                    f"from /v1/models, or the job '{job}'.", "model_not_found")
+            name = str(requested)
+            if job == "transcription" and not transcription_model_handles(name, language):
+                raise ApiError(400, f"{name} needs the speech's language, as one of: "
+                                    f"{', '.join(sorted(COHERE_TRANSCRIBE_LANGUAGES))}. The job "
+                                    "'transcription' takes any language, or none.")
+            return Target(name, _models[name]["backend"], job)
+        try:
+            name, backend = pick_model(job, language=language)
+        except ValueError as error:
+            raise ApiError(503, str(error), "model_unavailable") from error
+        if job not in self._jobs(name):
+            # Without a pick for the job, pick_model settles for a chat model.
+            raise ApiError(503, f"The active profile has no model for the job '{job}'.", "model_unavailable")
+        return Target(name, backend, job)
+
+    async def run(self, tool: str, arguments: dict[str, Any], machine: str, app: str) -> str:
+        _api_caller.set((machine, app))
+        if tool == "local_speak" and tts_needs_reference_voice(arguments["model"]):
+            try:
+                tts_reference_voice(arguments["voice"])
+            except ValueError as error:
+                raise ApiError(400, str(error)) from error
+        text = await {"local_image": local_image, "local_image_edit": local_image_edit,
+                      "local_speak": local_speak, "local_transcribe": local_transcribe}[tool](**arguments)
+        if text.startswith("Error"):
+            unreachable = "cannot connect to" in text
+            raise ApiError(503 if unreachable else 502, text.removeprefix("Error: "),
+                           "backend_unreachable" if unreachable else "backend_error")
+        return text
+
+
 def _local_api() -> LocalApi:
     return LocalApi(
         models=lambda: _models, picks=_active_profile_picks,
         track=lambda backend, description, machine, app: _gpu_request(
             backend, description, source="api", machine=machine, app=app),
-        track_forwarded=_forwarded_request,
+        track_forwarded=lambda description: _forwarded_request(description, source="api"),
         backends={"ollama": OLLAMA_URL, "mlx": MLX_URL, "ds4": DS4_URL},
         token=MCP_AUTH_TOKEN, route_file=MCP_ROUTE_FILE,
-        machine=_validated_client(socket.gethostname().split(".")[0]) or "this-mac",
-        valid_name=_validated_client)
+        machine=_THIS_MAC,
+        valid_name=_validated_client, media=_ApiMediaTools())
 
 
 def main():
@@ -2620,6 +2810,10 @@ def main():
         app.routes.append(Route("/activity", _activity_status))
         app.routes.append(Route("/api/mcp-models", _mcp_models))
         app.routes.extend(_local_api().routes())
+        remove_abandoned_folders()
+        app.routes.append(Route("/forward", ForwardedCalls(
+            mcp.run_forwarded, lambda request: _validated_client(request.headers.get("x-sp-client", ""))).handle,
+            methods=["POST"]))
         config = _build_uvicorn_config(
             app, mcp.settings.host, mcp.settings.port,
             mcp.settings.log_level.lower())

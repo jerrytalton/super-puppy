@@ -1,10 +1,11 @@
-"""A tool call from another Mac must never touch this Mac's files.
+"""A tool call straight from another Mac must never touch this Mac's files.
 
-In Remote, a laptop's Claude calls the desktop's MCP server directly, and the
-tools resolve file paths on the desktop: they failed, saved results on the
-wrong Mac, or read a same-named file without saying so. These tests run the
-real server and speak to it over HTTP, because what matters is which requests
-it recognizes as coming through `tailscale serve`.
+A laptop on an older Super Puppy calls the desktop's MCP server directly, and
+the tools would resolve its file paths on the desktop: they failed, saved
+results on the wrong Mac, or read a same-named file without saying so. (A
+current one sends its files: test_remote_files.py.) These tests run the real
+server and speak to it over HTTP, because what matters is which requests it
+recognizes as coming through `tailscale serve`.
 """
 
 import ast
@@ -26,8 +27,8 @@ REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO))
 
 from lib.tool_files import (  # noqa: E402
-    TOOL_INPUT_FILE_ARGS,
-    TOOL_OUTPUT_FILE_ARG,
+    TOOL_INPUT_FILES,
+    TOOL_OUTPUT_FILE,
     tool_call_uses_files,
 )
 
@@ -167,8 +168,8 @@ def test_every_argument_of_every_tool_is_classified():
                 outputs[node.name] = arg.arg
             else:
                 inputs.setdefault(node.name, []).append(arg.arg)
-    assert inputs == {tool: list(args) for tool, args in TOOL_INPUT_FILE_ARGS.items()}
-    assert outputs == TOOL_OUTPUT_FILE_ARG
+    assert inputs == {tool: [argument] for tool, (argument, _) in TOOL_INPUT_FILES.items()}
+    assert outputs == {tool: argument for tool, (argument, _) in TOOL_OUTPUT_FILE.items()}
 
 
 @pytest.mark.parametrize("tool, arguments, uses_files", [

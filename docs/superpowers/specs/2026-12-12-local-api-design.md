@@ -1,8 +1,7 @@
 # One local API for software — design
 
 **Status:** built on branch `feat/local-api` · **Date:** 2026-12-12, against v1.14.1 plus pull request #60 ·
-**Shares a foundation with:** Files in Remote (`2026-12-11-remote-files-design.md`, on branch
-`docs/remote-files-design`) · **User guide:** [Local API](../../local-api.md)
+**Shares a foundation with:** [Files in Remote](2026-12-11-remote-files-design.md) · **User guide:** [Local API](../../local-api.md)
 
 ## Goal
 
@@ -35,9 +34,15 @@ The address is the same on every Mac and in every mode. The docs show it set per
 |---|---|
 | `POST /v1/chat/completions` | Streaming, tool calls, structured output, images in messages |
 | `POST /v1/embeddings` | |
+| `POST /v1/images/generations`, `/v1/images/edits` | One PNG per request, as `b64_json` |
+| `POST /v1/audio/speech`, `/v1/audio/transcriptions` | `mp3` by default; `json` or `text` |
 | `GET /v1/models` | Each job with the model it means now, then every model this API serves and the Mac it's on |
 
-Images and audio follow with the Files work. `/v1/responses`, which newer OpenAI libraries may use by default, is not
+Images and audio run the MCP tools' own code on files in a private folder, so both give the same results. They take
+the jobs `image_gen`, `image_edit`, `tts` and `transcription`. Options that can't be honored are refused, as in chat.
+In Remote the request goes to the desktop unchanged, form and all, like any other.
+
+`/v1/responses`, which newer OpenAI libraries may use by default, is not
 served at first; the docs say so, and the `404` names the chat route.
 
 ### Naming a model
@@ -72,9 +77,8 @@ exempt from it and send no CORS headers, so a web page can't use them.
 
 This step takes these parts of the Files design, and no others:
 
-- **The server always runs,** in Remote too. Starting it and pointing Claude at it become separate. After each poll the
-  menu bar points Claude at the desktop in Remote and at this Mac otherwise, so Claude also moves back when the desktop
-  returns; before, it stayed on this Mac until the next toggle.
+- **The server always runs,** in Remote too. Starting it and pointing Claude at it become separate. Files in Remote then
+  gives Claude this Mac's address in every mode.
 - **The route file** (section 1), where `remote` means the desktop is reachable and serves this API. One from before
   this step answers `GET /v1/models` with `404`, so the laptop uses its own models. A desktop that is slow or
   restarting stays `remote`: each request finds out for itself. Step 3 adds its own entry for tools. The file also
@@ -147,7 +151,8 @@ Requests wait their turn at the backend, as now. ds4 handles one at a time. Olla
 ### 5. Failures
 
 Chat and embeddings have no side effects, so anything that fails before the desktop's real status arrives can safely
-run here instead.
+run here instead. An image can take minutes, so once the desktop has begun images or audio, losing it is an error
+(`502`, `connection_lost`), as for Claude's tools.
 
 | What happens | Result |
 |---|---|
@@ -176,12 +181,8 @@ missing column would otherwise stop all logging without a sign.
 ## Order of work
 
 1. **Safety fixes.** Done, pull request #60.
-2. **This API.** With the always-running local server and the route file. Claude's own address and tools don't change,
-   but Codex and other Claude accounts, which already use the local address, get tools in Remote. Those run on the
-   laptop, files included, with two differences from Local: the menu says Remote, and tools that need MLX or laya
-   (`local_decide`, transcription without a language) fail, because those don't run there.
-3. **Files in Remote.** Claude's tools forward to the desktop with their files, and the API gains images and audio.
-   Until then, file tools stay refused for the Claude account that uses the desktop's address.
+2. **This API.** With the always-running local server and the route file.
+3. **Files in Remote.** Every client's tools forward to the desktop with their files, and the API gains images and audio.
 
 ## Known limits
 

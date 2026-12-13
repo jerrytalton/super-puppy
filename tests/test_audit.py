@@ -123,6 +123,21 @@ def test_fix_mcp_then_passes(tmp_path):
     assert results["claude-mcp"]["status"] == "pass"
 
 
+@pytest.mark.parametrize("url, status", [
+    ("https://big-mac.example.ts.net:8100/mcp", "fail"), ("http://localhost:8100/mcp", "pass")])
+def test_claude_must_use_this_macs_own_server(tmp_path, url, status):
+    """Another Mac's server can't open this one's files."""
+    home = _fake_home(tmp_path)
+    audit.fix("claude-mcp", home=home, token="secret")
+    settings = home / ".claude.json"
+    data = json.loads(settings.read_text())
+    data["mcpServers"]["local-models"]["url"] = url
+    settings.write_text(json.dumps(data))
+    assert {c["id"]: c for c in audit.run_all(home=home)}["claude-mcp"]["status"] == status
+    audit.fix("claude-mcp", home=home, token="secret")
+    assert {c["id"]: c for c in audit.run_all(home=home)}["claude-mcp"]["status"] == "pass"
+
+
 def test_fix_mcp_references_token_by_env_var_never_inlines(tmp_path):
     # The token is referenced via ${SP_MCP_TOKEN}, never written literally —
     # so ~/.claude.json holds no secret and is safe to sync/commit.

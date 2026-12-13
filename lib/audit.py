@@ -16,6 +16,7 @@ import socket
 import tomllib
 from pathlib import Path
 from typing import Optional
+from urllib.parse import urlsplit
 
 GUIDANCE_MARKERS = ("<!-- >>> super-puppy >>> -->", "<!-- <<< super-puppy <<< -->")
 
@@ -323,6 +324,9 @@ def _check_claude_mcp(account: ClaudeAccount, home: Path) -> Check:
         return Check(cid, "claude", "fail", f"{path} is not valid JSON: {e}", True)
     entry = data.get("mcpServers", {}).get("local-models")
     if isinstance(entry, dict) and entry.get("url") and entry.get("headers", {}).get("X-SP-Client"):
+        if urlsplit(entry["url"]).hostname not in ("127.0.0.1", "localhost"):
+            return Check(cid, "claude", "fail", f"{path} uses another Mac's server ({entry['url']}), which can't "
+                                                f"open this Mac's files. It should be {SP_MCP_URL}", True)
         return Check(cid, "claude", "pass", f"registered in {path} with X-SP-Client attribution", True)
     return Check(cid, "claude", "fail", f"mcpServers.local-models missing url/X-SP-Client header in {path}", True)
 
