@@ -2623,8 +2623,14 @@ class LocalModelsApp(rumps.App):
 
         orphan_pid = None
         try:
+            # Without -sTCP:LISTEN, lsof also lists clients connected to port
+            # 8100, here or on the desktop, and a Claude session would be
+            # adopted as the server or killed as a broken one. 127.0.0.1 is
+            # where our server listens; Tailscale can hold the same port on
+            # this Mac's tailnet address.
             out = subprocess.check_output(
-                ["lsof", "-ti", "tcp:8100"], text=True, stderr=subprocess.DEVNULL)
+                ["lsof", "-nP", "-t", "-iTCP@127.0.0.1:8100", "-sTCP:LISTEN"],
+                text=True, stderr=subprocess.DEVNULL)
             for pid_str in out.strip().split():
                 pid = int(pid_str)
                 if pid != os.getpid():

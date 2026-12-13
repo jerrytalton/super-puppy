@@ -344,6 +344,18 @@ step 1 that's harmless (the binary-presence gate means it no-ops), but if
 you ever restore `ds4-server` without also removing the MLX entry
 yourself, the next update will strip it again.
 
+## "This tool ran on another Mac, which can't open your files"
+
+In Remote, Claude's tools run on the desktop, which can't see the laptop's
+disk. Tools that read or save a file (vision, transcription, speech, images,
+video, and any tool given a file path) are refused there. Through v1.14.1 they
+ran anyway: they failed with "File not found", saved the result on the desktop,
+or read a different file at the same path without saying so.
+
+Choose **Local** in the Super Puppy menu, then restart Claude Code. Tools
+without files keep working in Remote, and the Playground uploads its files, so
+it works in both.
+
 ## Remote is greyed out as "token rejected"
 
 The desktop is up, but this Mac's `~/.config/local-models/mcp_auth_token`
