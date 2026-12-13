@@ -346,15 +346,23 @@ yourself, the next update will strip it again.
 
 ## "This tool ran on another Mac, which can't open your files"
 
-In Remote, Claude's tools run on the desktop, which can't see the laptop's
-disk. Tools that read or save a file (vision, transcription, speech, images,
-video, and any tool given a file path) are refused there. Through v1.14.1 they
-ran anyway: they failed with "File not found", saved the result on the desktop,
-or read a different file at the same path without saying so.
+Claude is using the desktop's server directly, as releases through v1.14.1 set
+it up. Update Super Puppy on the laptop, then restart Claude Code: sessions keep
+the address they started with. To check, the `local-models` entry in
+`~/.claude.json` should say `http://127.0.0.1:8100/mcp`.
 
-Choose **Local** in the Super Puppy menu, then restart Claude Code. Tools
-without files keep working in Remote, and the Playground uploads its files, so
-it works in both.
+## A tool reply starts with "[Ran on this Mac: …]"
+
+The laptop is set to Remote, but the desktop couldn't take the call, so the
+laptop's own model answered. The text says why. "Needs a newer Super Puppy"
+clears by itself once the desktop updates, normally within a few minutes.
+
+## "The connection to … broke off while it was working"
+
+The desktop took the call and then went away: its Mac slept or restarted, or the
+laptop changed networks. The work isn't repeated by itself, because it may take
+minutes and may already be done. Nothing was saved, and a file already at the
+output path is unchanged. Ask again to run it.
 
 ## Remote is greyed out as "token rejected"
 

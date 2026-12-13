@@ -1,8 +1,7 @@
 # One local API for software — design
 
 **Status:** built on branch `feat/local-api` · **Date:** 2026-12-12, against v1.14.1 plus pull request #60 ·
-**Shares a foundation with:** Files in Remote (`2026-12-11-remote-files-design.md`, on branch
-`docs/remote-files-design`) · **User guide:** [Local API](../../local-api.md)
+**Shares a foundation with:** [Files in Remote](2026-12-11-remote-files-design.md) · **User guide:** [Local API](../../local-api.md)
 
 ## Goal
 
@@ -72,9 +71,8 @@ exempt from it and send no CORS headers, so a web page can't use them.
 
 This step takes these parts of the Files design, and no others:
 
-- **The server always runs,** in Remote too. Starting it and pointing Claude at it become separate. After each poll the
-  menu bar points Claude at the desktop in Remote and at this Mac otherwise, so Claude also moves back when the desktop
-  returns; before, it stayed on this Mac until the next toggle.
+- **The server always runs,** in Remote too. Starting it and pointing Claude at it become separate. Files in Remote then
+  gives Claude this Mac's address in every mode.
 - **The route file** (section 1), where `remote` means the desktop is reachable and serves this API. One from before
   this step answers `GET /v1/models` with `404`, so the laptop uses its own models. A desktop that is slow or
   restarting stays `remote`: each request finds out for itself. Step 3 adds its own entry for tools. The file also
@@ -176,12 +174,8 @@ missing column would otherwise stop all logging without a sign.
 ## Order of work
 
 1. **Safety fixes.** Done, pull request #60.
-2. **This API.** With the always-running local server and the route file. Claude's own address and tools don't change,
-   but Codex and other Claude accounts, which already use the local address, get tools in Remote. Those run on the
-   laptop, files included, with two differences from Local: the menu says Remote, and tools that need MLX or laya
-   (`local_decide`, transcription without a language) fail, because those don't run there.
-3. **Files in Remote.** Claude's tools forward to the desktop with their files, and the API gains images and audio.
-   Until then, file tools stay refused for the Claude account that uses the desktop's address.
+2. **This API.** With the always-running local server and the route file.
+3. **Files in Remote.** Every client's tools forward to the desktop with their files, and the API gains images and audio.
 
 ## Known limits
 

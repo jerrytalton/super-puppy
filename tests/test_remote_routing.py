@@ -1,8 +1,7 @@
 """What a laptop's menu bar does as the desktop comes and goes.
 
-Software on the laptop uses the local server's API in every mode, so that
-server always runs. Two files decide where work goes: the route file (the
-API's) and ~/.claude.json (Claude's).
+Claude and other software on the laptop use its own server in every mode, so
+that server always runs. The route file tells it where the work goes.
 """
 
 import io
@@ -30,7 +29,7 @@ sys.modules["objc"].typedSelector = lambda sig: lambda fn: fn
 import app.menubar as menubar  # noqa: E402
 
 DESKTOP = "https://big-mac.example.ts.net:8100"
-LOCAL_CLAUDE, DESKTOP_CLAUDE = "http://127.0.0.1:8100/mcp", f"{DESKTOP}/mcp"
+LOCAL_CLAUDE = "http://127.0.0.1:8100/mcp"
 
 
 class _Laptop:
@@ -39,9 +38,10 @@ class _Laptop:
     def __init__(self, folder):
         self.claude_file = folder / "claude.json"
         self.claude_file.write_text(json.dumps({"mcpServers": {"local-models": {
-            "type": "http", "url": "old", "headers": {"Authorization": "kept"}}}}))
+            "type": "http", "url": f"{DESKTOP}/mcp", "headers": {"Authorization": "kept"}}}}))
         self.route_file = folder / "mcp_route.json"
         self.up, self.takes_token, self.api = True, True, 200
+        self.local_answers = True
         self.embedding = "embedder:8b"
         self.spawned: list[MagicMock] = []
         self.app = object.__new__(menubar.LocalModelsApp)
@@ -74,6 +74,7 @@ class _Laptop:
     def poll(self):
         with patch.multiple(menubar, MCP_TOOLS_FILE=str(self.claude_file), MCP_ROUTE_FILE=self.route_file,
                             http_get_json=self.get, probe_service=lambda *_: True,
+                            mcp_is_healthy=lambda _: self.local_answers,
                             mcp_rejects_token=lambda *_a, **_k: not self.takes_token,
                             get_mcp_models=lambda *_a, **_k: [], get_ollama_models=lambda *_: [],
                             get_mlx_models=lambda *_: []), \
@@ -103,35 +104,47 @@ def laptop(tmp_path):
 def test_in_remote_the_local_server_runs_and_sends_work_to_the_desktop(laptop):
     laptop.poll()
     assert len(laptop.spawned) == 1
-    assert laptop.claude == DESKTOP_CLAUDE
+    assert laptop.claude == LOCAL_CLAUDE
     assert laptop.route == {"state": "remote", "reason": "", "desktop_name": "big-mac",
                             "desktop_url": DESKTOP, "embedding": "embedder:8b"}
 
 
-def test_when_the_desktop_goes_and_returns_both_follow(laptop):
+def test_claude_keeps_the_desktops_address_until_this_server_answers(laptop):
+    """As an earlier release left it. A server that can't start would
+    otherwise take Claude's tools away."""
+    laptop.local_answers = False
     laptop.poll()
-    laptop.up = False
+    assert laptop.claude == f"{DESKTOP}/mcp"
+    laptop.local_answers = True
     laptop.poll()
     assert laptop.claude == LOCAL_CLAUDE
+
+
+def test_when_the_desktop_goes_and_returns_only_the_route_changes(laptop):
+    laptop.poll()
+    settings = laptop.claude_file.stat().st_mtime_ns
+    laptop.up = False
+    laptop.poll()
     assert (laptop.route["state"], laptop.route["reason"]) == ("fallback", "big-mac is unreachable")
     assert laptop.route["embedding"] == "embedder:8b", "still needed while the desktop is away"
     laptop.up = True
     laptop.poll()
-    assert (laptop.claude, laptop.route["state"]) == (DESKTOP_CLAUDE, "remote")
+    assert laptop.route["state"] == "remote"
     assert len(laptop.spawned) == 1, "the server, and every session using it, must survive"
+    assert laptop.claude_file.stat().st_mtime_ns == settings, "Claude writes this file too"
 
 
 def test_choosing_local_sends_nothing_to_the_desktop(laptop):
     laptop.poll()
     laptop.app.force_local = True
     laptop.poll()
-    assert (laptop.claude, laptop.route["state"], laptop.route["reason"]) == (LOCAL_CLAUDE, "local", "")
+    assert (laptop.route["state"], laptop.route["reason"]) == ("local", "")
+    assert laptop.route["desktop_url"] == DESKTOP, "background jobs started there are collected there"
 
 
-def test_a_desktop_without_the_api_still_serves_claude(laptop):
+def test_a_desktop_too_old_to_take_the_work_is_named(laptop):
     laptop.api = 404
     laptop.poll()
-    assert laptop.claude == DESKTOP_CLAUDE
     assert (laptop.route["state"], laptop.route["reason"]) == (
         "fallback", "big-mac needs a newer Super Puppy")
 
@@ -157,7 +170,6 @@ def test_a_mac_made_the_desktop_stops_sending_work_away(laptop):
 def test_a_refused_token_is_the_reason_given(laptop):
     laptop.takes_token = False
     laptop.poll()
-    assert laptop.claude == LOCAL_CLAUDE
     assert laptop.route["reason"] == "big-mac refused this Mac's token"
 
 

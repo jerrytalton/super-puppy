@@ -83,6 +83,12 @@ class MacRoute:
     embedding: str = ""   # the desktop's embedding model
 
 
+    @property
+    def why_not_desktop(self) -> str:
+        """Why this Mac does the work when the user chose Remote, or ""."""
+        return self.reason if self.state == "fallback" else ""
+
+
 def read_route(path: Path) -> MacRoute:
     try:
         saved = json.loads(path.read_text(encoding="utf-8"))
@@ -101,7 +107,7 @@ def error_response(error: ApiError) -> JSONResponse:
     return JSONResponse(error.body(), error.status, headers={"x-should-retry": "false"})
 
 
-class _Caller:
+class Caller:
     """The app's side of a reply, kept alive while a model is slow to start."""
 
     def __init__(self, send: Callable[[dict], Awaitable[None]], stream: bool):
@@ -157,7 +163,7 @@ class _Caller:
         await self.finish()
 
 
-class _OtherMac(_Caller):
+class _OtherMac(Caller):
     """A reply to another Mac, in the form lib/mac_to_mac.py reads."""
 
     async def open(self) -> None:
@@ -181,18 +187,20 @@ async def _caller_left(receive: Callable[[], Awaitable[dict]]) -> None:
         pass
 
 
-class _Reply:
+class Reply:
     """Owns the work behind a reply, so a caller that leaves ends it. A
-    StreamingResponse over a generator misses some of those."""
+    StreamingResponse over a generator misses some of those. `clean_up` runs
+    once the work has really stopped, however it ended."""
 
-    def __init__(self, work: Callable[[_Caller], Awaitable[None]], stream: bool, to_mac: bool,
-                 headers: dict[str, str]):
+    def __init__(self, work: Callable[[Caller], Awaitable[None]], stream: bool, to_mac: bool,
+                 headers: dict[str, str], clean_up: Callable[[], None] = lambda: None):
         self._work = work
         self._stream = stream
         self._to_mac = to_mac
         self._headers = headers
+        self._clean_up = clean_up
 
-    async def _run(self, caller: _Caller) -> None:
+    async def _run(self, caller: Caller) -> None:
         try:
             await self._work(caller)
             await caller.finish()
@@ -205,7 +213,13 @@ class _Reply:
                               self._headers)
 
     async def __call__(self, scope: dict, receive: Callable, send: Callable) -> None:
-        caller = (_OtherMac if self._to_mac else _Caller)(send, self._stream)
+        try:
+            await self._serve(receive, send)
+        finally:
+            self._clean_up()
+
+    async def _serve(self, receive: Callable, send: Callable) -> None:
+        caller = (_OtherMac if self._to_mac else Caller)(send, self._stream)
         await caller.open()
         work = asyncio.create_task(self._run(caller))
         left = asyncio.create_task(_caller_left(receive))
@@ -310,7 +324,7 @@ class LocalApi:
         route = self._route_for(request)
         path = request.url.path
 
-        async def here(caller: _Caller, reason: str = "", missing_there: bool = False) -> None:
+        async def here(caller: Caller, reason: str = "", missing_there: bool = False) -> None:
             target = self._target_here(body.get("model"), route, reason)
             headers = {_SERVED_BY: self._machine}
             if reason:
@@ -318,15 +332,15 @@ class LocalApi:
                 headers[_FALLBACK_REASON] = reason
             await run_here(caller, body, target, who, headers)
 
-        async def work(caller: _Caller) -> None:
+        async def work(caller: Caller) -> None:
             if route.state != "remote":
-                await here(caller, route.reason if route.state == "fallback" else "")
+                await here(caller, route.why_not_desktop)
                 return
             reason = await self._run_on_desktop(caller, route, path, raw, body, who)
             if reason:
                 await here(caller, reason)
 
-        return _Reply(work, body.get("stream") is True and path.endswith("/completions"),
+        return Reply(work, body.get("stream") is True and path.endswith("/completions"),
                       FORWARDED_HEADER in request.headers, {_SERVED_BY: self._machine})
 
     def _target_here(self, requested: object, route: MacRoute, reason: str) -> Target:
@@ -345,7 +359,7 @@ class LocalApi:
             raise ApiError(503, f"{reason}, and {wanted} isn't available on this Mac.",
                            "model_unavailable") from error
 
-    async def _run_on_desktop(self, caller: _Caller, route: MacRoute, path: str, raw: bytes,
+    async def _run_on_desktop(self, caller: Caller, route: MacRoute, path: str, raw: bytes,
                               body: dict[str, Any], who: tuple[str, str]) -> str:
         """Returns why the request should run on this Mac instead, or ""."""
         machine, app = who
@@ -378,7 +392,7 @@ class LocalApi:
                 raise ApiError(502, f"The connection to {route.desktop_name} broke off during the "
                                     f"reply ({error}).", "connection_lost") from error
 
-    async def _desktop_refusal(self, caller: _Caller, route: MacRoute, body: dict[str, Any],
+    async def _desktop_refusal(self, caller: Caller, route: MacRoute, body: dict[str, Any],
                                reply, headers: dict[str, str]) -> str:
         error = json.loads(await reply.read())["error"]
         if error["code"] in _COULD_NOT_START:
@@ -413,7 +427,7 @@ class LocalApi:
         if most > room:
             await self._ask(client, chat.target, "/api/chat", check)
 
-    async def _chat_here(self, caller: _Caller, body: dict[str, Any], target: Target,
+    async def _chat_here(self, caller: Caller, body: dict[str, Any], target: Target,
                          who: tuple[str, str], headers: dict[str, str]) -> None:
         chat = prepare_chat(body, target)
         reply = ChatReply(chat)
@@ -433,7 +447,7 @@ class LocalApi:
                 record.input_tokens = reply.usage.get("prompt_tokens") or 0
                 record.output_tokens = reply.usage.get("completion_tokens") or 0
 
-    async def _stream_chat(self, client: httpx.AsyncClient, caller: _Caller, chat: Chat,
+    async def _stream_chat(self, client: httpx.AsyncClient, caller: Caller, chat: Chat,
                            reply: ChatReply, headers: dict[str, str]) -> None:
         async def send(chunk: dict[str, Any]) -> None:
             await caller.start(200, {"content-type": "text/event-stream", **headers}, None)
@@ -453,7 +467,7 @@ class LocalApi:
             await send(chunk)
         await caller.write(STREAM_END)
 
-    async def _embeddings_here(self, caller: _Caller, body: dict[str, Any], target: Target,
+    async def _embeddings_here(self, caller: Caller, body: dict[str, Any], target: Target,
                                who: tuple[str, str], headers: dict[str, str]) -> None:
         wanted = prepare_embeddings(body, target)
         with self._track(target.backend, f"api-embeddings:{target.name}", *who) as record:
@@ -506,7 +520,7 @@ def _unreachable(target: Target, error: httpx.HTTPError) -> ApiError:
                          f"({type(error).__name__}).", "backend_error")
 
 
-async def _send_json(caller: _Caller, reply: dict[str, Any], headers: dict[str, str]) -> None:
+async def _send_json(caller: Caller, reply: dict[str, Any], headers: dict[str, str]) -> None:
     body = json.dumps(reply).encode()
     await caller.start(200, {"content-type": "application/json", **headers}, len(body))
     await caller.write(body)

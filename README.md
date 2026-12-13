@@ -104,8 +104,8 @@ The installer asks whether this machine is the model server or a client. The ser
 | Environment | What happens |
 |-------------|-------------|
 | **Server** | All models run locally. Tailscale exposes APIs to clients. |
-| **Client (server reachable)** | Claude's tools and the [Local API](docs/local-api.md) use the server's models, via Tailscale. The Models page and Playground show the server's settings; change them on the server. Claude's tools that use files are refused here: [switch to Local](docs/troubleshooting.md#this-tool-ran-on-another-mac-which-cant-open-your-files). |
-| **Client (server unreachable)** | Falls back to local models. |
+| **Client (server reachable)** | Claude's tools and the [Local API](docs/local-api.md) use the server's models, via Tailscale. The Models page and Playground show the server's settings; change them on the server. Files travel with each request, and results are saved here. |
+| **Client (server unreachable)** | Falls back to local models, and tool replies say so. |
 
 All remote access uses Tailscale — services bind to localhost and are proxied with automatic TLS. Both the MCP server and the Playground require bearer token authentication for remote requests. Re-run `./install.sh --reconfigure` to change the role or server hostname.
 

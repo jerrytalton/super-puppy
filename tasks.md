@@ -1,8 +1,16 @@
 # Super Puppy — Tasks
 
+## Checkpoint (2026-12-12) — Files in Remote (branch `feat/remote-files`, on top of `feat/local-api`; not released)
+
+**Last Known Good State:** In Remote, every tool runs on the desktop with the laptop's files, and results are saved on the laptop. All clients on a Mac use `127.0.0.1:8100` in every mode. Tested with two real servers on one Mac: stand-in models for the failure cases, and real ones for image, edit, vision, speech, transcription, review and search.
+
+**Not tested:** between two Macs over Tailscale, and the menu bar changes in the running app.
+
+**Next Step:** After release, from a laptop in Remote: an image, a transcription, speech, and a cancel. Restart Claude Code first; open sessions keep the desktop's address.
+
 ## Checkpoint (2026-12-12) — Local API (branch `feat/local-api`; not released)
 
-**Last Known Good State:** Software on any Mac uses `http://127.0.0.1:8100/v1` in every mode: chat, streaming, tool calls, structured output, images in messages, embeddings. In Remote it runs on the desktop, else here. Tested with the real `openai` client over stand-ins, and over real Ollama and MLX models with two servers on one Mac, including cancels, over-long prompts and a desktop killed mid-reply. A fresh agent reviewed the code; its findings are fixed except two, noted below. A laptop's MCP server now runs in Remote too.
+**Last Known Good State:** Software on any Mac uses `http://127.0.0.1:8100/v1` in every mode: chat, streaming, tool calls, structured output, images in messages, embeddings. In Remote it runs on the desktop, else here. Tested with the real `openai` client over stand-ins, and over real Ollama and MLX models with two servers on one Mac, including cancels, over-long prompts and a desktop killed mid-reply. A fresh agent reviewed the code; its findings are fixed except one, noted below. A laptop's MCP server now runs in Remote too.
 
 ds4 was tested directly on the desktop: streamed tool calls and token counts work, `response_format` is ignored (so refused), and a prompt that's too long is refused.
 
@@ -10,7 +18,7 @@ ds4 was tested directly on the desktop: streamed tool calls and token counts wor
 
 **Next Step:** After release, from a laptop in Remote: `code`, `general`, `vision`, `embedding` through the API. Then step 3: files in Remote, and images and audio in the API.
 
-**Found, not fixed:** A streamed reply cut short by `stop` has no token counts (documented). Each time the desktop drops out and returns, `~/.claude.json` is rewritten twice, so a write by Claude at the same instant could be lost. The MCP tools' own Ollama chats (`chat_ollama`) don't send `truncate: false`, so a GGUF model given a prompt that's too long drops part of it and answers anyway.
+**Found, not fixed:** A streamed reply cut short by `stop` has no token counts (documented). The MCP tools' own Ollama chats (`chat_ollama`) don't send `truncate: false`, so a GGUF model given a prompt that's too long drops part of it and answers anyway.
 
 ## Checkpoint (2026-12-12) — Remote safety fixes (branch `fix/remote-file-safety`; not released)
 

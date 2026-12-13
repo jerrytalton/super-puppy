@@ -28,22 +28,26 @@ import uuid
 from collections import OrderedDict, defaultdict
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager, contextmanager
+from contextvars import ContextVar
 from pathlib import Path
 from typing import Any
 
 import httpx
 from mcp.server.fastmcp import FastMCP
 from mcp.server.fastmcp.exceptions import ToolError
+from mcp.types import CallToolResult, TextContent
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from lib import activity
 from lib.api_requests import ApiError
 from lib.chat_replies import ds4_answer, mlx_answer, ollama_answer
-from lib.local_api import LocalApi, error_response
+from lib.local_api import LocalApi, error_response, read_route
+from lib.mac_to_mac import LostWhileWorking, NotServed, ReplyLost
 from lib.image_prompts import needs_prompt_upsampling, upsampled_prompt, upsampler_request
 from lib.media_jobs import open_media_job_lock
 from lib.stt import transcribe_in_process
-from lib.tool_files import tool_call_uses_files
+from lib.tool_files import TOOL_INPUT_FILES, TOOL_OUTPUT_FILE, default_output_path, tool_call_uses_files
+from lib.tool_forwarding import ForwardedCalls, call_on_desktop, input_paths, remove_abandoned_folders
 from lib.tts import synthesize_speech
 from lib.hf_scanner import (
     check_wan_snapshot_ready,
@@ -142,21 +146,89 @@ _SERVER_INSTRUCTIONS = (
 
 _REMOTE_FILES_REFUSED = (
     "This tool ran on another Mac, which can't open your files or save results "
-    "to your disk. To use files, choose Local in the Super Puppy menu on your "
-    "Mac, restart Claude Code, and try again. Tools without files work as they are."
+    "to your disk. Update Super Puppy on your Mac, then restart Claude Code."
 )
+
+_THIS_MAC = (re.sub(r"[^A-Za-z0-9._-]", "-", socket.gethostname().split(".")[0])[:64] or "this-mac")
+
+# The Mac a forwarded call came from. It has no MCP request to read that from.
+_forwarded_from: ContextVar[str] = ContextVar("forwarded_from", default="")
 
 
 class _LocalModelsMCP(FastMCP):
     async def call_tool(self, name: str, arguments: dict[str, Any]):
-        """Every tool call passes through here. File paths in a call from
-        another Mac mean that Mac's files, but would be resolved on this one:
-        at best "not found", at worst a different file at the same path."""
-        if _is_from_another_mac() and tool_call_uses_files(name, arguments):
-            logging.warning("refused %s from %s: it uses files on another Mac",
-                            name, _current_client() or "unknown-client")
-            raise ToolError(_REMOTE_FILES_REFUSED)
-        return await super().call_tool(name, arguments)
+        """Every tool call passes through here. In Remote it runs on the
+        desktop, with the caller's files; otherwise, or when the desktop can't
+        take it, on this Mac."""
+        if _is_from_another_mac():
+            # A Mac whose Super Puppy can't forward yet. Its paths would be
+            # resolved here: at best "not found", at worst a different file.
+            if tool_call_uses_files(name, arguments):
+                logging.warning("refused %s from %s: it uses files on another Mac",
+                                name, _current_client() or "unknown-client")
+                raise ToolError(_REMOTE_FILES_REFUSED)
+            return await super().call_tool(name, arguments)
+        route = read_route(MCP_ROUTE_FILE)
+        why_here = route.why_not_desktop
+        if name == "local_collect":
+            # The job is wherever it was started, which the mode may not say.
+            if arguments.get("job_id") in _jobs or not route.desktop_url:
+                return await super().call_tool(name, arguments)
+        elif route.state != "remote":
+            return await self._call_here(name, arguments, why_here)
+        try:
+            return await self._call_on_desktop(route, name, arguments)
+        except NotServed as error:
+            why_here = f"{route.desktop_name} didn't answer ({error})"
+            if name == "local_collect":
+                raise ToolError(f"{why_here}. The job may still be there, so try again.") from error
+            return await self._call_here(name, arguments, why_here)
+
+    async def _call_here(self, name: str, arguments: dict[str, Any], why_here: str):
+        if not why_here:
+            return await super().call_tool(name, arguments)
+        logging.warning("ran %s here: %s", name, why_here)
+        note = f"[Ran on this Mac: {why_here}]\n\n"
+        try:
+            content, structured = await super().call_tool(name, arguments)
+        except ToolError as error:
+            raise ToolError(f"{note}{error}") from error
+        return ([TextContent(type="text", text=note + content[0].text), *content[1:]],
+                {"result": note + structured["result"]})
+
+    async def _call_on_desktop(self, route, name: str, arguments: dict[str, Any]) -> CallToolResult:
+        tool = self._tool_manager.get_tool(name)
+        if tool is None:
+            raise ToolError(f"Unknown tool: {name}")
+        # As the tool itself would read them: lists can arrive as JSON text.
+        parsed = tool.fn_metadata.pre_parse_json(arguments)
+        try:
+            tool.fn_metadata.arg_model.model_validate(parsed)
+        except ValueError as error:
+            raise ToolError(f"Error executing tool {name}: {error}") from error
+        _prepare_files(name, parsed)
+        headers = {"authorization": f"Bearer {MCP_AUTH_TOKEN}",
+                   "x-sp-client": _current_client() or _THIS_MAC}
+        with _forwarded_request(f"{name.removeprefix('local_')}:{route.desktop_name}", source="mcp"):
+            try:
+                return CallToolResult.model_validate(
+                    await call_on_desktop(route.desktop_url, headers, name, parsed))
+            except (LostWhileWorking, ReplyLost) as error:
+                raise ToolError(
+                    f"The connection to {route.desktop_name} broke off while it was working "
+                    f"({error}). It may have finished there, so this wasn't run again.") from error
+            except (ApiError, OSError) as error:
+                raise ToolError(str(error)) from error
+
+    async def run_forwarded(self, name: str, arguments: dict[str, Any], machine: str) -> str:
+        """Run another Mac's call. Its files are already here."""
+        _forwarded_from.set(machine or "unknown-client")
+        try:
+            content, structured = await super().call_tool(name, arguments)
+            result = CallToolResult(content=list(content), structuredContent=structured)
+        except ToolError as error:
+            result = CallToolResult(content=[TextContent(type="text", text=str(error))], isError=True)
+        return result.model_dump_json(exclude_none=True)
 
 
 mcp = _LocalModelsMCP("local-models", host=MCP_HOST, port=MCP_PORT,
@@ -264,6 +336,34 @@ def _validate_paths(paths: list[str], must_exist: bool = True,
     return None
 
 
+_INPUT_EXTS = {"text": _TEXT_EXTS, "image": _IMAGE_EXTS, "audio": _AUDIO_EXTS}
+
+
+def _prepare_files(tool: str, arguments: dict[str, Any]) -> None:
+    """Make a call's paths absolute, and refuse here what the tool would
+    refuse: sent first, a secret file would already have left this Mac."""
+    if tool in TOOL_INPUT_FILES:
+        argument, kind = TOOL_INPUT_FILES[tool]
+        paths = input_paths(tool, arguments)
+        error = _validate_paths(paths, allowed_exts=_INPUT_EXTS[kind])
+        if error:
+            raise ToolError(error)
+        unreadable = next((path for path in paths if not Path(path).is_file()), None)
+        if unreadable:
+            raise ToolError(f"Error: not a file: {unreadable}")
+        if paths:
+            arguments[argument] = (os.path.abspath(paths[0]) if isinstance(arguments[argument], str)
+                                   else [os.path.abspath(path) for path in arguments[argument]])
+    if tool in TOOL_OUTPUT_FILE:
+        argument, _ = TOOL_OUTPUT_FILE[tool]
+        target = os.path.abspath(arguments.get(argument) or default_output_path(tool))
+        error = _validate_path(target, must_exist=False)
+        # Found out now rather than after minutes of work.
+        if error or not os.access(os.path.dirname(target), os.W_OK):
+            raise ToolError(f"Error: {error or f'can not save to {target}'}")
+        arguments[argument] = target
+
+
 # Only the media models' names. The menu bar reads it without the token
 # (adopting a running server, its model list), and so do releases before
 # v1.0.21 checking whether the desktop is up.
@@ -298,6 +398,8 @@ def _current_client() -> str:
     Returns "" outside any request context (nothing to attribute) or when the
     header is absent/invalid; callers stamp that as "unknown-client".
     """
+    if _forwarded_from.get():
+        return _forwarded_from.get()
     try:
         request = mcp.get_context().request_context.request
     except (LookupError, ValueError):
@@ -438,10 +540,10 @@ class _gpu_request:
 
 
 @contextmanager
-def _forwarded_request(description: str):
+def _forwarded_request(description: str, source: str):
     """Count a request the desktop is running for this Mac, so an update waits
     for it. The desktop logs it."""
-    entry = {"description": description, "started": time.time(), "source": "api"}
+    entry = {"description": description, "started": time.time(), "source": source}
     with _gpu_lock:
         _gpu_active["desktop"] += 1
         _gpu_active_details["desktop"].append(entry)
@@ -1021,7 +1123,8 @@ async def local_models_status() -> str:
     mlx = {k: v for k, v in _models.items() if v["backend"] == "mlx"}
     ds4 = {k: v for k, v in _models.items() if v["backend"] == "ds4"}
 
-    lines = [f"Ollama ({OLLAMA_URL}): {len(ollama)} models",
+    lines = [f"Models on {_THIS_MAC}:",
+             f"Ollama ({OLLAMA_URL}): {len(ollama)} models",
              f"MLX ({MLX_URL}): {len(mlx)} models"]
     if ds4:
         lines.append(f"ds4 ({DS4_URL}): {len(ds4)} models")
@@ -1494,8 +1597,7 @@ async def local_image(
         return _missing_mflux_error(mflux_binary("image_gen", selected))
 
     if not output_path:
-        import time as _time
-        output_path = f"/tmp/local_image_{int(_time.time())}.png"
+        output_path = default_output_path("local_image")
     err = _validate_path(output_path, must_exist=False)
     if err:
         return f"Error: {err}"
@@ -1612,8 +1714,7 @@ async def local_image_edit(
         return f"Error: {err}"
 
     if not output_path:
-        import time as _time
-        output_path = f"/tmp/local_edit_{int(_time.time())}.png"
+        output_path = default_output_path("local_image_edit")
     err = _validate_path(output_path, must_exist=False)
     if err:
         return f"Error: {err}"
@@ -1723,8 +1824,7 @@ async def local_video(
             return f"Error: {err}"
 
     if not output_path:
-        import time as _time
-        output_path = f"/tmp/local_video_{int(_time.time())}.mp4"
+        output_path = default_output_path("local_video")
     err = _validate_path(output_path, must_exist=False)
     if err:
         return f"Error: {err}"
@@ -1934,8 +2034,7 @@ async def local_speak(
     except ValueError:
         return "Error: no TTS model available: download the profile's TTS pick first."
     if not output_path:
-        import time as _time
-        output_path = f"/tmp/local_tts_{int(_time.time())}.wav"
+        output_path = default_output_path("local_speak")
     err = _validate_path(output_path, must_exist=False)
     if err:
         return f"Error: {err}"
@@ -2602,10 +2701,10 @@ def _local_api() -> LocalApi:
         models=lambda: _models, picks=_active_profile_picks,
         track=lambda backend, description, machine, app: _gpu_request(
             backend, description, source="api", machine=machine, app=app),
-        track_forwarded=_forwarded_request,
+        track_forwarded=lambda description: _forwarded_request(description, source="api"),
         backends={"ollama": OLLAMA_URL, "mlx": MLX_URL, "ds4": DS4_URL},
         token=MCP_AUTH_TOKEN, route_file=MCP_ROUTE_FILE,
-        machine=_validated_client(socket.gethostname().split(".")[0]) or "this-mac",
+        machine=_THIS_MAC,
         valid_name=_validated_client)
 
 
@@ -2620,6 +2719,10 @@ def main():
         app.routes.append(Route("/activity", _activity_status))
         app.routes.append(Route("/api/mcp-models", _mcp_models))
         app.routes.extend(_local_api().routes())
+        remove_abandoned_folders()
+        app.routes.append(Route("/forward", ForwardedCalls(
+            mcp.run_forwarded, lambda request: _validated_client(request.headers.get("x-sp-client", ""))).handle,
+            methods=["POST"]))
         config = _build_uvicorn_config(
             app, mcp.settings.host, mcp.settings.port,
             mcp.settings.log_level.lower())

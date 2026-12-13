@@ -2,31 +2,38 @@
 
 from __future__ import annotations
 
+import time
 from collections.abc import Mapping
 
-TOOL_INPUT_FILE_ARGS: dict[str, tuple[str, ...]] = {
-    "local_generate": ("context_files",),
-    "local_review": ("file_paths",),
-    "local_vision": ("image_paths",),
-    "local_computer_use": ("screenshot_path",),
-    "local_image_edit": ("image_path",),
-    "local_video": ("image_path",),
-    "local_transcribe": ("audio_path",),
-    "local_speak": ("ref_audio",),
-    "local_translate": ("file_paths",),
-    "local_summarize": ("file_paths",),
-    "local_embed": ("file_paths",),
-    "local_similarity_search": ("file_paths",),
-    "local_dispatch": ("context_files",),
+# tool -> (the argument, what the files hold)
+TOOL_INPUT_FILES: dict[str, tuple[str, str]] = {
+    "local_generate": ("context_files", "text"),
+    "local_review": ("file_paths", "text"),
+    "local_vision": ("image_paths", "image"),
+    "local_computer_use": ("screenshot_path", "image"),
+    "local_image_edit": ("image_path", "image"),
+    "local_video": ("image_path", "image"),
+    "local_transcribe": ("audio_path", "audio"),
+    "local_speak": ("ref_audio", "audio"),
+    "local_translate": ("file_paths", "text"),
+    "local_summarize": ("file_paths", "text"),
+    "local_embed": ("file_paths", "text"),
+    "local_similarity_search": ("file_paths", "text"),
+    "local_dispatch": ("context_files", "text"),
 }
 
-# These save a file on every call, at a default path when none is given.
-TOOL_OUTPUT_FILE_ARG: dict[str, str] = {
-    "local_image": "output_path",
-    "local_image_edit": "output_path",
-    "local_video": "output_path",
-    "local_speak": "output_path",
+# These save a file on every call: tool -> (the argument, the default's name).
+TOOL_OUTPUT_FILE: dict[str, tuple[str, str]] = {
+    "local_image": ("output_path", "local_image_{}.png"),
+    "local_image_edit": ("output_path", "local_edit_{}.png"),
+    "local_video": ("output_path", "local_video_{}.mp4"),
+    "local_speak": ("output_path", "local_tts_{}.wav"),
 }
+
+
+def default_output_path(tool: str) -> str:
+    # Nanoseconds: with seconds, calls made together overwrote each other.
+    return "/tmp/" + TOOL_OUTPUT_FILE[tool][1].format(time.time_ns())
 
 
 # Some clients send a list as a JSON string, which FastMCP decodes later.
@@ -34,6 +41,5 @@ _NO_FILE = (None, "", [], "[]", "null")
 
 
 def tool_call_uses_files(tool: str, arguments: Mapping[str, object]) -> bool:
-    return tool in TOOL_OUTPUT_FILE_ARG or any(
-        arguments.get(arg) not in _NO_FILE
-        for arg in TOOL_INPUT_FILE_ARGS.get(tool, ()))
+    argument, _ = TOOL_INPUT_FILES.get(tool, ("", ""))
+    return tool in TOOL_OUTPUT_FILE or arguments.get(argument) not in _NO_FILE

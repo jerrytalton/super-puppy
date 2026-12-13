@@ -2606,13 +2606,14 @@ class LocalModelsApp(rumps.App):
             self._mcp_lifecycle_lock.release()
 
     def _start_mcp_server_locked(self):
-        """Keep this Mac's MCP server running, in Remote too: software here
-        uses its /v1 API, which sends the work on to the desktop. Claude uses
-        the desktop's server in Remote, and this one otherwise."""
+        """Keep this Mac's MCP server running, and Claude pointed at it. In
+        Remote it sends the work on to the desktop, so clients keep one
+        address in every mode."""
         self._ensure_local_mcp_server()
-        in_remote = not self.desktop and not self.force_local and self.remote_reachable
-        server = self._desktop_mcp_url() if in_remote else "http://127.0.0.1:8100"
-        self._configure_claude_mcp(f"{server}/mcp")
+        # Earlier releases pointed a laptop's Claude at the desktop in Remote.
+        # It stays there until this server answers, in case it can't start.
+        if self.desktop or mcp_is_healthy("http://127.0.0.1:8100"):
+            self._configure_claude_mcp("http://127.0.0.1:8100/mcp")
 
     def _local_mcp_is_running(self):
         proc = getattr(self, '_mcp_proc', None)
@@ -2712,7 +2713,7 @@ class LocalModelsApp(rumps.App):
 
     def _keep_laptop_mcp_current(self, *, why_not_remote):
         """After each poll on a laptop: tell the local server where its work
-        should run, restart it if it died, and point Claude at the right Mac."""
+        should run, and restart it if it died."""
         self._write_mcp_route(why_not_remote)
         # One that dies at once would otherwise be relaunched on every poll.
         just_spawned = time.time() - getattr(self, '_mcp_spawned_at', 0) < MCP_RESPAWN_WAIT_S
@@ -2726,7 +2727,10 @@ class LocalModelsApp(rumps.App):
         except (OSError, ValueError):
             saved = {}
         route = {"state": "local", "reason": "", "desktop_name": self.ts_hostname,
-                 "desktop_url": "",
+                 # Kept in every state: a background job started in Remote is
+                 # still collected there.
+                 "desktop_url": (self._desktop_mcp_url() if self.desktop_fqdn or self.desktop_ip
+                                 else saved.get("desktop_url", "")),
                  # Kept once the desktop is gone: the API may then embed only
                  # with the model the desktop was using.
                  "embedding": saved.get("embedding", "")}
@@ -2734,7 +2738,7 @@ class LocalModelsApp(rumps.App):
             if not self.remote_reachable:
                 route.update(state="fallback", reason=why_not_remote)
             else:
-                route.update(state="remote", desktop_url=self._desktop_mcp_url())
+                route["state"] = "remote"
                 request = urllib.request.Request(f"{route['desktop_url']}/v1/models",
                                                  headers={"Authorization": f"Bearer {_AUTH_TOKEN}"})
                 try:
@@ -2743,7 +2747,7 @@ class LocalModelsApp(rumps.App):
                                                    if m["id"] == "embedding"), "")
                 except urllib.error.HTTPError as error:
                     if error.code == 404:
-                        route.update(state="fallback", desktop_url="",
+                        route.update(state="fallback",
                                      reason=f"{self.ts_hostname} needs a newer Super Puppy")
                 except (OSError, ValueError) as error:
                     # Slow or restarting. Each request finds out for itself
@@ -3696,13 +3700,16 @@ class LocalModelsApp(rumps.App):
 
         mcp_proc = getattr(self, '_mcp_proc', None)
         mcp_proc_alive = mcp_proc is not None and mcp_proc.poll() is None
+        mcp_port_alive = probe_port(8100)
         if self.mode == "client":
             mcp_alive = probe_port(8100, host=self.desktop_ip or "127.0.0.1")
         else:
-            mcp_port_alive = probe_port(8100)
             mcp_alive = mcp_proc_alive or mcp_port_alive
         mcp_n = len(self.mcp_models)
-        if mcp_alive:
+        if self.mode == "client" and mcp_alive and not mcp_port_alive:
+            # Every client here goes through this Mac's server.
+            self._styled_menu(self.menu_mcp, YEL, "MCP", "starting on this Mac…")
+        elif mcp_alive:
             self._styled_menu(self.menu_mcp, GRN, "MCP",
                               f"{mcp_n} model{'s' if mcp_n != 1 else ''}")
         elif self.mode == "client":

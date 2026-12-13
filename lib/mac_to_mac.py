@@ -28,6 +28,11 @@ class NotServed(Exception):
     """The other Mac never began its reply."""
 
 
+class LostWhileWorking(NotServed):
+    """It took the request and then went away without a reply, so it may have
+    done the work."""
+
+
 class ReplyLost(Exception):
     """The reply began and then broke off."""
 
@@ -78,11 +83,11 @@ async def _read_head(response: httpx.Response) -> RemoteReply:
         if newline:
             head = json.loads(line)
             return RemoteReply(head["status"], head["headers"], head["length"], first, rest)
-    raise NotServed("it closed the connection")
+    raise LostWhileWorking("it closed the connection")
 
 
 @asynccontextmanager
-async def send_to_mac(url: str, body: bytes, headers: dict[str, str]) -> AsyncIterator[RemoteReply]:
+async def send_to_mac(url: str, body: bytes | AsyncIterator[bytes], headers: dict[str, str]) -> AsyncIterator[RemoteReply]:
     """Raises NotServed unless the other Mac begins a reply."""
     limits = httpx.Timeout(SILENCE_LIMIT_S, connect=CONNECT_LIMIT_S)
     async with httpx.AsyncClient(timeout=limits) as client:
@@ -99,7 +104,7 @@ async def send_to_mac(url: str, body: bytes, headers: dict[str, str]) -> AsyncIt
             try:
                 reply = await _read_head(response)
             except httpx.HTTPError as error:
-                raise NotServed(type(error).__name__) from error
+                raise LostWhileWorking(type(error).__name__) from error
             yield reply
         finally:
             await response.aclose()
