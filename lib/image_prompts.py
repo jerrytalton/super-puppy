@@ -95,7 +95,7 @@ def upsampler_request(image_model_id: str, prompt: str, backend: str,
         if editing:
             user["images"] = [image_b64]
         body = {
-            "model": upsampler_model, "stream": False, "think": False,
+            "model": upsampler_model, "stream": False, "think": False, "truncate": False,
             # The image model runs next, and on a 32GB Mac it has no room
             # beside an 18GB upsampler left resident.
             "keep_alive": 0,

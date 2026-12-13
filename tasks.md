@@ -1,24 +1,20 @@
 # Super Puppy — Tasks
 
-## Checkpoint (2026-12-12) — Files in Remote (branch `feat/remote-files`, on top of `feat/local-api`; not released)
+## Checkpoint (2026-12-13) — Long prompts, and starting servers in Remote (branch `fix/long-prompts-and-local-start`; not released)
 
-**Last Known Good State:** In Remote, every tool runs on the desktop with the laptop's files, and results are saved on the laptop. The local API has images and audio (generate, edit, speech, transcription). All clients on a Mac use `127.0.0.1:8100` in every mode. Tested with two real servers on one Mac: stand-in models for the failure cases, and real ones for image, edit, vision, speech, transcription, review and search. Also fixed: an image saved over an existing file now replaces it (mflux saved `name_1.png`, and the old file was reported); a tool that fails no longer damages the file it was saving over; and cancelling an image in Local no longer lets the next one load beside it. A fresh agent reviewed the code, and its findings are fixed.
+**Last Known Good State:** A prompt too long for an Ollama model is refused by every tool and the Playground, where Ollama used to drop its start and answer anyway. `start-local-models` starts nothing on a laptop in Remote; it had been looking for the desktop on a port that is no longer served. The menu bar had come to depend on that, so it now passes `--local`.
 
-**Not tested:** between two Macs over Tailscale, and the menu bar changes in the running app.
+**Next Step:** Release. Then choose Local with the desktop up, and check that MLX starts.
 
-**Next Step:** After release, from a laptop in Remote: an image, a transcription, speech, and a cancel, through Claude and through the API. Restart Claude Code first; open sessions keep the desktop's address.
+**Found, not fixed:** A reply that runs past a model's context window drops the oldest part of the prompt partway through (Ollama's `shift` option). `shift: false` stops the reply there instead, but the API's route doesn't offer it.
 
-## Checkpoint (2026-12-12) — Local API (branch `feat/local-api`; not released)
+## Checkpoint (2026-12-12) — Local API and files in Remote (released in v1.15.0, PRs #61 and #62)
 
-**Last Known Good State:** Software on any Mac uses `http://127.0.0.1:8100/v1` in every mode: chat, streaming, tool calls, structured output, images in messages, embeddings. In Remote it runs on the desktop, else here. Tested with the real `openai` client over stand-ins, and over real Ollama and MLX models with two servers on one Mac, including cancels, over-long prompts and a desktop killed mid-reply. A fresh agent reviewed the code; its findings are fixed except one, noted below. A laptop's MCP server now runs in Remote too.
+**Last Known Good State:** In Remote, every tool runs on the desktop with the laptop's files, and software on any Mac uses `http://127.0.0.1:8100/v1`. Checked after release between two real Macs: chat, streaming, embeddings, images, edits, speech, transcription, video, decisions, background jobs and cancels, through Claude's tools and the API.
 
-ds4 was tested directly on the desktop: streamed tool calls and token counts work, `response_format` is ignored (so refused), and a prompt that's too long is refused.
+**Not tested:** the menu bar's Remote and Local rows, looked at on screen.
 
-**Not tested:** between two Macs over Tailscale.
-
-**Next Step:** After release, from a laptop in Remote: `code`, `general`, `vision`, `embedding` through the API.
-
-**Found, not fixed:** A streamed reply cut short by `stop` has no token counts (documented). The MCP tools' own Ollama chats (`chat_ollama`) don't send `truncate: false`, so a GGUF model given a prompt that's too long drops part of it and answers anyway.
+**Found, not fixed:** A streamed API reply cut short by `stop` has no token counts (documented).
 
 ## Checkpoint (2026-12-12) — Remote safety fixes (branch `fix/remote-file-safety`; not released)
 

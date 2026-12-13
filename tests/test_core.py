@@ -1044,7 +1044,9 @@ class TestRestartOllama:
         """One launch path: Restart stops Ollama and runs start-local-models,
         so it can't drift back to PATH's `ollama serve` with the app installed."""
         commands, popen, _ = _run_restart(_restart_app())
-        assert any(c[0].endswith("start-local-models") for c in commands)
+        # --local: without it the script starts nothing while this Mac is
+        # using the desktop, and Ollama would stay stopped.
+        assert any(c[0].endswith("start-local-models") and c[1:] == ["--local"] for c in commands)
         popen.assert_not_called()
         assert not any(c[:2] == ["ollama", "serve"] or c[0] == "open"
                        for c in commands)

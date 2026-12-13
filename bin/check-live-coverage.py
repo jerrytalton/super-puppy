@@ -72,7 +72,7 @@ def main() -> int:
             f"need at least {args.min}.\n"
             "  The suite passed without exercising a real backend, which is "
             "how a broken tool ships under a green tag.\n"
-            "  Start Ollama/MLX (start-local-models), pull the active "
+            "  Start Ollama/MLX (start-local-models --local), pull the active "
             "profile's models, then re-run.",
             file=sys.stderr,
         )

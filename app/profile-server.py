@@ -2482,7 +2482,9 @@ def _chat(model, backend, messages, timeout=600, tool="chat", image_b64=None, th
                 resp.raise_for_status()
                 return mlx_answer(model, resp.json(), PLAYGROUND_MAX_TOKENS, think)
             else:
-                body = {"model": model, "messages": messages, "stream": False,
+                # Ollama would otherwise drop the start of a prompt that
+                # doesn't fit, and answer anyway.
+                body = {"model": model, "messages": messages, "stream": False, "truncate": False,
                         "keep_alive": keep_alive_for(model),
                         "options": {"num_predict": PLAYGROUND_MAX_TOKENS, **ollama_sampling(model)}}
                 if not think:
@@ -2621,7 +2623,7 @@ def _chat_stream(model, backend, messages, think=True, tool="chat"):
                      "usage": usage}
             yield from _rest_of_streamed_answer(streamed, mlx_answer(model, reply, PLAYGROUND_MAX_TOKENS, think))
         else:
-            body = {"model": model, "messages": messages, "stream": True,
+            body = {"model": model, "messages": messages, "stream": True, "truncate": False,
                     "keep_alive": keep_alive_for(model),
                     "options": {"num_predict": PLAYGROUND_MAX_TOKENS, **ollama_sampling(model)}}
             if not think:
@@ -3176,7 +3178,7 @@ def _handle_test_embed(body, pick):
             embeddings = [d["embedding"] for d in resp.json().get("data", [])]
         else:
             resp = requests.post(f"{OLLAMA_URL}/api/embed", json={
-                "model": model, "input": [body["text"]],
+                "model": model, "input": [body["text"]], "truncate": False,
                 "keep_alive": keep_alive_for(model),
             }, timeout=60)
             resp.raise_for_status()

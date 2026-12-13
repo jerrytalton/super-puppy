@@ -18,6 +18,10 @@ passes. The suite excludes live-service e2e tests (`-m "not slow and not e2e"`)
 so `bin/release.sh` runs from any clean checkout; verifying a live stack is
 healthy is a separate concern.
 
+The live tool tests need this Mac's own Ollama and MLX, and the script refuses to
+tag if none of them ran. On a laptop in Remote, run `start-local-models --local`
+first, and `start-local-models --stop` afterwards.
+
 ## The fleet compat gate
 
 `tests/fleet/run_compat.py` worktrees the previous tag and checks both

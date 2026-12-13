@@ -41,6 +41,7 @@ os.environ["SP_ALLOW_NO_AUTH"] = "1"  # tests run without a real token
 # only the slow full-cache scan) and a leaked MagicMock would hand its video
 # handler a mock snapshot helper.
 from tests._stub_helpers import stubbed_modules  # noqa: E402
+from tests._two_macs import Backend  # noqa: E402
 
 hf_scanner_mock = MagicMock()
 hf_scanner_mock.scan_hf_cache = MagicMock(return_value=[])
@@ -3080,3 +3081,28 @@ class TestDownloadsStartedElsewhere:
             _wait_until(lambda: not _is_running(stray))
             assert _is_running(someone_elses)
             assert _is_running(longer_name)
+
+
+class TestLongPrompts:
+    """Ollama's GGUF models drop the start of a prompt that doesn't fit, and
+    answer anyway. The stand-in does the same."""
+
+    LONG = [{"role": "user", "content": "word " * 6000}]
+
+    @pytest.fixture
+    def ollama(self, monkeypatch):
+        backend = Backend("ollama", {"reader:27b": ["completion"], "embedder:8b": ["embedding"]})
+        monkeypatch.setattr(ps, "OLLAMA_URL", backend.url)
+        yield backend
+        backend.close()
+
+    @pytest.mark.parametrize("chat", [ps._chat, lambda *a: "".join(ps._chat_stream(*a))])
+    def test_a_chat_is_refused(self, ollama, chat):
+        assert "hi" in chat("reader:27b", "ollama", [{"role": "user", "content": "hi"}])
+        with pytest.raises(RuntimeError, match="exceeds the available context size"):
+            chat("reader:27b", "ollama", self.LONG)
+
+    def test_an_embedding_is_refused(self, ollama, client):
+        with patch.object(ps, "_pick_model_for_task", return_value=("embedder:8b", "ollama", None)):
+            reply = client.post("/api/test", json={"tool": "embed", "text": "word " * 6000})
+        assert reply.status_code >= 400 and "exceeds the available context size" in reply.get_data(as_text=True)

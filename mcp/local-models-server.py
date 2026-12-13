@@ -1053,7 +1053,9 @@ CHAT_TIMEOUT_S = 600
 
 async def chat_ollama(model: str, messages: list[dict],
                       max_tokens: int = 4096, think: bool = True) -> str:
-    body = {"model": model, "messages": messages, "stream": False,
+    # Unless told not to, Ollama's GGUF models drop the start of a prompt that
+    # doesn't fit, the instructions included, and answer anyway.
+    body = {"model": model, "messages": messages, "stream": False, "truncate": False,
             "options": {"num_predict": max_tokens, **ollama_sampling(model)}}
     if not think:
         body["think"] = False
@@ -1381,8 +1383,8 @@ async def local_vision(
                 if backend == "ollama":
                     messages = [{"role": "user", "content": prompt,
                                  "images": images_b64}]
-                    body = {"model": model_name, "messages": messages,
-                            "stream": False, "options": {"num_predict": max_tokens}}
+                    body = {"model": model_name, "messages": messages, "stream": False,
+                            "truncate": False, "options": {"num_predict": max_tokens}}
                     if not thinking_enabled("vision"):
                         body["think"] = False
                     resp = await client.post(f"{OLLAMA_URL}/api/chat", json=body)
@@ -1491,7 +1493,7 @@ async def local_computer_use(
                         {"role": "user", "content": intent, "images": [img_b64]},
                     ]
                     body = {"model": model_name, "messages": messages,
-                            "stream": False, "think": False}
+                            "stream": False, "truncate": False, "think": False}
                     resp = await client.post(
                         f"{OLLAMA_URL}/api/chat", json=body)
                     resp.raise_for_status()
@@ -2280,12 +2282,14 @@ def _get_hf_model(name: str):
         return _hf_embed_models[name]
 
 
-async def embed_ollama(model: str, texts: list[str]) -> list[list[float]]:
+async def embed_ollama(model: str, texts: list[str], *, shorten: bool = False) -> list[list[float]]:
+    """`shorten` embeds only as much of a long text as the model reads. Two
+    texts that differ further on then get the same vector."""
     try:
         async with httpx.AsyncClient(timeout=60) as client:
             resp = await client.post(
                 f"{OLLAMA_URL}/api/embed",
-                json={"model": model, "input": texts},
+                json={"model": model, "input": texts, "truncate": shorten},
             )
             resp.raise_for_status()
             return resp.json()["embeddings"]
@@ -2417,7 +2421,7 @@ async def local_similarity_search(
         import asyncio
         embeddings = await asyncio.to_thread(embed_hf, chosen, all_texts)
     else:
-        embeddings = await embed_ollama(chosen, all_texts)
+        embeddings = await embed_ollama(chosen, all_texts, shorten=True)
 
     # Cosine similarity (embeddings are normalized)
     query_emb = embeddings[0]
