@@ -12,6 +12,7 @@ Claude config) instead of killing and respawning. Only kill orphans that
 look broken.
 """
 
+import socket
 import sys
 import subprocess
 import threading
@@ -233,6 +234,55 @@ class TestStartMcpServerAdoptsHealthyOrphan:
 
         assert popen_calls["n"] == 1, \
             f"concurrent _start_mcp_server must not double-spawn (got {popen_calls['n']} Popen calls)"
+
+    def test_a_client_connected_to_the_port_is_never_killed(self):
+        """Claude Code connected to port 8100 must not be mistaken for the
+        server behind it and SIGTERM'd. Real processes and real lsof, on a
+        spare port, because the bug was in what lsof reports."""
+        with socket.socket() as probe:
+            probe.bind(("127.0.0.1", 0))
+            port = probe.getsockname()[1]
+        client_code = (
+            "import socket, time\n"
+            "while True:\n"
+            "    try: s = socket.create_connection(('127.0.0.1', %d)); break\n"
+            "    except OSError: time.sleep(0.05)\n"
+            "print('connected', flush=True); time.sleep(60)" % port)
+        server_code = (
+            "import socket, time\n"
+            "s = socket.socket(); s.bind(('127.0.0.1', %d)); s.listen()\n"
+            "c = s.accept(); time.sleep(60)" % port)
+        # The client starts first, so it usually has the lower pid, and lsof
+        # lists pids in ascending order.
+        client = subprocess.Popen([sys.executable, "-c", client_code],
+                                  stdout=subprocess.PIPE, text=True)
+        server = subprocess.Popen([sys.executable, "-c", server_code])
+        real_check_output, real_popen = subprocess.check_output, subprocess.Popen
+
+        def lsof_on_spare_port(args, **kwargs):
+            with patch("subprocess.Popen", real_popen):
+                return real_check_output(
+                    [a.replace("8100", str(port)) for a in args], **kwargs)
+
+        os_kill = MagicMock()
+        try:
+            assert client.stdout.readline().strip() == "connected"
+            with patch("app.menubar.subprocess.check_output", lsof_on_spare_port), \
+                 patch("app.menubar.get_mcp_models", return_value=[]), \
+                 patch("app.menubar.os.kill", os_kill), \
+                 patch("app.menubar.subprocess.Popen", MagicMock()), \
+                 patch("app.menubar.time.sleep", MagicMock()), \
+                 patch.object(menubar.LocalModelsApp, "_configure_claude_mcp", MagicMock()):
+                _mcp_app()._start_mcp_server()
+        finally:
+            client.kill()
+            server.kill()
+            client.wait()
+            server.wait()
+
+        killed = [call.args[0] for call in os_kill.call_args_list]
+        assert client.pid not in killed, "a connected client was SIGTERM'd"
+        assert killed == [server.pid]
 
     def test_no_orphan_just_spawns(self):
         """lsof returns nothing → no kill, just spawn fresh."""
