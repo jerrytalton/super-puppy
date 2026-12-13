@@ -240,6 +240,7 @@ MLX_LOCAL = "http://localhost:8000"
 DS4_STUCK_LOADING_S = 300   # ds4 cold load ~70s; NOT the MLX 60s watchdog
 MODE_CONF = os.path.expanduser("~/.config/local-models/mode.conf")
 POLL_INTERVAL = 8           # seconds between status refreshes
+MCP_RESPAWN_WAIT_S = 60
 UPDATE_CHECK_INTERVAL = 120  # seconds between git update checks (2 min)
 UPDATE_IDLE_SECONDS = 60     # don't auto-update if MCP active within 60s
 MAX_UPDATE_DEFERRALS = 5     # max consecutive MCP idle deferrals before forcing update
@@ -584,6 +585,13 @@ def get_mcp_models(mcp_url: str = "http://127.0.0.1:8100", timeout: int = 3,
     return []
 
 
+def mcp_is_healthy(mcp_url: str, timeout: int = 2) -> bool:
+    """Whether our MCP server answers there. Its model list may be empty: it
+    holds only the media models, which a Mac may not have."""
+    reply = http_get_json(f"{mcp_url}/api/mcp-models", timeout=timeout)
+    return isinstance(reply, dict) and "models" in reply
+
+
 def mcp_accepts_host(host_header: str, timeout: int = 2) -> bool:
     """True if the local MCP accepts a /mcp request whose Host header is *host_header*.
 
@@ -657,6 +665,7 @@ from lib.models import (
     STANDARD_TASKS, SPECIAL_TASKS, TASK_FILTERS, KNOWN_ACTIVE_PARAMS,
     ALWAYS_EXCLUDE, active_params_b, model_matches_filter, model_has_vision,
     MCP_PREFS_FILE as _MCP_PREFS_PATH, PROFILES_FILE as _PROFILES_PATH, CLAUDE_CONFIG_FILE,
+    MCP_ROUTE_FILE, replace_json,
     validate_network_conf, DEFAULT_PROFILES, PROFILES_VERSION, migrate_profiles,
     merge_profile_picks,
     warm_model_names, profile_ollama_models, profile_hf_models,
@@ -2495,6 +2504,8 @@ class LocalModelsApp(rumps.App):
     def start_services(self):
         """Start local servers (or detect desktop)."""
         if self.desktop:
+            # Left from when this Mac was a laptop, it would send work away.
+            MCP_ROUTE_FILE.unlink(missing_ok=True)
             self._start_local_servers()
         else:
             found = (not self.force_local
@@ -2595,15 +2606,30 @@ class LocalModelsApp(rumps.App):
             self._mcp_lifecycle_lock.release()
 
     def _start_mcp_server_locked(self):
-        """Launch the local MCP server, or point Claude Code at the desktop's."""
-        if not self.desktop and not self.force_local and self.remote_reachable:
-            # Remote mode: don't run a local server, point at the desktop
-            self._stop_mcp_server()
-            self._configure_claude_mcp(f"{self._desktop_mcp_url()}/mcp")
+        """Keep this Mac's MCP server running, in Remote too: software here
+        uses its /v1 API, which sends the work on to the desktop. Claude uses
+        the desktop's server in Remote, and this one otherwise."""
+        self._ensure_local_mcp_server()
+        in_remote = not self.desktop and not self.force_local and self.remote_reachable
+        server = self._desktop_mcp_url() if in_remote else "http://127.0.0.1:8100"
+        self._configure_claude_mcp(f"{server}/mcp")
+
+    def _local_mcp_is_running(self):
+        proc = getattr(self, '_mcp_proc', None)
+        if proc is not None:
+            return proc.poll() is None
+        pid = getattr(self, '_mcp_proc_pid', None)
+        if not pid:
+            return False
+        try:
+            os.kill(pid, 0)
+        except OSError:
+            return False
+        return probe_port(8100)
+
+    def _ensure_local_mcp_server(self):
+        if self._local_mcp_is_running():
             return
-        if getattr(self, '_mcp_proc', None) is not None:
-            if self._mcp_proc.poll() is None:
-                return
         # Look for an existing process on 8100. If it's our MCP and it's
         # serving requests, adopt it instead of restarting — every restart
         # drops every active SSE stream and Claude Code (every connected
@@ -2646,14 +2672,16 @@ class LocalModelsApp(rumps.App):
             # it would strand remote clients forever, so relaunch it instead.
             # `:8100` is the serve port; it's matched by the `{fqdn}:*` allowlist
             # glob a correct launch installs, so a healthy orphan never fails it.
+            # Only the desktop's server gets proxied requests.
             # It must also take our token: /api/mcp-models doesn't check it,
             # and one holding an old token refuses this Mac's Claude clients
             # and the menu bar's /gpu reads.
-            if get_mcp_models("http://127.0.0.1:8100", timeout=2) and (
-                    not ts_fqdn or mcp_accepts_host(f"{ts_fqdn}:8100")) and \
+            if mcp_is_healthy("http://127.0.0.1:8100") and (
+                    not self.desktop or not ts_fqdn
+                    or mcp_accepts_host(f"{ts_fqdn}:8100")) and \
                     not mcp_rejects_token("http://127.0.0.1:8100", timeout=2):
+                self._mcp_proc = None
                 self._mcp_proc_pid = orphan_pid
-                self._configure_claude_mcp("http://127.0.0.1:8100/mcp")
                 logging.info(
                     "Adopted existing local MCP server pid=%d on port 8100",
                     orphan_pid)
@@ -2680,7 +2708,50 @@ class LocalModelsApp(rumps.App):
             stderr=self._mcp_log,
             start_new_session=True,
         )
-        self._configure_claude_mcp("http://127.0.0.1:8100/mcp")
+        self._mcp_spawned_at = time.time()
+
+    def _keep_laptop_mcp_current(self, *, why_not_remote):
+        """After each poll on a laptop: tell the local server where its work
+        should run, restart it if it died, and point Claude at the right Mac."""
+        self._write_mcp_route(why_not_remote)
+        # One that dies at once would otherwise be relaunched on every poll.
+        just_spawned = time.time() - getattr(self, '_mcp_spawned_at', 0) < MCP_RESPAWN_WAIT_S
+        if self._local_mcp_is_running() or not just_spawned:
+            self._start_mcp_server()
+
+    def _write_mcp_route(self, why_not_remote):
+        """Write where the local API's requests should run (lib/local_api.py)."""
+        try:
+            saved = json.loads(MCP_ROUTE_FILE.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            saved = {}
+        route = {"state": "local", "reason": "", "desktop_name": self.ts_hostname,
+                 "desktop_url": "",
+                 # Kept once the desktop is gone: the API may then embed only
+                 # with the model the desktop was using.
+                 "embedding": saved.get("embedding", "")}
+        if self.ts_hostname and not self.force_local:
+            if not self.remote_reachable:
+                route.update(state="fallback", reason=why_not_remote)
+            else:
+                route.update(state="remote", desktop_url=self._desktop_mcp_url())
+                request = urllib.request.Request(f"{route['desktop_url']}/v1/models",
+                                                 headers={"Authorization": f"Bearer {_AUTH_TOKEN}"})
+                try:
+                    with urllib.request.urlopen(request, timeout=5) as listed:
+                        route["embedding"] = next((m["root"] for m in json.load(listed)["data"]
+                                                   if m["id"] == "embedding"), "")
+                except urllib.error.HTTPError as error:
+                    if error.code == 404:
+                        route.update(state="fallback", desktop_url="",
+                                     reason=f"{self.ts_hostname} needs a newer Super Puppy")
+                except (OSError, ValueError) as error:
+                    # Slow or restarting. Each request finds out for itself
+                    # whether the desktop can take it.
+                    logging.info("Desktop didn't list its models: %s", error)
+        if route != saved:
+            logging.info("Local API route: %s %s", route["state"], route["reason"])
+            replace_json(MCP_ROUTE_FILE, route)
 
     def _configure_claude_mcp(self, url):
         """Update ~/.claude.json to point local-models MCP at the given URL."""
@@ -3348,6 +3419,13 @@ class LocalModelsApp(rumps.App):
             self.mode = "stopped"
 
     def _refresh_client_mode(self):
+        self._poll_client_mode()
+        self._keep_laptop_mcp_current(why_not_remote=(
+            "" if self.remote_reachable
+            else f"{self.ts_hostname} refused this Mac's token" if self.remote_rejects_token
+            else f"{self.ts_hostname} is unreachable"))
+
+    def _poll_client_mode(self):
         # Always probe the desktop so the menu shows accurate availability.
         # The TCP probe is necessary but NOT sufficient: tailscale serve
         # listens on 8100/8101 even when the backend MCP / profile server
@@ -4230,21 +4308,9 @@ class LocalModelsApp(rumps.App):
         self._auto_update(remote_tag)
 
     def _mcp_recently_active(self):
-        """Check if the MCP server has active GPU requests (real inference)."""
-        try:
-            resp = urllib.request.urlopen(
-                urllib.request.Request(
-                    "http://127.0.0.1:8100/gpu",
-                    headers={"Authorization": f"Bearer {_AUTH_TOKEN}"}),
-                timeout=2)
-            data = json.loads(resp.read())
-            return data.get("ollama", {}).get("active", 0) > 0 \
-                or data.get("mlx", {}).get("active", 0) > 0
-        except urllib.error.HTTPError as e:
-            logging.warning("MCP /gpu answered HTTP %d; reading it as idle", e.code)
-            return False
-        except Exception:
-            return False
+        """Check if the MCP server has work in flight, on any backend or sent
+        on to the desktop: an update that restarts it would cut that off."""
+        return any(count > 0 for count in gpu_active_counts().values())
 
     def _auto_update(self, target_tag):
         # Mark the start of this update so back-to-back update checks know
@@ -4600,6 +4666,8 @@ class LocalModelsApp(rumps.App):
                 self.profile_server.wait()
         if self.servers_started and self.mode != "client":
             self.stop_services()
+        else:
+            self._stop_mcp_server()
         # Tell the wrapper to stay down on next restart.  The C launcher
         # always exits non-zero so launchd will restart us — the wrapper
         # checks for this file BEFORE launching and exits 0 to stop the cycle.
