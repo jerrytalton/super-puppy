@@ -124,10 +124,10 @@ A puppy icon in the menu bar provides:
 ## Commands
 
 ```bash
-start-local-models            # start Ollama + MLX (+ ds4 on the 512GB tier)
+start-local-models            # start Ollama + MLX (+ ds4 on the 512GB tier), except on a laptop in Remote
 start-local-models --status   # show what's running
 start-local-models --stop     # stop servers
-start-local-models --local    # force local servers even if server is reachable
+start-local-models --local    # start them in Remote too
 tailscale-status              # check Tailscale connectivity and FQDN
 
 ./install.sh --reconfigure    # re-run interactive setup

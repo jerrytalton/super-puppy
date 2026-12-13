@@ -2558,7 +2558,7 @@ class LocalModelsApp(rumps.App):
                 env["PATH"] = f"/opt/homebrew/bin:{env.get('PATH', '')}"
             self._startup_log = open("/tmp/local-models-startup.log", "w")
             subprocess.Popen(
-                [os.path.expanduser("~/.local/bin/start-local-models")],
+                [os.path.expanduser("~/.local/bin/start-local-models"), "--local"],
                 env=env,
                 stdout=self._startup_log,
                 stderr=self._startup_log,
@@ -3151,7 +3151,7 @@ class LocalModelsApp(rumps.App):
                 if process_is_running(app_process):
                     raise RuntimeError("Ollama.app did not quit within 10s")
                 result = subprocess.run(
-                    [os.path.expanduser("~/.local/bin/start-local-models")],
+                    [os.path.expanduser("~/.local/bin/start-local-models"), "--local"],
                     capture_output=True, text=True, timeout=300)
                 if result.returncode != 0:
                     output = (result.stderr + result.stdout).strip()

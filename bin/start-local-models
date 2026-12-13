@@ -2,12 +2,11 @@
 #
 # Starts the local model infrastructure: Ollama + MLX-OpenAI-Server.
 # Auto-detects system RAM and picks the appropriate MLX config.
-# On client machines, checks if the model server is reachable first —
-# if so, skips starting local servers (Claude will use the server via MCP).
+# On a laptop in Remote, starts nothing: the desktop's models do the work.
 #
 # Usage:
-#   start-local-models            Start all services (or detect server)
-#   start-local-models --local    Force local servers even if server is reachable
+#   start-local-models            Start all services, unless this Mac is in Remote
+#   start-local-models --local    Start them in Remote too
 #   start-local-models --stop     Stop all services
 #   start-local-models --status   Show what's running
 
@@ -22,6 +21,7 @@ fi
 
 MLX_CONFIG_DIR="$HOME/.config/mlx-server"
 NETWORK_CONF="$HOME/.config/local-models/network.conf"
+MCP_ROUTE="$HOME/.config/local-models/mcp_route.json"
 OLLAMA_PID_FILE="/tmp/ollama-serve.pid"
 OLLAMA_APP="/Applications/Ollama.app"
 
@@ -52,23 +52,18 @@ is_server() {
     [ "${IS_SERVER:-false}" = "true" ]
 }
 
-server_is_reachable() {
-    # Resolve the desktop peer via Tailscale
-    [ -n "${TAILSCALE_HOSTNAME:-}" ] || return 1
-    command -v tailscale > /dev/null 2>&1 || return 1
-    local desktop_ip
-    desktop_ip=$(tailscale status --json 2>/dev/null | python3 -c "
+desktop_in_use() {
+    # The menu bar records which Mac does this one's work. It may not be
+    # running now, so check that the desktop still answers.
+    local url
+    url=$(python3 -c "
 import json, sys
-d = json.load(sys.stdin)
-if d.get('BackendState') != 'Running': sys.exit(1)
-for peer in d.get('Peer', {}).values():
-    if peer.get('HostName', '') == '${TAILSCALE_HOSTNAME}':
-        ips = peer.get('TailscaleIPs', [])
-        if ips: print(ips[0]); sys.exit(0)
-sys.exit(1)
-" 2>/dev/null) || return 1
-    curl -sf --connect-timeout "$PROBE_TIMEOUT" \
-        "http://${desktop_ip}:${OLLAMA_PORT}/api/version" > /dev/null 2>&1
+route = json.load(open(sys.argv[1], encoding='utf-8'))
+if route['state'] != 'remote': sys.exit(1)
+print(route['desktop_url'])
+" "$MCP_ROUTE" 2>/dev/null) || return 1
+    curl -sf --connect-timeout "$PROBE_TIMEOUT" --max-time 5 \
+        "$url/api/mcp-models" > /dev/null 2>&1
 }
 
 pick_mlx_config() {
@@ -146,15 +141,13 @@ show_status() {
     echo "Machine: ${ram_gb}GB RAM ($(is_server && echo 'server' || echo 'client'))"
     echo ""
 
-    # Check server reachability (for clients)
     if ! is_server && [ -n "${TAILSCALE_HOSTNAME:-}" ]; then
-        if server_is_reachable; then
-            echo "Server ($TAILSCALE_HOSTNAME): reachable via Tailscale"
-            echo ""
+        if desktop_in_use; then
+            echo "Desktop ($TAILSCALE_HOSTNAME): this Mac uses its models"
         else
-            echo "Server ($TAILSCALE_HOSTNAME): not reachable"
-            echo ""
+            echo "Desktop ($TAILSCALE_HOSTNAME): not in use"
         fi
+        echo ""
     fi
 
     echo "Local services:"
@@ -203,11 +196,9 @@ esac
 echo "Starting local model infrastructure..."
 echo ""
 
-# --- Server detection (clients only) ---
-if ! is_server && [ "$FORCE_LOCAL" = false ] && server_is_reachable; then
-    echo "Model server detected via Tailscale ($TAILSCALE_HOSTNAME)"
-    echo "  Skipping local server startup — Claude will use the server via MCP."
-    echo "  Use 'start-local-models --local' to force local servers anyway."
+if ! is_server && [ "$FORCE_LOCAL" = false ] && desktop_in_use; then
+    echo "This Mac is in Remote: $TAILSCALE_HOSTNAME's models do the work."
+    echo "  Nothing started. To start this Mac's servers as well: start-local-models --local"
     exit 0
 fi
 
