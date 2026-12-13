@@ -159,8 +159,8 @@ requests fail with
 
 Long prompts also need Ollama's context length set high enough (Ollama app
 Settings → Context length, or `OLLAMA_CONTEXT_LENGTH`); the stack doesn't
-send `num_ctx`, so a prompt longer than the configured window is truncated
-before the model ever sees it.
+send `num_ctx`. A prompt longer than the configured window is refused
+("exceeds the available context size", with both token counts).
 
 ---
 

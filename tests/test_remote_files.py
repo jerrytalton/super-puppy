@@ -197,8 +197,8 @@ class TestFilesTravel:
             assert saved.read_text() == f"{says}:x"
 
     def test_long_text_and_a_big_file_go_through(self, desktop, claude, files):
-        words = "word " * 400_000
-        assert words.strip() in claude.text("local_translate", text=words, target_language="French")
+        words = "word_" * 400_000
+        assert words in claude.text("local_translate", text=words, target_language="French")
         big, saved = files / "big.wav", files / "out.wav"
         big.write_bytes(os.urandom(1 << 20) * 100)
         claude.text("local_speak", text="", ref_audio=str(big), output_path=str(saved))
@@ -405,6 +405,30 @@ class TestFailures:
     def test_starting_removes_only_what_a_killed_server_left(self, desktop, old_folders):
         left, in_use = old_folders
         assert not left.exists() and in_use.exists()
+
+
+class TestLongPrompts:
+    """Ollama's GGUF models drop the start of a prompt that doesn't fit, the
+    instructions included, and answer anyway."""
+
+    LONG = "word " * 6000
+
+    @either_way
+    @pytest.mark.parametrize("tool, given", [
+        ("local_generate", {"prompt": LONG}),
+        ("local_vision", {"prompt": LONG, "image_paths": ["a.png"]}),
+        ("local_computer_use", {"intent": LONG, "screenshot_path": "a.png"}),
+        ("local_embed", {"texts": ["short", LONG]})])
+    def test_are_refused(self, desktop, laptop, claude, files, state, tool, given):
+        laptop.route(state=state, desktop_name="big-mac", desktop_url=desktop.url)
+        (files / "a.png").write_bytes(png())
+        placed = {name: str(files / value) if value == "a.png" else [str(files / "a.png")]
+                  if value == ["a.png"] else value for name, value in given.items()}
+        assert "exceeds the available context size" in str(claude.call(tool, **placed))
+
+    def test_a_search_still_covers_files_longer_than_the_model_reads(self, laptop, claude, files):
+        (files / "long.txt").write_text("a " * 4000)
+        assert "long.txt" in claude.text("local_similarity_search", query="a", file_paths=[str(files / "long.txt")])
 
 
 class TestCancelling:

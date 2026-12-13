@@ -143,7 +143,16 @@ class Backend:
         if handler.path in ("/api/chat", "/api/embed"):
             texts = ([m["content"] for m in body["messages"]] if "messages" in body else body["input"])
             words = sum(len(t.split()) for t in texts)
-            if handler.path == "/api/chat" and "truncate" not in body:
+            longest, room = ((words, 5000) if handler.path == "/api/chat"
+                             else (max(len(t.split()) for t in texts), 3000))
+            if longest > room:
+                if body.get("truncate") is False:
+                    self.send(handler, {"error": f"request ({longest} tokens) exceeds the available "
+                                                 f"context size ({room} tokens)"}, 400)
+                    return
+                # A GGUF model loses the start, and answers as if nothing happened.
+                texts = [" ".join(t.split()[-room // 2:]) for t in texts]
+            if handler.path == "/api/chat" and body.get("options", {}).get("num_predict") != 1:
                 # A tool's chat. It repeats the prompt, which names the files.
                 self.arrived.set()
                 for _ in range(int(self.delay_s / 0.05)):
@@ -151,10 +160,7 @@ class Backend:
                     if select.select([handler.connection], [], [], 0)[0]:
                         self.left.set()
                         return
-                self.send(handler, {"message": {"content": "\n".join(texts)}, "done_reason": "stop"})
-            elif words > 5000 and body.get("truncate") is False:
-                self.send(handler, {"error": f"request ({words} tokens) exceeds the available "
-                                             "context size (5000 tokens)"}, 400)
+                self.send(handler, {"message": {"content": "\n".join(texts)}, "done": True, "done_reason": "stop"})
             else:
                 self.send(handler, {"embeddings": [[0.25, float(len(t))] for t in texts],
                                     "prompt_eval_count": words})

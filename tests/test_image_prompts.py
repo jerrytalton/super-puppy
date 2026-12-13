@@ -46,6 +46,8 @@ def test_ollama_edit_shows_the_upsampler_the_image_in_bfls_scaffold():
     request = upsampler_request(FLUX3, "make it blue", "ollama", "qwen3.8:27b", image_b64="aW1n")
     user = request.body["messages"][1]
     assert request.path == "/api/chat"
+    # Cut to fit, it would lose the system prompt.
+    assert request.body["truncate"] is False
     assert user["images"] == ["aW1n"]
     assert user["content"] == ("Reference images follow in order (the first image, the second image, ...).\n"
                                "User request: make it blue\n"
