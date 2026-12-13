@@ -180,7 +180,7 @@ class TestFilesTravel:
             for path in saved:
                 path.unlink()
 
-    @pytest.mark.parametrize("state", ["remote"])
+    @pytest.mark.parametrize("state", ["remote", "local"])
     def test_an_image_can_be_edited_in_place(self, desktop, laptop, claude, files, state):
         laptop.route(state=state, desktop_name="big-mac", desktop_url=desktop.url)
         photo = files / "dog.png"

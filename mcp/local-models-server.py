@@ -26,7 +26,7 @@ import threading
 import time
 import uuid
 from collections import OrderedDict, defaultdict
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Iterator
 from contextlib import asynccontextmanager, contextmanager
 from contextvars import ContextVar
 from pathlib import Path
@@ -1535,6 +1535,21 @@ async def _until_it_exits(generator_run: asyncio.Future):
         raise
 
 
+@contextmanager
+def _drawn_to(output_path: str) -> Iterator[Path]:
+    """Where mflux should draw what belongs at output_path. It never
+    overwrites: given a file that exists it saves beside it, as name_1.png,
+    and the old file would be reported as the result."""
+    target = Path(output_path).resolve()
+    drawing = target.with_name(f".{uuid.uuid4().hex}{target.suffix}")
+    try:
+        yield drawing
+        if drawing.exists():
+            drawing.replace(target)
+    finally:
+        drawing.unlink(missing_ok=True)
+
+
 def _image_candidates(task: str, override: str | None) -> list[str]:
     prefs = load_mcp_prefs().get(task) or []
     return ([override] if override else []) + ([prefs] if isinstance(prefs, str) else list(prefs))
@@ -1615,13 +1630,13 @@ async def local_image(
             caption_note = f"Prompt expanded by {upsampler}:\n{prompt}\n\n"
 
         if backend == "mflux":
-            with _gpu_request("mlx", f"image:{selected}"):
+            with _gpu_request("mlx", f"image:{selected}"), _drawn_to(output_path) as drawing:
                 warning = _gpu_contention_warning("mlx")
                 loop = asyncio.get_event_loop()
                 binary, extra_args = mflux_command(selected)
                 try:
                     proc = await _until_it_exits(loop.run_in_executor(None, lambda: subprocess.run(
-                        [binary, *extra_args, "--prompt", prompt, "--output", output_path],
+                        [binary, *extra_args, "--prompt", prompt, "--output", str(drawing)],
                         capture_output=True, text=True, timeout=600,
                         env={**os.environ, "PATH": f"/opt/homebrew/bin:{os.environ.get('PATH', '')}"},
                     )))
@@ -1631,9 +1646,9 @@ async def local_image(
                     return _missing_mflux_error(binary)
                 except subprocess.TimeoutExpired:
                     return "Error: image generation timed out after 10 minutes."
+                if not drawing.exists():
+                    return f"Error: {binary} exited without drawing an image"
 
-            if not Path(output_path).exists():
-                return f"Error: output image was not created at {output_path}"
             size = Path(output_path).stat().st_size
             return f"{warning}[{selected} via mflux]\n\n{caption_note}Image saved to {output_path} ({size} bytes)"
 
@@ -1744,7 +1759,7 @@ async def _edit_image(selected: str, backend: str, source: str, prompt: str, out
                         f"request into one failed: {e}. Pass expand_prompt=False to send the request as written.")
             caption_note = f"Request expanded by {upsampler}:\n{prompt}\n\n"
 
-        with _gpu_request(backend, f"image_edit:{selected}"):
+        with _gpu_request(backend, f"image_edit:{selected}"), _drawn_to(output_path) as drawing:
             warning = _gpu_contention_warning(backend)
 
             edit = mflux_edit_command(selected)
@@ -1752,7 +1767,7 @@ async def _edit_image(selected: str, backend: str, source: str, prompt: str, out
                 edit.binary, *edit.extra_args,
                 edit.image_flag, source,
                 "--prompt", prompt,
-                "--output", output_path,
+                "--output", str(drawing),
             ]
             if steps:
                 cmd += ["--steps", str(steps)]
@@ -1773,9 +1788,8 @@ async def _edit_image(selected: str, backend: str, source: str, prompt: str, out
                 return _missing_mflux_error(edit.binary)
             except subprocess.TimeoutExpired:
                 return "Error: image editing timed out after 10 minutes."
-
-        if not Path(output_path).exists():
-            return f"Error: output image was not created at {output_path}"
+            if not drawing.exists():
+                return f"Error: {edit.binary} exited without drawing an image"
 
         size = Path(output_path).stat().st_size
         return f"{warning}[{selected} via {backend}]\n\n{caption_note}Edited image saved to {output_path} ({size} bytes)"

@@ -2,7 +2,7 @@
 
 ## Checkpoint (2026-12-12) — Files in Remote (branch `feat/remote-files`, on top of `feat/local-api`; not released)
 
-**Last Known Good State:** In Remote, every tool runs on the desktop with the laptop's files, and results are saved on the laptop. All clients on a Mac use `127.0.0.1:8100` in every mode. Tested with two real servers on one Mac: stand-in models for the failure cases, and real ones for image, edit, vision, speech, transcription, review and search.
+**Last Known Good State:** In Remote, every tool runs on the desktop with the laptop's files, and results are saved on the laptop. All clients on a Mac use `127.0.0.1:8100` in every mode. Tested with two real servers on one Mac: stand-in models for the failure cases, and real ones for image, edit, vision, speech, transcription, review and search. Also fixed: an image saved over an existing file now replaces it (mflux saved `name_1.png`, and the old file was reported).
 
 **Not tested:** between two Macs over Tailscale, and the menu bar changes in the running app.
 
