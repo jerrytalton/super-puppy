@@ -6,6 +6,7 @@ import io
 import json
 import socket
 import struct
+import threading
 import zlib
 from base64 import b64decode
 from concurrent.futures import ThreadPoolExecutor
@@ -162,7 +163,7 @@ class TestRefusals:
         ("edit", {"image": [("a.png", b"x"), ("b.png", b"y")]}, "Send one file as 'image'"),
         ("edit", {"image": ("a.png", b"not an image")}, "a.png can't be read as an image"),
         ("speech", {"speed": 1.5}, "speed"), ("speech", {"instructions": "whisper"}, "instructions isn't supported"),
-        ("speech", {"response_format": "pcm"}, "mp3 or wav"), ("speech", {"voice": {"id": "v1"}}, "voice must be a name"),
+        ("speech", {"response_format": "pcm"}, "mp3 or wav"), ("speech", {"response_format": "MP3"}, "not MP3"), ("speech", {"voice": {"id": "v1"}}, "voice must be a name"),
         ("text", {"response_format": "srt"}, "must be json or text"), ("text", {"prompt": "names"}, "prompt isn't"),
         ("text", {"file": ("blob", b"x")}, "must end in its type"), ("text", {"stream": True}, "stream must be false"),
         ("text", {"model": "acme/cohere-transcribe"}, "needs the speech's language"),
@@ -215,7 +216,22 @@ class TestBetweenMacs:
         reply = client_for(laptop).images.with_raw_response.edit(image=io.BytesIO(png()), prompt="b")
         assert b64decode(reply.parse().data[0].b64_json) == b"drawn:b"
         assert reply.headers["x-sp-served-by"] == "little-mac"
-        assert "big-mac didn't answer" in reply.headers["x-sp-fallback-reason"]
+        assert "big-mac couldn't take it" in reply.headers["x-sp-fallback-reason"]
+
+    def test_work_the_desktop_had_begun_isnt_done_again(self, laptop):
+        with socket.create_server(("127.0.0.1", 0)) as listener:
+            def desktop() -> None:
+                connection, _ = listener.accept()
+                with connection:
+                    connection.recv(1 << 16)
+                    connection.sendall(b"HTTP/1.1 200 OK\r\n\r\n\n\n")
+            threading.Thread(target=desktop, daemon=True).start()
+            laptop.route(state="remote", desktop_name="big-mac",
+                         desktop_url=f"http://127.0.0.1:{listener.getsockname()[1]}")
+            with pytest.raises(openai.APIStatusError, match="broke off while it was working") as error:
+                client_for(laptop).images.generate(prompt="x")
+        assert (error.value.status_code, error.value.code) == (502, "connection_lost")
+        assert not laptop.logged()
 
     def test_what_this_mac_doesnt_have_is_unavailable(self, laptop):
         laptop.route(state="fallback", desktop_name="big-mac", reason="big-mac is asleep")

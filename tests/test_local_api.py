@@ -522,7 +522,8 @@ class TestRemoteFailures:
         raw = client_for(broken).chat.completions.with_raw_response.create(model="general", messages=HI)
         assert raw.parse().model == "thinker:27b", "this Mac's pick, not the desktop's"
         assert raw.headers["x-sp-served-by"] == "little-mac"
-        assert "big-mac didn't answer" in raw.headers["x-sp-fallback-reason"]
+        assert raw.headers["x-sp-fallback-reason"].startswith(
+            ("big-mac couldn't take it (", "the connection to big-mac broke off ("))
 
     @pytest.mark.parametrize("broken", [(b"", False)], indirect=True)
     def test_an_exact_name_runs_here_only_if_its_the_same_model(self, broken):

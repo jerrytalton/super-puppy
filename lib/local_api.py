@@ -42,6 +42,7 @@ from lib.mac_to_mac import (
     FORWARDED_HEADER,
     HEARTBEAT_S,
     STREAM_END,
+    LostWhileWorking,
     NotServed,
     RemoteReply,
     ReplyLost,
@@ -58,6 +59,9 @@ _ALWAYS_FITS_TOKENS = 4096
 
 # The desktop turned the request down before doing any work on it.
 _COULD_NOT_START = ("model_unavailable", "backend_unreachable")
+
+# Minutes of work, for an image. Not repeated without being asked.
+_SLOW_WORK = {media.path for media in MEDIA.values()}
 
 _SERVED_BY = "x-sp-served-by"
 _FALLBACK_REASON = "x-sp-fallback-reason"
@@ -448,8 +452,14 @@ class LocalApi:
                         await caller.start(reply.status, there, len(whole))
                         await caller.write(whole)
                     return ""
+            except LostWhileWorking as error:
+                if path in _SLOW_WORK:
+                    raise ApiError(502, f"The connection to {route.desktop_name} broke off while it was working "
+                                        f"({error}). It may have finished there, so this wasn't run again.",
+                                   "connection_lost") from error
+                return f"the connection to {route.desktop_name} broke off ({error})"
             except NotServed as error:
-                return f"{route.desktop_name} didn't answer ({error})"
+                return f"{route.desktop_name} couldn't take it ({error})"
             except ReplyLost as error:
                 raise ApiError(502, f"The connection to {route.desktop_name} broke off during the "
                                     f"reply ({error}).", "connection_lost") from error

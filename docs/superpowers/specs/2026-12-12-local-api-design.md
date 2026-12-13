@@ -151,7 +151,8 @@ Requests wait their turn at the backend, as now. ds4 handles one at a time. Olla
 ### 5. Failures
 
 Chat and embeddings have no side effects, so anything that fails before the desktop's real status arrives can safely
-run here instead.
+run here instead. An image can take minutes, so once the desktop has begun images or audio, losing it is an error
+(`502`, `connection_lost`), as for Claude's tools.
 
 | What happens | Result |
 |---|---|

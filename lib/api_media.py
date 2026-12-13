@@ -68,7 +68,8 @@ class MediaCall:
 
 
 def _plain(value: object) -> str:
-    return str(value).lower()
+    """As a form would send it."""
+    return str(value).lower() if isinstance(value, bool) else str(value)
 
 
 def _check_options(route: MediaRoute, body: dict[str, Any]) -> None:

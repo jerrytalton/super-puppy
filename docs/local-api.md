@@ -116,13 +116,16 @@ one, send `expand_prompt: false` (`extra_body` in the Python client). Options th
 | `embedding` | Runs only if this Mac has the model the desktop was using. Otherwise `503` |
 
 The reply's headers say which Mac answered (`x-sp-served-by`) and, when it ran here unexpectedly, why
-(`x-sp-fallback-reason`). For images and audio, `x-sp-model` names the model. A stream whose first words took over 15 seconds doesn't have them. If the desktop drops out
-mid-reply, your app gets an error, not half an answer.
+(`x-sp-fallback-reason`). A stream whose first words took over 15 seconds doesn't have them. For images and audio,
+`x-sp-model` names the model.
+
+If the desktop drops out mid-reply, your app gets an error, not half an answer. The same goes for images and audio once
+the desktop has started on them: they aren't made twice unless your app asks again.
 
 ## Seeing what you use
 
-Each request is in the Activity page as `api-chat`, `api-embeddings`, `image`, `image_edit`, `tts` or `transcribe`. Its input and output tokens are in
-`~/.config/local-models/activity.db`, on the Mac that ran it. A streamed reply that ends early, at a `stop` or because
+Each request is in the Activity page as `api-chat`, `api-embeddings`, `image`, `image_edit`, `tts` or `transcribe`. A
+chat's or embedding's tokens are in `~/.config/local-models/activity.db`, on the Mac that ran it. A streamed reply that ends early, at a `stop` or because
 your app left, has no token counts, and no usage chunk. To name your app there, send the header
 `X-SP-App: my-app`:
 
