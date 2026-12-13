@@ -18,6 +18,7 @@ import json
 import logging
 import os
 import re
+import socket
 import subprocess
 import sys
 import tempfile
@@ -26,7 +27,7 @@ import time
 import uuid
 from collections import OrderedDict, defaultdict
 from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -36,7 +37,9 @@ from mcp.server.fastmcp.exceptions import ToolError
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from lib import activity
+from lib.api_requests import ApiError
 from lib.chat_replies import ds4_answer, mlx_answer, ollama_answer
+from lib.local_api import LocalApi, error_response
 from lib.image_prompts import needs_prompt_upsampling, upsampled_prompt, upsampler_request
 from lib.media_jobs import open_media_job_lock
 from lib.stt import transcribe_in_process
@@ -62,8 +65,10 @@ from lib.models import (
     LLM_BACKENDS,
     ollama_sampling,
     MCP_PREFS_FILE,
+    MCP_ROUTE_FILE,
     MLX_SERVER_CONFIG,
     NETWORK_CONF,
+    PROFILES_FILE,
     active_params_b,
     ollama_total_params_b,
     cohere_language,
@@ -350,6 +355,10 @@ class BearerAuthMiddleware(BaseHTTPMiddleware):
                 with _session_lock:
                     _authenticated_sessions[new_sid] = None
             return response
+        if path.startswith("/v1/"):
+            return error_response(ApiError(
+                401, "Wrong or missing API key. Use this Mac's Super Puppy token, "
+                     "which is in ~/.config/local-models/mcp_auth_token.", "invalid_api_key"))
         return JSONResponse({"error": "unauthorized"}, status_code=403)
 
 # ── GPU activity tracking ────────────────────────────────────────────
@@ -371,10 +380,16 @@ _server_start_time = time.time()
 class _gpu_request:
     """Context manager to track active GPU requests per backend."""
 
-    def __init__(self, backend: str, description: str):
+    def __init__(self, backend: str, description: str, *, source: str = "mcp",
+                 machine: str = "", app: str = ""):
         self.backend = backend
         self.description = description
+        self.source = source
+        self.machine = machine
+        self.app = app
         self.started = 0.0
+        self.input_tokens = 0
+        self.output_tokens = 0
 
     def __enter__(self):
         self.started = time.time()
@@ -382,7 +397,8 @@ class _gpu_request:
         # by identity. Filtering by description would also remove other
         # concurrent calls with the same tool:model pair and desync the
         # list against the counter.
-        self.entry = {"description": self.description, "started": self.started}
+        self.entry = {"description": self.description, "started": self.started,
+                      "source": self.source}
         with _gpu_lock:
             _gpu_active[self.backend] += 1
             _gpu_active_details[self.backend].append(self.entry)
@@ -391,7 +407,8 @@ class _gpu_request:
     def __exit__(self, exc_type, exc_val, _tb):
         completed_at = time.time()
         elapsed_ms = int((completed_at - self.started) * 1000)
-        status = "error" if exc_type else "ok"
+        status = ("ok" if exc_type is None
+                  else "cancelled" if issubclass(exc_type, asyncio.CancelledError) else "error")
         tool = self.description.split(":")[0]
         model = ":".join(self.description.split(":")[1:])
         with _gpu_lock:
@@ -411,12 +428,29 @@ class _gpu_request:
                 _request_history.pop(0)
             _request_stats[tool] = _request_stats.get(tool, 0) + 1
         activity.log_request(
-            tool=tool, model=model, backend=self.backend, source="mcp",
+            tool=tool, model=model, backend=self.backend, source=self.source,
             status=status, duration_ms=elapsed_ms,
             started_at=self.started, completed_at=completed_at,
             error_msg=str(exc_val) if exc_val else None,
-            machine=_current_client() or "unknown-client",
+            machine=self.machine or _current_client() or "unknown-client",
+            input_tokens=self.input_tokens, output_tokens=self.output_tokens, app=self.app,
         )
+
+
+@contextmanager
+def _forwarded_request(description: str):
+    """Count a request the desktop is running for this Mac, so an update waits
+    for it. The desktop logs it."""
+    entry = {"description": description, "started": time.time(), "source": "api"}
+    with _gpu_lock:
+        _gpu_active["desktop"] += 1
+        _gpu_active_details["desktop"].append(entry)
+    try:
+        yield
+    finally:
+        with _gpu_lock:
+            _gpu_active["desktop"] -= 1
+            _gpu_active_details["desktop"].remove(entry)
 
 
 def _gpu_contention_warning(backend: str) -> str:
@@ -466,6 +500,14 @@ _jobs: dict[str, dict] = {}  # job_id -> {task, status, result, model, created}
 _JOB_TTL = 3600  # expire uncollected jobs after 1 hour
 
 
+def _mlx_can_chat(model_path: str) -> bool:
+    """Whether a model from the MLX settings is on disk and takes chats. They
+    also list models the MLX server would download on first use: glm-5.2,
+    418GB, on Macs that could never run it."""
+    config = read_newest_hf_config(model_path)
+    return bool(config) and config.get("model_type") != "whisper"
+
+
 async def discover_models():
     """Query Ollama, MLX, and ds4 for available models and capabilities."""
     models = {}
@@ -496,6 +538,7 @@ async def discover_models():
                 details = m.get("details", {})
                 mi = {}
                 ctx, has_vision = 0, False
+                capabilities: list[str] = []
                 expert_count, expert_used = None, None
                 family = ""
                 expert_ffn, embed_len, block_count = 0, 0, 0
@@ -507,6 +550,7 @@ async def discover_models():
                     )
                     mi = show.json().get("model_info", {})
                     family = show.json().get("details", {}).get("family", "")
+                    capabilities = show.json().get("capabilities") or []
                     has_vision = model_has_vision(
                         name, ollama_model_info=mi,
                         ollama_projector_info=show.json().get("projector_info"))
@@ -539,6 +583,7 @@ async def discover_models():
                     "active_params_b": round(ab),
                     "context": ctx,
                     "vision": has_vision,
+                    "capabilities": capabilities,
                 }
                 # A failed show leaves the entry degraded (no context, no
                 # vision); caching it would keep it degraded until restart.
@@ -587,6 +632,7 @@ async def discover_models():
                     "vision": model_has_vision(
                         model_path,
                         hf_config=read_newest_hf_config(model_path)),
+                    "can_chat": mid not in _mlx_cfg_map or _mlx_can_chat(model_path),
                 }
             _note_backend_reachability("mlx", True)
         except Exception as e:
@@ -610,6 +656,7 @@ async def discover_models():
                 "context": 0,
                 "vision": model_has_vision(
                     mp, hf_config=read_newest_hf_config(mp)),
+                "can_chat": _mlx_can_chat(mp),
             }
 
         # ds4 (glm-5.2, 512GB tier). Its /v1/models returns no params/vision
@@ -2464,6 +2511,9 @@ async def _gpu_status(request):
                 ],
             },
         }
+    with _gpu_lock:
+        for backend, count in _gpu_active.items():
+            data.setdefault(backend, {"active": count})
     try:
         async with httpx.AsyncClient(timeout=2) as client:
             await client.get(f"{MLX_URL}/v1/models")
@@ -2496,6 +2546,7 @@ async def _activity_status(request):
                 active.append({
                     "description": e["description"],
                     "backend": backend,
+                    "source": e["source"],
                     "started": e["started"],
                     "elapsed_ms": int((now - e["started"]) * 1000),
                 })
@@ -2536,6 +2587,28 @@ def _build_uvicorn_config(app, host, port, log_level):
     )
 
 
+def _active_profile_picks() -> dict[str, str]:
+    """What each job means. Not the preferences file: behind each pick it
+    keeps the picks of earlier profiles."""
+    try:
+        data = json.loads(PROFILES_FILE.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return {}
+    return (data.get("profiles", {}).get(data.get("active")) or {}).get("tasks", {})
+
+
+def _local_api() -> LocalApi:
+    return LocalApi(
+        models=lambda: _models, picks=_active_profile_picks,
+        track=lambda backend, description, machine, app: _gpu_request(
+            backend, description, source="api", machine=machine, app=app),
+        track_forwarded=_forwarded_request,
+        backends={"ollama": OLLAMA_URL, "mlx": MLX_URL, "ds4": DS4_URL},
+        token=MCP_AUTH_TOKEN, route_file=MCP_ROUTE_FILE,
+        machine=_validated_client(socket.gethostname().split(".")[0]) or "this-mac",
+        valid_name=_validated_client)
+
+
 def main():
     asyncio.run(_startup())
     if MCP_AUTH_TOKEN:
@@ -2546,6 +2619,7 @@ def main():
         app.routes.append(Route("/gpu", _gpu_status))
         app.routes.append(Route("/activity", _activity_status))
         app.routes.append(Route("/api/mcp-models", _mcp_models))
+        app.routes.extend(_local_api().routes())
         config = _build_uvicorn_config(
             app, mcp.settings.host, mcp.settings.port,
             mcp.settings.log_level.lower())

@@ -64,6 +64,8 @@ _MCP_IMPORT_STUBS = {
         "mcp.server.transport_security",
         "starlette", "starlette.middleware", "starlette.middleware.base",
         "starlette.responses",
+        # Runs with its real dependencies in test_local_api.py.
+        "lib.local_api",
         "torch", "sentence_transformers",
         "anyio",
     )

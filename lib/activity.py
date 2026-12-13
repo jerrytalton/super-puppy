@@ -52,7 +52,10 @@ def init_db() -> None:
             duration_ms INTEGER NOT NULL,
             started_at REAL NOT NULL,
             completed_at REAL NOT NULL,
-            machine TEXT NOT NULL DEFAULT ''
+            machine TEXT NOT NULL DEFAULT '',
+            input_tokens INTEGER NOT NULL DEFAULT 0,
+            output_tokens INTEGER NOT NULL DEFAULT 0,
+            app TEXT NOT NULL DEFAULT ''
         )
     """)
     version = conn.execute("PRAGMA user_version").fetchone()[0]
@@ -68,6 +71,19 @@ def init_db() -> None:
         conn = _connect()
         conn.execute("PRAGMA user_version = 2")
         conn.commit()
+    # The MCP and profile servers start together after an update. Without the
+    # lock both find a column missing, and the second to add it crashes.
+    conn.commit()
+    conn.execute("BEGIN IMMEDIATE")
+    # By column, not by version: an unmerged branch already gave some Macs'
+    # databases the token columns and version 3. log_request hides its errors,
+    # so a missing column would end all logging without a sign.
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(requests)")}
+    for column, kind in (("input_tokens", "INTEGER NOT NULL DEFAULT 0"),
+                         ("output_tokens", "INTEGER NOT NULL DEFAULT 0"),
+                         ("app", "TEXT NOT NULL DEFAULT ''")):
+        if column not in cols:
+            conn.execute(f"ALTER TABLE requests ADD COLUMN {column} {kind}")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_completed_at ON requests(completed_at)")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_tool ON requests(tool)")
     conn.execute("""
@@ -101,15 +117,18 @@ def log_request(
     completed_at: float,
     error_msg: str | None = None,
     machine: str = "",
+    input_tokens: int = 0,
+    output_tokens: int = 0,
+    app: str = "",
 ) -> None:
     try:
         conn = _connect()
         conn.execute(
             "INSERT INTO requests (tool, model, backend, source, status, error_msg, "
-            "duration_ms, started_at, completed_at, machine) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "duration_ms, started_at, completed_at, machine, input_tokens, output_tokens, app) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (tool, model, backend, source, status, error_msg, duration_ms,
-             started_at, completed_at, machine),
+             started_at, completed_at, machine, input_tokens, output_tokens, app),
         )
         conn.commit()
         conn.close()

@@ -146,10 +146,10 @@ nav a.active { color: #fff; background: var(--accent); }
   font-size: 11px; font-weight: 600;
   background: var(--surface2); color: var(--text3);
 }
-.source-mcp { background: #f3e8fd; color: #7c3aed; }
+.source-mcp, .source-api { background: #f3e8fd; color: #7c3aed; }
 .source-playground { background: #fef3c7; color: #b45309; }
 @media (prefers-color-scheme: dark) {
-  .source-mcp { background: #2d1b4e; color: #a78bfa; }
+  .source-mcp, .source-api { background: #2d1b4e; color: #a78bfa; }
   .source-playground { background: #3d2c0a; color: #fbbf24; }
 }
 
@@ -382,7 +382,7 @@ function render(data) {
       const color = r.backend === 'ollama' ? 'var(--green)'
                   : r.backend === 'ds4' ? '#b07aa1'
                   : 'var(--accent)';
-      const src = r.source === 'playground' ? 'playground' : 'mcp';
+      const src = ['playground', 'api'].includes(r.source) ? r.source : 'mcp';
       return `<div class="active-card">
         <div class="active-dot" style="background:${color}"></div>
         <div class="active-info">
