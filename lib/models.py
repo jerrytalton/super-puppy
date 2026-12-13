@@ -23,6 +23,8 @@ CONFIG_DIR = Path(os.environ.get("SP_CONFIG_DIR") or "~/.config/local-models").e
 PROFILES_FILE = CONFIG_DIR / "profiles.json"
 MCP_PREFS_FILE = CONFIG_DIR / "mcp_preferences.json"
 MODEL_PREFS_FILE = CONFIG_DIR / "model_preferences.json"
+# Where the local API's requests should run. Written by the menu bar.
+MCP_ROUTE_FILE = CONFIG_DIR / "mcp_route.json"
 NETWORK_CONF = CONFIG_DIR / "network.conf"
 # Gated repos whose "Accept a model license" notice this Mac has shown.
 LICENSE_NOTICES_FILE = CONFIG_DIR / "license_notices.json"
@@ -435,11 +437,11 @@ def activate_profile(name: str) -> None:
     if profile is None:
         raise ValueError(f"no profile named {name!r} in {PROFILES_FILE}")
     prefs = json.loads(MCP_PREFS_FILE.read_text()) if MCP_PREFS_FILE.exists() else {}
-    _replace_json(PROFILES_FILE, {**data, "active": name})
-    _replace_json(MCP_PREFS_FILE, merge_profile_picks(prefs, profile))
+    replace_json(PROFILES_FILE, {**data, "active": name})
+    replace_json(MCP_PREFS_FILE, merge_profile_picks(prefs, profile))
 
 
-def _replace_json(path: Path, data: dict) -> None:
+def replace_json(path: Path, data: dict) -> None:
     # The menu bar and the profile server read these files at any moment.
     staged = path.with_name(f"{path.name}.{os.getpid()}.tmp")
     staged.write_text(json.dumps(data, indent=2))

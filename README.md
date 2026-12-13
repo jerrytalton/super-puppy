@@ -37,62 +37,31 @@ start-local-models
 
 ### Standard APIs
 
-Once Super Puppy is running, any application that speaks OpenAI or Ollama can use your local models.
+Any application that speaks OpenAI can use your models at one address, the same on every Mac. On a laptop it uses the server's models when it can reach them, and the laptop's own when it can't:
 
-**Ollama API** (port 11434) — chat, generation, embeddings:
+```python
+import os
+from openai import OpenAI
+
+client = OpenAI(base_url="http://127.0.0.1:8100/v1", api_key=os.environ["SP_MCP_TOKEN"])
+
+response = client.chat.completions.create(
+    model="code",  # a job from your profile, or an exact model name
+    messages=[{"role": "user", "content": "hello"}],
+)
+```
+
+Chat, streaming, tool calls, structured output, images in messages and embeddings work. The key is your Super Puppy token, in `~/.config/local-models/mcp_auth_token`. See the [Local API guide](docs/local-api.md).
+
+Each Mac's own backends also answer directly, for that Mac's models only and without a key: **Ollama** on port 11434, **MLX** on port 8000 (not running while a laptop uses the server), and glm-5.2 through [ds4](https://github.com/antirez/ds4) on port 8002 (512GB tier):
 
 ```bash
-curl http://localhost:11434/api/generate -d '{"model":"qwen3.5","prompt":"hello"}'
-
 curl http://localhost:11434/api/chat -d '{
-  "model": "qwen3.5",
+  "model": "qwen3.8:27b",
   "messages": [{"role":"user","content":"explain quicksort"}]
 }'
 
-curl http://localhost:11434/api/embed -d '{"model":"all-minilm","input":"search query"}'
-```
-
-**OpenAI-compatible API** (port 8000) — MLX models via the standard OpenAI client:
-
-```python
-from openai import OpenAI
-
-client = OpenAI(base_url="http://localhost:8000/v1", api_key="unused")
-
-response = client.chat.completions.create(
-    model="qwen3.5-fast",
-    messages=[{"role": "user", "content": "hello"}],
-)
-
-# Vision
-response = client.chat.completions.create(
-    model="qwen3.5-fast",
-    messages=[{
-        "role": "user",
-        "content": [
-            {"type": "text", "text": "What's in this image?"},
-            {"type": "image_url", "image_url": {"url": "file:///path/to/image.png"}},
-        ],
-    }],
-)
-```
-
-```bash
-curl http://localhost:8000/v1/chat/completions -H "Content-Type: application/json" -d '{
-  "model": "qwen3.5-fast",
-  "messages": [{"role":"user","content":"hello"}]
-}'
-
 curl http://localhost:8000/v1/models
-```
-
-On the 512GB tier, glm-5.2 is served by [ds4](https://github.com/antirez/ds4) with the same OpenAI-compatible API on port 8002 (localhost only):
-
-```bash
-curl http://localhost:8002/v1/chat/completions -H "Content-Type: application/json" -d '{
-  "model": "glm-5.2",
-  "messages": [{"role":"user","content":"hello"}]
-}'
 ```
 
 ### Playground
@@ -135,7 +104,7 @@ The installer asks whether this machine is the model server or a client. The ser
 | Environment | What happens |
 |-------------|-------------|
 | **Server** | All models run locally. Tailscale exposes APIs to clients. |
-| **Client (server reachable)** | Routes to server via Tailscale. The Models page and Playground show the server's settings; change them on the server. Claude's tools that use files are refused here: [switch to Local](docs/troubleshooting.md#this-tool-ran-on-another-mac-which-cant-open-your-files). |
+| **Client (server reachable)** | Claude's tools and the [Local API](docs/local-api.md) use the server's models, via Tailscale. The Models page and Playground show the server's settings; change them on the server. Claude's tools that use files are refused here: [switch to Local](docs/troubleshooting.md#this-tool-ran-on-another-mac-which-cant-open-your-files). |
 | **Client (server unreachable)** | Falls back to local models. |
 
 All remote access uses Tailscale — services bind to localhost and are proxied with automatic TLS. Both the MCP server and the Playground require bearer token authentication for remote requests. Re-run `./install.sh --reconfigure` to change the role or server hostname.

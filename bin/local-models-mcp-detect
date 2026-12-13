@@ -2,11 +2,9 @@
 #
 # Launches this Mac's local-models MCP server against its own backends.
 #
-# It never points at the desktop's: this server runs only when this Mac isn't
-# using the desktop's MCP (offline, forced local, or its token rejected), and
-# the desktop's MLX and Ollama aren't tailscale-served because they check no
-# token. Client mode reaches them through the desktop's MCP and profile
-# server, which do.
+# It never points at the desktop's: those aren't tailscale-served, because they
+# check no token. In Remote this server sends its API's requests to the
+# desktop's MCP server instead (lib/local_api.py), which does.
 
 set -euo pipefail
 

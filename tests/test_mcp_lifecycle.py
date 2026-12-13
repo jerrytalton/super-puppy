@@ -69,14 +69,14 @@ class TestStartMcpServerAdoptsHealthyOrphan:
         # lsof says pid 9999 holds 8100
         check_output = MagicMock(return_value="9999\n")
         # Health probe says it's our MCP
-        get_models = MagicMock(return_value=["qwen3.5", "tinyllama"])
+        healthy = MagicMock(return_value=True)
         # Spy on os.kill and Popen to assert they're never called
         os_kill = MagicMock()
         popen = MagicMock()
         configure_claude = MagicMock()
 
         with patch("app.menubar.subprocess.check_output", check_output), \
-             patch("app.menubar.get_mcp_models", get_models), \
+             patch("app.menubar.mcp_is_healthy", healthy), \
              patch("app.menubar.mcp_rejects_token", return_value=False), \
              patch("app.menubar.os.kill", os_kill), \
              patch("app.menubar.os.getpid", return_value=1), \
@@ -102,7 +102,7 @@ class TestStartMcpServerAdoptsHealthyOrphan:
         app = _mcp_app(ts_hostname="super-puppy",
                        desktop_fqdn="super-puppy.tail12345.ts.net")
         check_output = MagicMock(return_value="9999\n")
-        get_models = MagicMock(return_value=["qwen3.5"])  # healthy on localhost
+        healthy = MagicMock(return_value=True)
         os_kill = MagicMock()
         popen_proc = MagicMock(pid=12345)
         popen = MagicMock(return_value=popen_proc)
@@ -119,7 +119,7 @@ class TestStartMcpServerAdoptsHealthyOrphan:
             return cm
 
         with patch("app.menubar.subprocess.check_output", check_output), \
-             patch("app.menubar.get_mcp_models", get_models), \
+             patch("app.menubar.mcp_is_healthy", healthy), \
              patch("app.menubar.urllib.request.urlopen", side_effect=fake_urlopen), \
              patch("app.menubar.os.kill", os_kill), \
              patch("app.menubar.os.getpid", return_value=1), \
@@ -137,6 +137,57 @@ class TestStartMcpServerAdoptsHealthyOrphan:
         popen.assert_called_once()
         assert app._mcp_proc is popen_proc
 
+    def test_adopting_forgets_the_dead_server_it_replaces(self):
+        """Left in place, the dead one made every poll check the adopted
+        server again, and one slow answer got that server killed."""
+        dead = MagicMock()
+        dead.poll.return_value = 1
+        app = _mcp_app(_mcp_proc=dead)
+        healthy = MagicMock(side_effect=[True, False])
+        os_kill = MagicMock()
+        with patch("app.menubar.subprocess.check_output", return_value="9999\n"), \
+             patch("app.menubar.mcp_is_healthy", healthy), \
+             patch("app.menubar.mcp_rejects_token", return_value=False), \
+             patch("app.menubar.probe_port", return_value=True), \
+             patch("app.menubar.os.kill", os_kill), \
+             patch("app.menubar.subprocess.Popen", MagicMock()), \
+             patch.object(menubar.LocalModelsApp, "_configure_claude_mcp"):
+            app._start_mcp_server()
+            app._start_mcp_server()
+        assert healthy.call_count == 1
+        assert (9999, menubar.signal.SIGTERM) not in [c.args for c in os_kill.call_args_list]
+
+    def test_an_adopted_server_that_stopped_listening_is_replaced(self):
+        app = _mcp_app(_mcp_proc_pid=9999)
+        popen = MagicMock()
+        with patch("app.menubar.subprocess.check_output",
+                   side_effect=subprocess.CalledProcessError(1, ["lsof"])), \
+             patch("app.menubar.probe_port", return_value=False), \
+             patch("app.menubar.os.kill", MagicMock()), \
+             patch("app.menubar.subprocess.Popen", popen), \
+             patch("builtins.open", MagicMock()), \
+             patch.object(menubar.LocalModelsApp, "_configure_claude_mcp"):
+            app._start_mcp_server()
+        popen.assert_called_once()
+
+    def test_a_laptop_adopts_one_that_refuses_the_tailscale_host(self):
+        """Nothing is proxied to a laptop's server, so killing it over the
+        hostname would end its sessions for nothing."""
+        app = _mcp_app(desktop=False, ts_hostname="super-puppy",
+                       desktop_fqdn="super-puppy.tail12345.ts.net")
+        os_kill, popen = MagicMock(), MagicMock()
+        with patch("app.menubar.subprocess.check_output", return_value="9999\n"), \
+             patch("app.menubar.mcp_is_healthy", return_value=True), \
+             patch("app.menubar.mcp_rejects_token", return_value=False), \
+             patch("app.menubar.mcp_accepts_host", return_value=False), \
+             patch("app.menubar.os.kill", os_kill), \
+             patch("app.menubar.subprocess.Popen", popen), \
+             patch.object(menubar.LocalModelsApp, "_configure_claude_mcp"):
+            app._start_mcp_server()
+        assert app._mcp_proc_pid == 9999
+        os_kill.assert_not_called()
+        popen.assert_not_called()
+
     def test_orphan_that_rejects_our_token_is_not_adopted(self):
         """One still holding an old token answers the tokenless
         /api/mcp-models, but refuses this Mac's Claude clients and the menu
@@ -146,7 +197,7 @@ class TestStartMcpServerAdoptsHealthyOrphan:
         popen_proc = MagicMock(pid=12345)
         popen = MagicMock(return_value=popen_proc)
         with patch("app.menubar.subprocess.check_output", MagicMock(return_value="9999\n")), \
-             patch("app.menubar.get_mcp_models", MagicMock(return_value=["qwen3.5"])), \
+             patch("app.menubar.mcp_is_healthy", return_value=True), \
              patch("app.menubar.mcp_rejects_token", return_value=True), \
              patch("app.menubar.os.kill", os_kill), \
              patch("app.menubar.os.getpid", return_value=1), \
@@ -164,14 +215,14 @@ class TestStartMcpServerAdoptsHealthyOrphan:
         """lsof finds pid 9999, /api/mcp-models returns [] → SIGTERM, then spawn."""
         app = _mcp_app()
         check_output = MagicMock(return_value="9999\n")
-        get_models = MagicMock(return_value=[])  # not our MCP, or broken
+        healthy = MagicMock(return_value=False)  # not our MCP, or broken
         os_kill = MagicMock()
         popen_proc = MagicMock(pid=12345)
         popen = MagicMock(return_value=popen_proc)
         configure_claude = MagicMock()
 
         with patch("app.menubar.subprocess.check_output", check_output), \
-             patch("app.menubar.get_mcp_models", get_models), \
+             patch("app.menubar.mcp_is_healthy", healthy), \
              patch("app.menubar.os.kill", os_kill), \
              patch("app.menubar.os.getpid", return_value=1), \
              patch("app.menubar.subprocess.Popen", popen), \
@@ -221,7 +272,7 @@ class TestStartMcpServerAdoptsHealthyOrphan:
             return MagicMock(pid=12345)
 
         with patch("app.menubar.subprocess.check_output", check_output), \
-             patch("app.menubar.get_mcp_models", MagicMock(return_value=[])), \
+             patch("app.menubar.mcp_is_healthy", return_value=False), \
              patch("app.menubar.os.kill", MagicMock()), \
              patch("app.menubar.os.getpid", return_value=1), \
              patch("app.menubar.subprocess.Popen",
@@ -276,7 +327,7 @@ class TestStartMcpServerAdoptsHealthyOrphan:
         try:
             assert client.stdout.readline().strip() == "connected"
             with patch("app.menubar.subprocess.check_output", lsof_on_spare_port), \
-                 patch("app.menubar.get_mcp_models", return_value=[]), \
+                 patch("app.menubar.mcp_is_healthy", return_value=False), \
                  patch("app.menubar.os.kill", os_kill), \
                  patch("app.menubar.subprocess.Popen", MagicMock()), \
                  patch("app.menubar.time.sleep", MagicMock()), \
@@ -304,7 +355,7 @@ class TestStartMcpServerAdoptsHealthyOrphan:
         configure_claude = MagicMock()
 
         with patch("app.menubar.subprocess.check_output", check_output), \
-             patch("app.menubar.get_mcp_models", MagicMock(return_value=[])), \
+             patch("app.menubar.mcp_is_healthy", return_value=False), \
              patch("app.menubar.os.kill", os_kill), \
              patch("app.menubar.os.getpid", return_value=1), \
              patch("app.menubar.subprocess.Popen", popen), \
@@ -331,9 +382,8 @@ class _SyncThread:
 
 class TestToggleHandlersDoNotCallRestartMcp:
     """`_restart_mcp` does stop → sleep(1) → start. For Local↔Remote toggles
-    the sleep+restart wrapping is gratuitous: in the Remote case we just want
-    to stop the local server and re-point Claude; in the Local case we just
-    want to ensure the local server is running. Going via the full restart
+    the sleep+restart wrapping is gratuitous: either way we just want the
+    local server running and Claude pointed at the right Mac. Going via the full restart
     path adds an extra dead-window for any active connection, with no
     upside. Both handlers should call `_start_mcp_server` directly (which
     handles both modes correctly via the mode-detection branch at the top).

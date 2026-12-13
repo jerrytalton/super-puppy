@@ -2,6 +2,8 @@
 
 import importlib
 import sqlite3
+import subprocess
+import sys
 import time
 from pathlib import Path
 
@@ -313,3 +315,58 @@ def test_fleet_last_seen_is_server_stamped(tmp_path):
     t = time.time()
     activity.upsert_fleet_report("laptop", "v1", "client", [], "{}", t)
     assert abs(activity.query_fleet()["machines"][0]["last_seen"] - t) < 0.01
+
+
+OLD_COLUMNS = ("id INTEGER PRIMARY KEY AUTOINCREMENT, tool TEXT NOT NULL, model TEXT NOT NULL, "
+               "backend TEXT NOT NULL, source TEXT NOT NULL, status TEXT NOT NULL, error_msg TEXT, "
+               "duration_ms INTEGER NOT NULL, started_at REAL NOT NULL, completed_at REAL NOT NULL, "
+               "machine TEXT NOT NULL DEFAULT ''")
+
+
+def test_two_servers_can_update_the_same_database_at_once(tmp_db):
+    """After an update the MCP and profile servers start moments apart."""
+    for _ in range(10):
+        for leftover in tmp_db.parent.glob(f"{tmp_db.name}*"):
+            leftover.unlink()
+        with sqlite3.connect(str(tmp_db)) as db:
+            db.execute("PRAGMA journal_mode=WAL")
+            db.execute(f"CREATE TABLE requests ({OLD_COLUMNS})")
+            db.execute("PRAGMA user_version = 2")
+        start = time.time() + 0.5
+        servers = [subprocess.Popen(
+            [sys.executable, "-c", "import sys, time; sys.path.insert(0, sys.argv[1]); from lib import activity; "
+             "time.sleep(float(sys.argv[2]) - time.time()); activity.init_db()",
+             str(Path(__file__).resolve().parent.parent), str(start)], stderr=subprocess.PIPE, text=True)
+            for _ in range(2)]
+        for server in servers:
+            assert "OperationalError" not in server.communicate()[1]
+            assert server.returncode == 0
+
+
+@pytest.mark.parametrize("extra, version", [
+    (None, 0),
+    ("", 2),
+    # What an unmerged branch left on some Macs.
+    (", input_tokens INTEGER NOT NULL DEFAULT 0, output_tokens INTEGER NOT NULL DEFAULT 0", 3),
+], ids=["new", "last release", "unmerged branch"])
+def test_every_database_can_record_tokens_and_app(tmp_db, extra, version):
+    """log_request hides its errors, so a column missing from an older
+    database would end all logging without a sign."""
+    from lib import activity
+    if extra is not None:
+        tmp_db.unlink(missing_ok=True)
+        with sqlite3.connect(str(tmp_db)) as db:
+            db.execute(f"CREATE TABLE requests ({OLD_COLUMNS}{extra})")
+            db.execute("INSERT INTO requests (tool, model, backend, source, status, duration_ms, "
+                       "started_at, completed_at) VALUES ('local_vision','m','ollama','mcp','ok',1,?,?)",
+                       (time.time(), time.time()))
+            db.execute(f"PRAGMA user_version = {version}")
+    activity.init_db()
+    activity.init_db()
+    activity.log_request(tool="api-chat", model="m", backend="ollama", source="api", status="ok",
+                         duration_ms=1, started_at=1.0, completed_at=time.time(),
+                         input_tokens=7, output_tokens=5, app="my-app")
+    rows = sqlite3.connect(str(tmp_db)).execute(
+        "SELECT tool, input_tokens, output_tokens, app FROM requests ORDER BY id").fetchall()
+    assert rows[-1] == ("api-chat", 7, 5, "my-app")
+    assert len(rows) == (1 if extra is None else 2), "earlier requests are kept"

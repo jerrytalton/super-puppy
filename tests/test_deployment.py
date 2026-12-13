@@ -13,6 +13,7 @@ Covers:
 """
 
 import importlib.util
+import io
 import json
 import os
 import subprocess
@@ -967,13 +968,13 @@ class TestPostUpdateHealthCheck:
 class TestMcpRecentlyActive:
     def test_active_gpu_returns_true(self, app_instance):
         body = json.dumps({"ollama": {"active": 1}, "mlx": {"active": 0}}).encode()
-        mock_resp = type("R", (), {"read": lambda self: body})()
+        mock_resp = io.BytesIO(body)
         with patch("urllib.request.urlopen", return_value=mock_resp):
             assert app_instance._mcp_recently_active() is True
 
     def test_idle_gpu_returns_false(self, app_instance):
         body = json.dumps({"ollama": {"active": 0}, "mlx": {"active": 0}}).encode()
-        mock_resp = type("R", (), {"read": lambda self: body})()
+        mock_resp = io.BytesIO(body)
         with patch("urllib.request.urlopen", return_value=mock_resp):
             assert app_instance._mcp_recently_active() is False
 
@@ -999,7 +1000,7 @@ class TestMcpRecentlyActive:
             if not isinstance(req, urllib.request.Request) or \
                     req.get_header("Authorization") != "Bearer sekret":
                 raise urllib.error.HTTPError("http://127.0.0.1:8100/gpu", 403, "Forbidden", {}, None)
-            return type("R", (), {"read": lambda self: body})()
+            return io.BytesIO(body)
 
         with patch.object(menubar, "_AUTH_TOKEN", "sekret"), \
              patch("urllib.request.urlopen", side_effect=mcp_checking_the_token):
@@ -1011,6 +1012,17 @@ class TestMcpRecentlyActive:
 # ---------------------------------------------------------------------------
 
 class TestStayDown:
+    def test_quitting_in_remote_stops_this_macs_mcp_server(self, app_instance, tmp_path):
+        """It runs in Remote too, and nothing else would ever stop it."""
+        server = MagicMock()
+        server.poll.return_value = None
+        app_instance.__dict__.update(profile_server=None, servers_started=False, mode="client",
+                                     _mcp_proc=server)
+        with patch("os.path.expanduser", return_value=str(tmp_path / "stay_down")), \
+             patch("os._exit", side_effect=_exit_process), pytest.raises(_ProcessExit):
+            app_instance.quit_app(None)
+        server.terminate.assert_called_once()
+
     def test_quit_app_writes_stay_down(self, app_instance, tmp_path):
         marker = str(tmp_path / "stay_down")
         app_instance.profile_server = None

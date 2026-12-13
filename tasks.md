@@ -1,5 +1,17 @@
 # Super Puppy — Tasks
 
+## Checkpoint (2026-12-12) — Local API (branch `feat/local-api`; not released)
+
+**Last Known Good State:** Software on any Mac uses `http://127.0.0.1:8100/v1` in every mode: chat, streaming, tool calls, structured output, images in messages, embeddings. In Remote it runs on the desktop, else here. Tested with the real `openai` client over stand-ins, and over real Ollama and MLX models with two servers on one Mac, including cancels, over-long prompts and a desktop killed mid-reply. A fresh agent reviewed the code; its findings are fixed except two, noted below. A laptop's MCP server now runs in Remote too.
+
+ds4 was tested directly on the desktop: streamed tool calls and token counts work, `response_format` is ignored (so refused), and a prompt that's too long is refused.
+
+**Not tested:** between two Macs over Tailscale.
+
+**Next Step:** After release, from a laptop in Remote: `code`, `general`, `vision`, `embedding` through the API. Then step 3: files in Remote, and images and audio in the API.
+
+**Found, not fixed:** A streamed reply cut short by `stop` has no token counts (documented). Each time the desktop drops out and returns, `~/.claude.json` is rewritten twice, so a write by Claude at the same instant could be lost. The MCP tools' own Ollama chats (`chat_ollama`) don't send `truncate: false`, so a GGUF model given a prompt that's too long drops part of it and answers anyway.
+
 ## Checkpoint (2026-12-12) — Remote safety fixes (branch `fix/remote-file-safety`; not released)
 
 **Last Known Good State:** Two bugs in Remote. Switching to Local could SIGTERM a Claude session: the lookup for a running server on port 8100 also matched clients connected to it. And the desktop resolved a laptop's file paths on its own disk, so tools failed, saved to the wrong Mac, or read the wrong file; such calls are now refused with a message. Both tested with real processes.

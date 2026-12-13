@@ -53,7 +53,7 @@ JUNIT="$(mktemp -t sp-release-junit)"
 trap 'rm -f "$JUNIT"' EXIT
 uv run --with pytest --with flask --with pyyaml --with requests --with pillow \
     --with "mlx-audio[tts]==0.6.10" --with "mistral-common[audio]==1.13.1" \
-    --with "transformers==5.27.0" \
+    --with "transformers==5.27.0" --with "openai==3.68.0" \
     pytest tests/ -q -m "not slow and not e2e" --junitxml="$JUNIT"
 
 echo "== live coverage gate =="

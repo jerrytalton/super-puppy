@@ -29,6 +29,8 @@ The central coordinator. Launches via a native macOS app bundle (`SuperPuppy.app
 
 Persistent streamable-HTTP service on port 8100. Discovers models from Ollama, MLX, ds4, and laya at startup and every 30s after, so late-starting backends and newly pulled models appear without a restart. Exposes 18 tools (generation, vision, image, audio, video, embeddings, typed decisions via `local_decide`, etc.) as MCP resources. Requires bearer token auth — fails closed without a token — on every route but `/api/mcp-models` (the media models' names, read without the token by the menu bar on this Mac and by releases before v1.0.21 checking whether the desktop is up); `/gpu` and `/activity` needed none through v1.13.0. Session IDs are tracked per-connection.
 
+It also serves the local API (`lib/local_api.py`): `/v1/chat/completions`, `/v1/embeddings` and `/v1/models` at `http://127.0.0.1:8100/v1`, for software on that Mac. The server runs on every Mac in every mode. In Remote it passes API requests to the desktop's server (`lib/mac_to_mac.py`), and runs them on its own backends when the desktop can't. See the [guide](local-api.md) and the [design](superpowers/specs/2026-12-12-local-api-design.md).
+
 ### Profile server (`app/profile-server.py`)
 
 Flask app serving the Profiles UI and Playground. Fixed port 8101 on desktop, random port on laptop. The Playground is a PWA installable on phones/tablets. Bearer token auth required on every request except the static phone pages (Playground, Models, Activity, and the web app's manifest, service worker and icons), which hold no data and must load before a home-screen app can ask for its link; every `/api/` route requires it. Share links carry the token in the URL fragment, which never reaches the server, and the server's log redacts `token=`. There is no localhost shortcut, because `tailscale serve` forwards remote requests as if they came from `127.0.0.1`. The menu bar's WKWebView injects the token via `window.__SP_TOKEN__` and an `Authorization` header on the initial nav request. Refuses to start without `MCP_AUTH_TOKEN` (`SP_ALLOW_NO_AUTH=1` is the explicit dev/test escape hatch).
@@ -46,7 +48,7 @@ All services bind to `127.0.0.1`. Remote access uses Tailscale exclusively — n
 | 8100 | MCP server |
 | 8101 | Profile server / Playground |
 
-Ollama (11434) and MLX (8000) are internal-only too: neither checks a token, so serving them let any tailnet device run models without one. A client's profile server gets its model list from the desktop's profile server only (an empty list when that refuses or is unreachable) and forwards every model call there, and a client's own MCP server uses only its local backends. ds4-server (8002, glm-5.2 on the 512GB tier) is internal-only and never added to `tailscale serve`; remote clients reach glm-5.2 through the MCP server (8100) and profile server (8101). laya-server (8003, typed decisions) is likewise internal-only — but unlike ds4 it runs on every tier (it's ~1GB), resident only where it serves (server/offline mode, not on a client that routes decisions to the desktop).
+Ollama (11434) and MLX (8000) are internal-only too: neither checks a token, so serving them let any tailnet device run models without one. A client's profile server gets its model list from the desktop's profile server only (an empty list when that refuses or is unreachable) and forwards every model call there, and a client's own MCP server uses only its local backends, or sends local API requests to the desktop's MCP server. ds4-server (8002, glm-5.2 on the 512GB tier) is internal-only and never added to `tailscale serve`; remote clients reach glm-5.2 through the MCP server (8100) and profile server (8101). laya-server (8003, typed decisions) is likewise internal-only — but unlike ds4 it runs on every tier (it's ~1GB), resident only where it serves (server/offline mode, not on a client that routes decisions to the desktop).
 
 Both the MCP server and profile server enforce bearer token auth on every request except the few routes listed under each server above. There is no localhost shortcut: `tailscale serve` proxies remote requests as if they originated from `127.0.0.1`, so trusting the loopback address would silently bypass auth for any tailnet peer. Native `<img>`/`<audio>`/`<video>` elements that can't set headers may pass `?token=` on GETs only.
 
@@ -73,7 +75,7 @@ The MCP server reads the `X-SP-Client` header off each request (validated, `unkn
 | Mode | Condition | Behavior |
 |------|-----------|----------|
 | **Server** | `IS_SERVER=true` in network.conf | Runs all services locally. Tailscale exposes the MCP and profile servers when Remote Access is on. |
-| **Client** | Server reachable via Tailscale | Routes MCP requests to server. |
+| **Client** | Server reachable via Tailscale | Claude's MCP requests and the local API's go to the server. The Mac's own MCP server keeps running, to pass the API's on. |
 | **Offline** | Server unreachable | Falls back to local Ollama/MLX. |
 
 Clients discover the server by querying `tailscale status --json` for a peer matching the configured `TAILSCALE_HOSTNAME` (the menu bar app, `resolve_desktop_tailscale`). The MCP wrapper script (`bin/local-models-mcp-detect`) launches a Mac's own MCP server against its own backends only.
