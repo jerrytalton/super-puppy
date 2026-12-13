@@ -2,7 +2,7 @@
 
 Two real servers (tests/_two_macs.py). Each one's files are in a folder the
 other may not read, so a tool can only get a file's contents if they were sent.
-Speech and images come from stand-ins for mlx-audio and mflux.
+Speech and images come from the stand-ins for mlx-audio and mflux.
 """
 
 import json
@@ -26,42 +26,11 @@ import pytest
 from lib.tool_files import TOOL_INPUT_FILES
 from tests._two_macs import HEARTBEAT_S, SILENCE_LIMIT_S, TOKEN, Backend, Mac, ToolCaller, wait_for
 
-# Speech is the text and then the reference clip; a drawing is the prompt. So
-# a result shows what reached the desktop.
-STAND_INS = """
-import lib.models, lib.tts
-def speak(*, text, output_path, ref_audio=None, **_):
-    if text == "break":
-        raise RuntimeError("no audio came out")
-    clip = open(ref_audio, "rb").read() if ref_audio else b""
-    open(output_path, "wb").write(b"spoken:" + text.encode() + clip)
-lib.tts.synthesize_speech = speak
-picks = {"tts": ("stand-in-chatterbox", "mlx-audio"), "image_gen": ("stand-in", "mflux"),
-         "image_edit": ("stand-in", "mflux")}
-pick = lib.models.pick_model_from_prefs
-lib.models.pick_model_from_prefs = lambda task, *a, **k: picks.get(task) or pick(task, *a, **k)
-lib.models.mflux_installed = lambda _binary: True
-DRAW = [sys.executable, "-c", '''
-import pathlib, sys, time
-given = dict(zip(sys.argv[1::2], sys.argv[2::2]))
-if given["--prompt"] == "fail":
-    sys.exit("out of paint")
-if given["--prompt"] == "slow":
-    time.sleep(2)
-output = pathlib.Path(given["--output"])
-if output.exists():  # mflux never overwrites
-    output = output.with_name(output.stem + "_1" + output.suffix)
-output.write_bytes(b"drawn:" + given["--prompt"].encode())
-''']
-lib.models.mflux_command = lambda _model: (DRAW[0], DRAW[1:])
-edit = lib.models.mflux_edit_command
-lib.models.mflux_edit_command = lambda _model: type("Edit", (), dict(
-    binary=DRAW[0], extra_args=DRAW[1:], image_flag="--image-path", supports_strength=False))()
-"""
-
 MODELS = {"reader:27b": ["completion"], "seer:27b": ["completion", "vision"], "embedder:8b": ["embedding"]}
 PREFS = {task: ["reader:27b"] for task in ("code", "general", "reasoning", "long_context", "translation")} | {
-    "vision": ["seer:27b"], "embedding": ["embedder:8b"]}
+    "vision": ["seer:27b"], "embedding": ["embedder:8b"], "tts": ["acme/chatterbox"],
+    "image_gen": ["acme/painter"], "image_edit": ["acme/painter"]}
+MEDIA_MODELS = {"acme/chatterbox": "tts", "acme/painter": "image_gen"}
 
 
 @pytest.fixture(scope="module")
@@ -69,7 +38,7 @@ def old_folders():
     """What a killed server left in /tmp, and what a running one is using."""
     gone = subprocess.Popen([sys.executable, "-c", ""])
     gone.wait()
-    left, in_use = (Path(f"/tmp/sp-forwarded-{pid}-test") for pid in (gone.pid, os.getpid()))
+    left, in_use = (Path(f"/tmp/sp-files-{pid}-test") for pid in (gone.pid, os.getpid()))
     for folder in (left, in_use):
         (folder / "in").mkdir(parents=True)
     yield left, in_use
@@ -85,7 +54,7 @@ def macs(tmp_path_factory, old_folders):
     for name in ("big-mac", "little-mac"):
         folder = tmp_path_factory.mktemp(name)
         (folder / "mcp_preferences.json").write_text(json.dumps(PREFS))
-        both.append(Mac(name, folder, Backend("ollama", MODELS), nothing, nothing, {}, STAND_INS))
+        both.append(Mac(name, folder, Backend("ollama", MODELS), nothing, nothing, {}, MEDIA_MODELS))
     try:
         for mac in both:
             mac.wait()
@@ -122,7 +91,7 @@ def files(laptop):
 
 
 def forwarded_folders(mac: Mac) -> list[Path]:
-    return list(Path("/tmp").glob(f"sp-forwarded-{mac.server_pid()}-*"))
+    return list(Path("/tmp").glob(f"sp-files-{mac.server_pid()}-*"))
 
 
 def png() -> bytes:
@@ -139,7 +108,7 @@ class TestFilesTravel:
         notes.write_text("the laptop's words")
         reply = claude.text("local_summarize", file_paths=[str(notes)])
         assert f"--- {notes} ---\nthe laptop's words" in reply
-        assert "sp-forwarded" not in reply
+        assert "sp-files" not in reply
         assert desktop.ollama.asked and not laptop.ollama.asked
         assert wait_for(lambda: not forwarded_folders(desktop))
 
@@ -430,7 +399,7 @@ class TestBackgroundJobs:
         job = self.start(claude, prompt="think", context_files=[str(files / "a.txt")])
         laptop.route(state="local", desktop_name="big-mac", desktop_url=desktop.url)
         reply = self.collect(claude, job)
-        assert "context that travelled" in reply and "sp-forwarded" not in reply
+        assert "context that travelled" in reply and "sp-files" not in reply
         assert wait_for(desktop.logged) and desktop.logged()[0]["machine"] == "reading-mac"
 
     def test_started_here_and_collected_in_remote(self, desktop, laptop, claude):

@@ -15,7 +15,7 @@ import time
 import urllib.error
 import urllib.request
 import zlib
-from base64 import b64encode
+from base64 import b64decode, b64encode
 from pathlib import Path
 
 import pytest
@@ -115,6 +115,26 @@ def test_vision_sees_the_image(api):
         {"type": "text", "text": "What color is this? One word."},
         {"type": "image_url", "image_url": {"url": _red_square()}}]}])
     assert "red" in reply.choices[0].message.content.lower()
+
+
+def test_speech_can_be_heard(api):
+    _needs(api, "tts")
+    _needs(api, "transcription")
+    sound = api.audio.speech.create(model="tts", voice="nova", input="The library closes at nine tonight.")
+    heard = api.audio.transcriptions.create(model="transcription", file=("a.mp3", sound.content), language="en")
+    assert "library closes at" in heard.text
+
+
+def test_an_image_is_drawn_and_edited(api):
+    _needs(api, "image_gen")
+    _needs(api, "image_edit")
+    drawn = b64decode(api.images.generate(prompt="a yellow bicycle leaning on a wall").data[0].b64_json)
+    edited = api.images.edit(image=("a.png", drawn), prompt="make the bicycle blue").data[0].b64_json
+    _needs(api, "vision")
+    reply = api.chat.completions.create(model="vision", messages=[{"role": "user", "content": [
+        {"type": "text", "text": "What color is the bicycle? One word."},
+        {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{edited}"}}]}])
+    assert "blue" in reply.choices[0].message.content.lower()
 
 
 def test_embeddings_put_like_with_like(api):

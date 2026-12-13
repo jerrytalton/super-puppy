@@ -111,13 +111,13 @@ class TestNamingAModel:
             ask(desktop, name)
         assert not desktop.ollama.chats()
 
-    @pytest.mark.parametrize("name", ["big-chat", "small-speech"])
-    def test_an_mlx_model_it_would_have_to_download_or_cant_chat_isnt_offered(self, desktop, name):
+    @pytest.mark.parametrize("name", ["big-chat", "whisper-small"])
+    def test_an_mlx_model_it_would_have_to_download_or_that_cant_chat_is_refused(self, desktop, name):
         with pytest.raises(openai.NotFoundError):
             ask(desktop, name)
         assert not desktop.mlx.chats()
         assert ask(desktop, "small-chat")[2] == "small-chat"
-        assert name not in {m.id for m in client_for(desktop).models.list()}
+        assert "big-chat" not in {m.id for m in client_for(desktop).models.list()}
 
     @pytest.mark.parametrize("job", ["long_context", "translation"])
     def test_a_job_without_its_model_is_an_error(self, desktop, job):

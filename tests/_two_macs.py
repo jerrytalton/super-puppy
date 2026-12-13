@@ -20,6 +20,41 @@ REPO = Path(__file__).resolve().parent.parent
 TOKEN = "two-macs-test-token"
 HEARTBEAT_S, SILENCE_LIMIT_S = 0.3, 1.2
 
+# Stand-ins for mlx-audio, mflux and the models they'd download. Speech is the
+# text and then the reference clip, a drawing is the prompt, and a transcript
+# is what the recording holds. So a result shows what reached the Mac.
+_MEDIA_STAND_INS = """
+import lib.hf_scanner, lib.models, lib.stt, lib.tts
+lib.hf_scanner.scan_hf_cache = lambda *_: [
+    dict(name=name, task=task, total_params_b=1, model_type="cohere_asr_v2" if "cohere" in name else "")
+    for name, task in MEDIA_MODELS.items()]
+def speak(*, text, output_path, voice, ref_audio=None, **_):
+    print("voice:", voice, flush=True)
+    if text == "break":
+        raise RuntimeError("no audio came out")
+    clip = open(ref_audio, "rb").read() if ref_audio else b""
+    open(output_path, "wb").write(b"spoken:" + text.encode() + clip)
+lib.tts.synthesize_speech = speak
+lib.stt.transcribe_in_process = lambda *, model, audio_path, language: (
+    f"{language}: " + open(audio_path, encoding="utf-8").read())
+lib.models.mflux_installed = lambda _binary: True
+DRAW = [sys.executable, "-c", '''
+import pathlib, sys, time
+given = dict(zip(sys.argv[1::2], sys.argv[2::2]))
+if given["--prompt"] == "fail":
+    sys.exit("out of paint")
+if given["--prompt"] == "slow":
+    time.sleep(2)
+output = pathlib.Path(given["--output"])
+if output.exists():  # mflux never overwrites
+    output = output.with_name(output.stem + "_1" + output.suffix)
+output.write_bytes(b"drawn:" + given["--prompt"].encode())
+''']
+lib.models.mflux_command = lambda _model: (DRAW[0], DRAW[1:])
+lib.models.mflux_edit_command = lambda _model: type("Edit", (), dict(
+    binary=DRAW[0], extra_args=DRAW[1:], image_flag="--image-path", supports_strength=False))()
+"""
+
 
 class Backend:
     """Ollama, MLX and ds4 in one server: they're told apart by port."""
@@ -43,8 +78,12 @@ class Backend:
                 backend.get(self)
 
             def do_POST(self):
-                body = json.loads(self.rfile.read(int(self.headers["content-length"])))
-                backend.post(self, body)
+                body = self.rfile.read(int(self.headers["content-length"]))
+                if self.path == "/v1/audio/transcriptions":
+                    backend.asked.append((self.path, body))
+                    backend.send(self, {"text": " whisper heard it"})
+                else:
+                    backend.post(self, json.loads(body))
 
         self._server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         self._server.daemon_threads = True
@@ -175,7 +214,7 @@ class Mac:
     """One Mac's MCP server, with its own settings and activity log."""
 
     def __init__(self, name: str, folder: Path, ollama: Backend, mlx: Backend, ds4: Backend,
-                 picks: dict[str, str], stand_ins: str = ""):
+                 picks: dict[str, str], media_models: dict[str, str] | None = None):
         self.name = name
         self.folder = folder
         self.ollama, self.mlx, self.ds4 = ollama, mlx, ds4
@@ -190,11 +229,12 @@ class Mac:
         launcher.write_text(
             f"import runpy, socket, sys; sys.path.insert(0, {str(REPO)!r})\n"
             f"import lib.mac_to_mac as m; m.HEARTBEAT_S, m.SILENCE_LIMIT_S = {HEARTBEAT_S}, {SILENCE_LIMIT_S}\n"
-            f"socket.gethostname = lambda: {name!r}\n{stand_ins}\n"
+            f"socket.gethostname = lambda: {name!r}\n"
+            f"MEDIA_MODELS = {media_models or {}!r}\n{_MEDIA_STAND_INS}\n"
             f"runpy.run_path({str(REPO / 'mcp/local-models-server.py')!r}, run_name='__main__')\n")
         # The MLX server's settings list models it could download as well.
         here = folder / "models"
-        for model, kind in (("small-chat", "qwen3_5"), ("small-speech", "whisper")):
+        for model, kind in (("small-chat", "qwen3_5"), ("whisper-small", "whisper")):
             (here / model).mkdir(parents=True)
             (here / model / "config.json").write_text(json.dumps({"model_type": kind}))
         settings = folder / ".config/mlx-server/config.yaml"
@@ -203,7 +243,7 @@ class Mac:
             {"served_model_name": "glm-5.2", "model_path": "mlx-community/GLM-5.2-4bit"},
             {"served_model_name": "big-chat", "model_path": "mlx-community/not-downloaded"},
             {"served_model_name": "small-chat", "model_path": str(here / "small-chat")},
-            {"served_model_name": "small-speech", "model_path": str(here / "small-speech")}]}))
+            {"served_model_name": "whisper-small", "model_path": str(here / "whisper-small")}]}))
         self._log = open(folder / "server.log", "w+")
         self._process = subprocess.Popen(
             ["uv", "run", "--no-project", "--python", "3.12", "--with-requirements",

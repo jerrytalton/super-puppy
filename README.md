@@ -51,7 +51,7 @@ response = client.chat.completions.create(
 )
 ```
 
-Chat, streaming, tool calls, structured output, images in messages and embeddings work. The key is your Super Puppy token, in `~/.config/local-models/mcp_auth_token`. See the [Local API guide](docs/local-api.md).
+Chat, streaming, tool calls, structured output, vision, embeddings, image generation and editing, speech and transcription work. The key is your Super Puppy token, in `~/.config/local-models/mcp_auth_token`. See the [Local API guide](docs/local-api.md).
 
 Each Mac's own backends also answer directly, for that Mac's models only and without a key: **Ollama** on port 11434, **MLX** on port 8000 (not running while a laptop uses the server), and glm-5.2 through [ds4](https://github.com/antirez/ds4) on port 8002 (512GB tier):
 

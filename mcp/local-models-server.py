@@ -39,15 +39,23 @@ from mcp.types import CallToolResult, TextContent
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from lib import activity
-from lib.api_requests import ApiError
+from lib.api_media import MEDIA
+from lib.api_requests import ApiError, Target
 from lib.chat_replies import ds4_answer, mlx_answer, ollama_answer
 from lib.local_api import LocalApi, error_response, read_route
 from lib.mac_to_mac import LostWhileWorking, NotServed, ReplyLost
 from lib.image_prompts import needs_prompt_upsampling, upsampled_prompt, upsampler_request
 from lib.media_jobs import open_media_job_lock
 from lib.stt import transcribe_in_process
-from lib.tool_files import TOOL_INPUT_FILES, TOOL_OUTPUT_FILE, default_output_path, tool_call_uses_files
-from lib.tool_forwarding import ForwardedCalls, call_on_desktop, input_paths, remove_abandoned_folders
+from lib.private_folders import remove_abandoned_folders
+from lib.tool_files import (
+    AUDIO_EXTS,
+    TOOL_INPUT_FILES,
+    TOOL_OUTPUT_FILE,
+    default_output_path,
+    tool_call_uses_files,
+)
+from lib.tool_forwarding import ForwardedCalls, call_on_desktop, input_paths
 from lib.tts import synthesize_speech
 from lib.hf_scanner import (
     check_wan_snapshot_ready,
@@ -153,6 +161,9 @@ _THIS_MAC = (re.sub(r"[^A-Za-z0-9._-]", "-", socket.gethostname().split(".")[0])
 
 # The Mac a forwarded call came from. It has no MCP request to read that from.
 _forwarded_from: ContextVar[str] = ContextVar("forwarded_from", default="")
+
+# The Mac and app behind a tool that the local API is running.
+_api_caller: ContextVar[tuple[str, str] | None] = ContextVar("api_caller", default=None)
 
 
 class _LocalModelsMCP(FastMCP):
@@ -260,7 +271,7 @@ _ALLOWED_ROOTS: tuple[Path, ...] = _load_allowed_roots()
 
 
 _IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".tiff", ".tif"}
-_AUDIO_EXTS = {".wav", ".mp3", ".m4a", ".flac", ".ogg", ".webm", ".mp4"}
+_AUDIO_EXTS = AUDIO_EXTS
 _VIDEO_EXTS = {".mp4", ".mov", ".webm", ".mkv", ".avi", ".m4v"}
 
 # Tools that ingest the contents of arbitrary files (translate, summarize,
@@ -484,6 +495,8 @@ class _gpu_request:
 
     def __init__(self, backend: str, description: str, *, source: str = "mcp",
                  machine: str = "", app: str = ""):
+        if _api_caller.get():
+            source, (machine, app) = "api", _api_caller.get()
         self.backend = backend
         self.description = description
         self.source = source
@@ -2710,6 +2723,60 @@ def _active_profile_picks() -> dict[str, str]:
     return (data.get("profiles", {}).get(data.get("active")) or {}).get("tasks", {})
 
 
+class _ApiMediaTools:
+    """The image and audio tools, for the local API."""
+
+    def _jobs(self, name: object) -> set[str]:
+        info = _models.get(name) if isinstance(name, str) else None
+        if not info:
+            return set()
+        if info["backend"] == "mlx":
+            # The MLX server answers only to the names in its settings, which
+            # carry no task. One found in the Hugging Face cache does.
+            return {"transcription"} if "whisper" in name.lower() and not info.get("task") else set()
+        # Most image models are listed under one task and do both.
+        images = {"image_gen", "image_edit"}
+        return images if info.get("task") in images else {info.get("task")} & MEDIA.keys()
+
+    def names(self) -> list[str]:
+        return sorted(name for name in _models if self._jobs(name))
+
+    def find(self, job: str, requested: object, language: object) -> Target:
+        if requested != job:
+            if job not in self._jobs(requested):
+                raise ApiError(404, f"There is no model named '{requested}' for {MEDIA[job].path}. Use a name "
+                                    f"from /v1/models, or the job '{job}'.", "model_not_found")
+            name = str(requested)
+            if job == "transcription" and not transcription_model_handles(name, language):
+                raise ApiError(400, f"{name} needs the speech's language, as one of: "
+                                    f"{', '.join(sorted(COHERE_TRANSCRIBE_LANGUAGES))}. The job "
+                                    "'transcription' takes any language, or none.")
+            return Target(name, _models[name]["backend"], job)
+        try:
+            name, backend = pick_model(job, language=language)
+        except ValueError as error:
+            raise ApiError(503, str(error), "model_unavailable") from error
+        if job not in self._jobs(name):
+            # Without a pick for the job, pick_model settles for a chat model.
+            raise ApiError(503, f"The active profile has no model for the job '{job}'.", "model_unavailable")
+        return Target(name, backend, job)
+
+    async def run(self, tool: str, arguments: dict[str, Any], machine: str, app: str) -> str:
+        _api_caller.set((machine, app))
+        if tool == "local_speak" and tts_needs_reference_voice(arguments["model"]):
+            try:
+                tts_reference_voice(arguments["voice"])
+            except ValueError as error:
+                raise ApiError(400, str(error)) from error
+        text = await {"local_image": local_image, "local_image_edit": local_image_edit,
+                      "local_speak": local_speak, "local_transcribe": local_transcribe}[tool](**arguments)
+        if text.startswith("Error"):
+            unreachable = "cannot connect to" in text
+            raise ApiError(503 if unreachable else 502, text.removeprefix("Error: "),
+                           "backend_unreachable" if unreachable else "backend_error")
+        return text
+
+
 def _local_api() -> LocalApi:
     return LocalApi(
         models=lambda: _models, picks=_active_profile_picks,
@@ -2719,7 +2786,7 @@ def _local_api() -> LocalApi:
         backends={"ollama": OLLAMA_URL, "mlx": MLX_URL, "ds4": DS4_URL},
         token=MCP_AUTH_TOKEN, route_file=MCP_ROUTE_FILE,
         machine=_THIS_MAC,
-        valid_name=_validated_client)
+        valid_name=_validated_client, media=_ApiMediaTools())
 
 
 def main():

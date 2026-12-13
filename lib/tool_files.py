@@ -5,6 +5,8 @@ from __future__ import annotations
 import time
 from collections.abc import Mapping
 
+AUDIO_EXTS = {".wav", ".mp3", ".m4a", ".flac", ".ogg", ".webm", ".mp4"}
+
 # tool -> (the argument, what the files hold)
 TOOL_INPUT_FILES: dict[str, tuple[str, str]] = {
     "local_generate": ("context_files", "text"),

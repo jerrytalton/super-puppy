@@ -6,8 +6,10 @@ docs/superpowers/specs/2026-12-12-local-api-design.md
 """
 
 import asyncio
+import contextlib
 import json
 import logging
+import shutil
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import AbstractContextManager
 from dataclasses import dataclass
@@ -16,10 +18,13 @@ from typing import Any, Protocol
 
 import anyio
 import httpx
+from starlette.datastructures import UploadFile
+from starlette.exceptions import HTTPException
 from starlette.requests import Request
 from starlette.responses import JSONResponse
 from starlette.routing import Route
 
+from lib.api_media import MEDIA, Upload, media_reply, prepare_media
 from lib.api_requests import (
     JOBS,
     ApiError,
@@ -38,10 +43,12 @@ from lib.mac_to_mac import (
     HEARTBEAT_S,
     STREAM_END,
     NotServed,
+    RemoteReply,
     ReplyLost,
     reply_head,
     send_to_mac,
 )
+from lib.private_folders import new_private_folder
 
 # Reading a long prompt takes minutes, and requests queue behind each other.
 BACKEND_SILENCE_LIMIT_S = 1800
@@ -54,6 +61,7 @@ _COULD_NOT_START = ("model_unavailable", "backend_unreachable")
 
 _SERVED_BY = "x-sp-served-by"
 _FALLBACK_REASON = "x-sp-fallback-reason"
+_MODEL = "x-sp-model"
 
 
 class _DesktopError(ApiError):
@@ -73,6 +81,22 @@ class RequestRecord(Protocol):
 Track = Callable[[str, str, str, str], AbstractContextManager[RequestRecord]]
 
 
+class MediaTools(Protocol):
+    """The server's image and audio tools."""
+
+    def find(self, job: str, requested: object, language: object) -> Target:
+        """The model for a job, or the one an exact name means."""
+
+    def names(self) -> list[str]: ...
+
+    async def run(self, tool: str, arguments: dict[str, Any], machine: str, app: str) -> str:
+        """What the tool says when it worked. Otherwise raises ApiError."""
+
+
+# (request, route, why it isn't on the desktop) -> the model to use here
+Find = Callable[[dict[str, Any], "MacRoute", str], Target]
+
+
 @dataclass(frozen=True)
 class MacRoute:
     """Where the menu bar says requests should run."""
@@ -81,7 +105,6 @@ class MacRoute:
     desktop_name: str = ""
     desktop_url: str = ""
     embedding: str = ""   # the desktop's embedding model
-
 
     @property
     def why_not_desktop(self) -> str:
@@ -241,6 +264,36 @@ class Reply:
             work.result()
 
 
+async def _form(request: Request) -> dict[str, Any]:
+    """A multipart form's fields. `image[]` is how clients name a list."""
+    try:
+        form = await request.form()
+    except HTTPException as error:
+        raise ApiError(400, f"The form can't be read: {error.detail}") from error
+    body: dict[str, Any] = {}
+    for name in form:
+        values = [Upload(value.filename or "", await value.read()) if isinstance(value, UploadFile) else value
+                  for value in form.getlist(name)]
+        body[name.removesuffix("[]")] = values[0] if len(values) == 1 else values
+    return body
+
+
+async def _read_body(request: Request, raw: bytes) -> dict[str, Any]:
+    if request.headers.get("content-type", "").startswith("multipart/form-data"):
+        return await _form(request)
+    try:
+        body = json.loads(raw)
+    except ValueError:
+        body = None
+    if not isinstance(body, dict):
+        raise ApiError(400, "The request body must be a JSON object.")
+    if b"\\u" in raw:
+        # JavaScript that cuts a text in the middle of an emoji sends half
+        # of one, which can't be passed on. It becomes a question mark.
+        body = json.loads(json.dumps(body, ensure_ascii=False).encode("utf-8", "replace"))
+    return body
+
+
 async def _events(response: httpx.Response) -> AsyncIterator[dict[str, Any]]:
     """The chunks of a backend's stream. Split on newlines only: httpx's
     aiter_lines also splits on characters that are legal inside JSON text."""
@@ -273,7 +326,7 @@ class LocalApi:
     def __init__(self, *, models: Callable[[], dict[str, dict]], picks: Callable[[], dict[str, str]],
                  track: Track, track_forwarded: Callable[[str], AbstractContextManager[object]],
                  backends: dict[str, str], token: str, route_file: Path, machine: str,
-                 valid_name: Callable[[str], str]):
+                 valid_name: Callable[[str], str], media: MediaTools):
         self._models = models
         self._picks = picks
         self._track = track
@@ -283,18 +336,21 @@ class LocalApi:
         self._route_file = route_file
         self._machine = machine
         self._valid_name = valid_name
+        self._media = media
 
     def routes(self) -> list[Route]:
         return [Route("/v1/chat/completions", self._chat, methods=["POST"]),
                 Route("/v1/embeddings", self._embeddings, methods=["POST"]),
                 Route("/v1/models", self._list_models, methods=["GET"]),
+                *(Route(media.path, self._media_endpoint(job), methods=["POST"]) for job, media in MEDIA.items()),
                 Route("/v1/{path:path}", self._not_served,
                       methods=["GET", "POST", "DELETE", "PUT", "PATCH"])]
 
     async def _not_served(self, request: Request) -> JSONResponse:
         return error_response(ApiError(
-            404, f"{request.method} {request.url.path} isn't available. Super Puppy serves POST "
-                 "/v1/chat/completions, POST /v1/embeddings and GET /v1/models.", "not_found"))
+            404, f"{request.method} {request.url.path} isn't available. Super Puppy serves GET /v1/models, and "
+                 f"POST {', '.join(('/v1/chat/completions', '/v1/embeddings', *(m.path for m in MEDIA.values())))}.",
+            "not_found"))
 
     def _route_for(self, request: Request) -> MacRoute:
         return MacRoute() if FORWARDED_HEADER in request.headers else read_route(self._route_file)
@@ -302,30 +358,40 @@ class LocalApi:
     # ── Choosing where a request runs ────────────────────────────────
 
     async def _chat(self, request: Request):
-        return await self._serve(request, self._chat_here)
+        return await self._serve(request, self._chat_here, self._find_llm)
 
     async def _embeddings(self, request: Request):
-        return await self._serve(request, self._embeddings_here)
+        return await self._serve(request, self._embeddings_here, self._find_llm)
 
-    async def _serve(self, request: Request, run_here: Callable[..., Awaitable[None]]):
+    def _media_endpoint(self, job: str) -> Callable[[Request], Awaitable[Any]]:
+        def find(body: dict[str, Any], _route: MacRoute, _reason: str) -> Target:
+            return self._media.find(job, body.get("model") or job, body.get("language"))
+
+        async def endpoint(request: Request):
+            return await self._serve(request, self._media_here, find)
+        return endpoint
+
+    def _find_llm(self, body: dict[str, Any], route: MacRoute, reason: str) -> Target:
+        if reason and body.get("model") == "embedding":
+            # Vectors from two models can't be compared, and an app that
+            # stores them would mix them in one index.
+            return find_model(route.embedding or "embedding", self._models(), {})
+        return find_model(body.get("model"), self._models(), self._picks())
+
+    async def _serve(self, request: Request, run_here: Callable[..., Awaitable[None]], find: Find):
         raw = await request.body()
         try:
-            body = json.loads(raw)
-        except ValueError:
-            body = None
-        if not isinstance(body, dict):
-            return error_response(ApiError(400, "The request body must be a JSON object."))
-        if b"\\u" in raw:
-            # JavaScript that cuts a text in the middle of an emoji sends half
-            # of one, which can't be passed on. It becomes a question mark.
-            body = json.loads(json.dumps(body, ensure_ascii=False).encode("utf-8", "replace"))
+            body = await _read_body(request, raw)
+        except ApiError as error:
+            return error_response(error)
         who = (self._valid_name(request.headers.get("x-sp-client", "")) or self._machine,
                self._valid_name(request.headers.get("x-sp-app", "")))
         route = self._route_for(request)
         path = request.url.path
+        content_type = request.headers.get("content-type", "application/json")
 
-        async def here(caller: Caller, reason: str = "", missing_there: bool = False) -> None:
-            target = self._target_here(body.get("model"), route, reason)
+        async def here(caller: Caller, reason: str = "") -> None:
+            target = self._target_here(find, body, route, reason)
             headers = {_SERVED_BY: self._machine}
             if reason:
                 logging.warning("api: ran %s here: %s", target.name, reason)
@@ -336,34 +402,30 @@ class LocalApi:
             if route.state != "remote":
                 await here(caller, route.why_not_desktop)
                 return
-            reason = await self._run_on_desktop(caller, route, path, raw, body, who)
+            reason = await self._run_on_desktop(caller, route, path, (content_type, raw), body, who, find)
             if reason:
                 await here(caller, reason)
 
         return Reply(work, body.get("stream") is True and path.endswith("/completions"),
-                      FORWARDED_HEADER in request.headers, {_SERVED_BY: self._machine})
+                     FORWARDED_HEADER in request.headers, {_SERVED_BY: self._machine})
 
-    def _target_here(self, requested: object, route: MacRoute, reason: str) -> Target:
-        if not reason:
-            return find_model(requested, self._models(), self._picks())
+    def _target_here(self, find: Find, body: dict[str, Any], route: MacRoute, reason: str) -> Target:
         try:
-            if requested == "embedding":
-                # Vectors from two models can't be compared, and an app that
-                # stores them would mix them in one index.
-                return find_model(route.embedding or "embedding", self._models(), {})
-            return find_model(requested, self._models(), self._picks())
+            return find(body, route, reason)
         except ApiError as error:
-            if error.status == 400:
+            if not reason or error.status == 400:
                 raise
+            requested = body.get("model") or "the model it needs"
             wanted = route.embedding or "its embedding model" if requested == "embedding" else requested
             raise ApiError(503, f"{reason}, and {wanted} isn't available on this Mac.",
                            "model_unavailable") from error
 
-    async def _run_on_desktop(self, caller: Caller, route: MacRoute, path: str, raw: bytes,
-                              body: dict[str, Any], who: tuple[str, str]) -> str:
+    async def _run_on_desktop(self, caller: Caller, route: MacRoute, path: str, sent: tuple[str, bytes],
+                              body: dict[str, Any], who: tuple[str, str], find: Find) -> str:
         """Returns why the request should run on this Mac instead, or ""."""
         machine, app = who
-        headers = {"authorization": f"Bearer {self._token}", "x-sp-client": machine}
+        content_type, raw = sent
+        headers = {"authorization": f"Bearer {self._token}", "x-sp-client": machine, "content-type": content_type}
         if app:
             headers["x-sp-app"] = app
         with self._track_forwarded(f"{path}:{body.get('model')}"):
@@ -371,7 +433,7 @@ class LocalApi:
                 async with send_to_mac(route.desktop_url + path, raw, headers) as reply:
                     there = {**reply.headers, _SERVED_BY: route.desktop_name}
                     if reply.status >= 400:
-                        return await self._desktop_refusal(caller, route, body, reply, there)
+                        return await self._desktop_refusal(route, body, reply, there, find)
                     if reply.headers.get("content-type", "").startswith("text/event-stream"):
                         await caller.start(reply.status, there, None)
                         # Only whole events: what arrives can end inside one,
@@ -392,14 +454,14 @@ class LocalApi:
                 raise ApiError(502, f"The connection to {route.desktop_name} broke off during the "
                                     f"reply ({error}).", "connection_lost") from error
 
-    async def _desktop_refusal(self, caller: Caller, route: MacRoute, body: dict[str, Any],
-                               reply, headers: dict[str, str]) -> str:
+    async def _desktop_refusal(self, route: MacRoute, body: dict[str, Any], reply: RemoteReply,
+                               headers: dict[str, str], find: Find) -> str:
         error = json.loads(await reply.read())["error"]
         if error["code"] in _COULD_NOT_START:
             return f"{route.desktop_name} couldn't take it: {error['message']}"
         if error["code"] == "model_not_found":
             try:
-                find_model(body.get("model"), self._models(), self._picks())
+                find(body, route, "")
                 return f"{route.desktop_name} doesn't have {body.get('model')}"
             except ApiError:
                 pass
@@ -479,20 +541,44 @@ class LocalApi:
             record.input_tokens = reply["usage"]["prompt_tokens"]
         await _send_json(caller, reply, headers)
 
+    async def _media_here(self, caller: Caller, body: dict[str, Any], target: Target,
+                          who: tuple[str, str], headers: dict[str, str]) -> None:
+        job = str(target.job)
+        call = await asyncio.to_thread(prepare_media, job, body)
+        folder = new_private_folder()
+        try:
+            arguments = {**call.arguments, "model": target.name}
+            if call.given:
+                argument, name, data = call.given
+                (folder / name).write_bytes(data)
+                arguments[argument] = str(folder / name)
+            if call.result:
+                arguments["output_path"] = str(folder / call.result)
+            text = await self._media.run(MEDIA[job].tool, arguments, *who)
+            result = (folder / call.result).read_bytes() if call.result else b""
+        finally:
+            shutil.rmtree(folder, ignore_errors=True)
+        content_type, reply = media_reply(job, body, target, text, result)
+        await caller.start(200, {"content-type": content_type, **headers, _MODEL: target.name}, len(reply))
+        await caller.write(reply)
+
     # ── Listing models ───────────────────────────────────────────────
 
     def _models_here(self) -> list[dict[str, Any]]:
         table, picks = self._models(), self._picks()
-        entries = []
+        roots: dict[str, str] = {}
         for name in (*JOBS, *sorted(table)):
-            try:
+            with contextlib.suppress(ApiError):
                 target = find_model(name, table, picks)
-            except ApiError:
-                continue
-            if target.job or target.name == name:
-                entries.append({"id": name, "object": "model", "created": 0,
-                                "owned_by": self._machine, "root": target.name})
-        return entries
+                if target.job or target.name == name:
+                    roots[name] = target.name
+        for job in MEDIA:
+            with contextlib.suppress(ApiError):
+                # With a language, transcription uses the profile's pick.
+                roots[job] = self._media.find(job, job, "en").name
+        roots |= {name: name for name in self._media.names()}
+        return [{"id": name, "object": "model", "created": 0, "owned_by": self._machine, "root": root}
+                for name, root in roots.items()]
 
     async def _list_models(self, request: Request) -> JSONResponse:
         route = self._route_for(request)

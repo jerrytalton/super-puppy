@@ -34,9 +34,15 @@ The address is the same on every Mac and in every mode. The docs show it set per
 |---|---|
 | `POST /v1/chat/completions` | Streaming, tool calls, structured output, images in messages |
 | `POST /v1/embeddings` | |
+| `POST /v1/images/generations`, `/v1/images/edits` | One PNG per request, as `b64_json` |
+| `POST /v1/audio/speech`, `/v1/audio/transcriptions` | `mp3` by default; `json` or `text` |
 | `GET /v1/models` | Each job with the model it means now, then every model this API serves and the Mac it's on |
 
-Images and audio follow with the Files work. `/v1/responses`, which newer OpenAI libraries may use by default, is not
+Images and audio run the MCP tools' own code on files in a private folder, so both give the same results. They take
+the jobs `image_gen`, `image_edit`, `tts` and `transcription`. Options that can't be honored are refused, as in chat.
+In Remote the request goes to the desktop unchanged, form and all, like any other.
+
+`/v1/responses`, which newer OpenAI libraries may use by default, is not
 served at first; the docs say so, and the `404` names the chat route.
 
 ### Naming a model

@@ -29,7 +29,7 @@ The central coordinator. Launches via a native macOS app bundle (`SuperPuppy.app
 
 Persistent streamable-HTTP service on port 8100. Discovers models from Ollama, MLX, ds4, and laya at startup and every 30s after, so late-starting backends and newly pulled models appear without a restart. Exposes 18 tools (generation, vision, image, audio, video, embeddings, typed decisions via `local_decide`, etc.) as MCP resources. Requires bearer token auth — fails closed without a token — on every route but `/api/mcp-models` (the media models' names, read without the token by the menu bar on this Mac and by releases before v1.0.21 checking whether the desktop is up); `/gpu` and `/activity` needed none through v1.13.0. Session IDs are tracked per-connection.
 
-It also serves the local API (`lib/local_api.py`): `/v1/chat/completions`, `/v1/embeddings` and `/v1/models` at `http://127.0.0.1:8100/v1`, for software on that Mac. The server runs on every Mac in every mode. In Remote it passes API requests to the desktop's server (`lib/mac_to_mac.py`), and runs them on its own backends when the desktop can't. See the [guide](local-api.md) and the [design](superpowers/specs/2026-12-12-local-api-design.md).
+It also serves the local API (`lib/local_api.py`): chat, embeddings, images, speech and transcription at `http://127.0.0.1:8100/v1`, for software on that Mac. The server runs on every Mac in every mode. In Remote it passes API requests to the desktop's server (`lib/mac_to_mac.py`), and runs them on its own backends when the desktop can't. See the [guide](local-api.md) and the [design](superpowers/specs/2026-12-12-local-api-design.md).
 
 ### Profile server (`app/profile-server.py`)
 

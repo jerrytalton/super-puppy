@@ -92,7 +92,7 @@ async def send_to_mac(url: str, body: bytes | AsyncIterator[bytes], headers: dic
     limits = httpx.Timeout(SILENCE_LIMIT_S, connect=CONNECT_LIMIT_S)
     async with httpx.AsyncClient(timeout=limits) as client:
         request = client.build_request("POST", url, content=body, headers={
-            **headers, FORWARDED_HEADER: "1", "content-type": "application/json",
+            "content-type": "application/json", **headers, FORWARDED_HEADER: "1",
             "accept-encoding": "identity"})
         try:
             response = await client.send(request, stream=True)

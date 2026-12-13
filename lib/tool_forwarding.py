@@ -7,12 +7,10 @@ Either way it's one JSON line, then the files' bytes.
 """
 
 import asyncio
-import contextlib
 import json
 import os
 import re
 import shutil
-import tempfile
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass
@@ -23,19 +21,15 @@ from starlette.requests import ClientDisconnect, Request
 
 from lib.api_requests import ApiError
 from lib.local_api import Caller, Reply, error_response
-from lib.mac_to_mac import NotServed, ReplyLost, send_to_mac
+from lib.mac_to_mac import NotServed, send_to_mac
+from lib.private_folders import PRIVATE_FOLDER, new_private_folder
 from lib.tool_files import TOOL_INPUT_FILES, TOOL_OUTPUT_FILE
 
 MAX_INPUT_BYTES = 1_000_000_000
 _CHUNK_BYTES = 1 << 18
 
-# In /tmp, which the tools may always read. The process id tells a running
-# server's folders from the ones a killed server left.
-_FOLDER_PREFIX = "sp-forwarded-"
-
-# Where a caller's "/" is in a reply. Any call's folder, not only this one's:
-# a background job's reply is collected by a later call.
-_FOLDER_ROOT = re.compile(rf"(?:/private)?/tmp/{_FOLDER_PREFIX}\d+-\w+/(?:in|out)/")
+# Where a caller's "/" is in a reply.
+_CALLERS_ROOT = re.compile(PRIVATE_FOLDER.pattern + "(?:in|out)/")
 
 
 class _Incoming:
@@ -137,18 +131,6 @@ class _Folder:
         return place
 
 
-def remove_abandoned_folders() -> None:
-    """Delete what servers that were killed left behind. Not what a running
-    one is using: the tests start servers too."""
-    for folder in Path("/tmp").glob(f"{_FOLDER_PREFIX}*"):
-        with contextlib.suppress(ValueError, PermissionError):
-            owner = int(folder.name.removeprefix(_FOLDER_PREFIX).partition("-")[0])
-            try:
-                os.kill(owner, 0)
-            except ProcessLookupError:
-                shutil.rmtree(folder, ignore_errors=True)
-
-
 # (tool, arguments, calling Mac) -> the MCP CallToolResult, in JSON
 RunTool = Callable[[str, dict[str, Any], str], Awaitable[str]]
 
@@ -161,8 +143,7 @@ class ForwardedCalls:
         self._machine = machine
 
     async def handle(self, request: Request):
-        # mkdtemp makes it readable by this user only.
-        folder = _Folder(Path(tempfile.mkdtemp(prefix=f"{_FOLDER_PREFIX}{os.getpid()}-", dir="/tmp")))
+        folder = _Folder(new_private_folder())
 
         def clean_up() -> None:
             shutil.rmtree(folder.path, ignore_errors=True)
@@ -178,7 +159,7 @@ class ForwardedCalls:
         machine = self._machine(request)
 
         async def work(caller: Caller) -> None:
-            result = _FOLDER_ROOT.sub("/", await self._run_tool(tool, arguments, machine))
+            result = _CALLERS_ROOT.sub("/", await self._run_tool(tool, arguments, machine))
             size = output.stat().st_size if output and output.is_file() else None
             head = b'{"output": %s, "result": %s}\n' % (json.dumps(size).encode(), result.encode())
             await caller.start(200, {}, len(head) + (size or 0))
