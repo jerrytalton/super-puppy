@@ -28,7 +28,7 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from tests._stub_helpers import stubbed_modules  # noqa: E402
+from tests._stub_helpers import StubFastMCP, stubbed_modules  # noqa: E402
 
 _starlette_mock = MagicMock()
 _starlette_mock.middleware.base.BaseHTTPMiddleware = type(
@@ -39,6 +39,7 @@ _MCP_IMPORT_STUBS = {
     name: (_starlette_mock if name.startswith("starlette") else MagicMock())
     for name in (
         "httpx", "mcp", "mcp.server", "mcp.server.fastmcp",
+        "mcp.server.fastmcp.exceptions",
         "mcp.server.transport_security",
         "starlette", "starlette.middleware", "starlette.middleware.base",
         "starlette.responses",
@@ -51,19 +52,9 @@ _server_path = Path(__file__).resolve().parent.parent / "mcp"
 sys.path.insert(0, str(_server_path))
 
 with stubbed_modules(_MCP_IMPORT_STUBS):
-    # Make FastMCP return a mock whose .tool() decorator returns the function
-    # unchanged — that way @mcp.tool()-decorated functions remain callable
-    # from tests instead of being replaced with a MagicMock. Other attribute
-    # access falls through to MagicMock as before.
-    _fastmcp_instance = MagicMock()
-    _fastmcp_instance.tool = lambda *a, **kw: (lambda fn: fn)
-    # Default: no active MCP request → _current_client() returns "" (the real
-    # get_context() yields a context whose request is None outside a tool
-    # call). Tests that need attribution patch server._current_client or
+    # Tests that need attribution patch server._current_client or
     # server.mcp.get_context.
-    _fastmcp_instance.get_context.return_value.request_context.request = None
-    _fastmcp_mock = MagicMock(return_value=_fastmcp_instance)
-    sys.modules["mcp.server.fastmcp"].FastMCP = _fastmcp_mock
+    sys.modules["mcp.server.fastmcp"].FastMCP = StubFastMCP
     sys.modules["mcp.server.transport_security"].TransportSecuritySettings = \
         MagicMock()
 

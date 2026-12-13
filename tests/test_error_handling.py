@@ -32,7 +32,7 @@ os.environ.setdefault("MLX_URL", "http://localhost:8000")
 os.environ["PROFILE_IDLE_TIMEOUT"] = "0"
 os.environ["SP_ALLOW_NO_AUTH"] = "1"  # tests run without a real token
 
-from tests._stub_helpers import stubbed_modules  # noqa: E402
+from tests._stub_helpers import StubFastMCP, stubbed_modules  # noqa: E402
 
 hf_scanner_mock = MagicMock()
 hf_scanner_mock.scan_hf_cache = MagicMock(return_value=[])
@@ -60,6 +60,7 @@ _MCP_IMPORT_STUBS = {
     name: (_starlette_mock if name.startswith("starlette") else MagicMock())
     for name in (
         "httpx", "mcp", "mcp.server", "mcp.server.fastmcp",
+        "mcp.server.fastmcp.exceptions",
         "mcp.server.transport_security",
         "starlette", "starlette.middleware", "starlette.middleware.base",
         "starlette.responses",
@@ -72,9 +73,7 @@ _server_path = Path(__file__).resolve().parent.parent / "mcp"
 sys.path.insert(0, str(_server_path))
 
 with stubbed_modules(_MCP_IMPORT_STUBS):
-    _fastmcp_mock = MagicMock()
-    _fastmcp_mock.return_value = MagicMock()
-    sys.modules["mcp.server.fastmcp"].FastMCP = _fastmcp_mock
+    sys.modules["mcp.server.fastmcp"].FastMCP = StubFastMCP
     sys.modules["mcp.server.transport_security"].TransportSecuritySettings = \
         MagicMock()
     sys.modules["starlette.middleware.base"].BaseHTTPMiddleware = type(

@@ -26,6 +26,7 @@ from __future__ import annotations
 import sys
 from contextlib import contextmanager
 from typing import Iterator
+from unittest.mock import MagicMock
 
 
 @contextmanager
@@ -46,3 +47,21 @@ def stubbed_modules(stubs: dict[str, object]) -> Iterator[None]:
     finally:
         for name in added:
             sys.modules.pop(name, None)
+
+
+class StubFastMCP:
+    """Stands in for FastMCP, which the MCP server subclasses.
+
+    `.tool()` returns the decorated function unchanged, so tools stay callable
+    from tests. There is no active request, as outside a real tool call.
+    """
+
+    def __init__(self, *args: object, **kwargs: object) -> None:
+        self.get_context = MagicMock()
+        self.get_context.return_value.request_context.request = None
+
+    def tool(self, *args: object, **kwargs: object):
+        return lambda fn: fn
+
+    def __getattr__(self, name: str) -> MagicMock:
+        return MagicMock()

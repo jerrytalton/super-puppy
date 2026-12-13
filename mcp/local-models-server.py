@@ -28,9 +28,11 @@ from collections import OrderedDict, defaultdict
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from pathlib import Path
+from typing import Any
 
 import httpx
 from mcp.server.fastmcp import FastMCP
+from mcp.server.fastmcp.exceptions import ToolError
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from lib import activity
@@ -38,6 +40,7 @@ from lib.chat_replies import ds4_answer, mlx_answer, ollama_answer
 from lib.image_prompts import needs_prompt_upsampling, upsampled_prompt, upsampler_request
 from lib.media_jobs import open_media_job_lock
 from lib.stt import transcribe_in_process
+from lib.tool_files import tool_call_uses_files
 from lib.tts import synthesize_speech
 from lib.hf_scanner import (
     check_wan_snapshot_ready,
@@ -130,7 +133,28 @@ _SERVER_INSTRUCTIONS = (
     "second opinions, delegated reasoning while you keep working). "
     "Call local_models_status for what's live."
 )
-mcp = FastMCP("local-models", host=MCP_HOST, port=MCP_PORT,
+
+
+_REMOTE_FILES_REFUSED = (
+    "This tool ran on another Mac, which can't open your files or save results "
+    "to your disk. To use files, choose Local in the Super Puppy menu on your "
+    "Mac, restart Claude Code, and try again. Tools without files work as they are."
+)
+
+
+class _LocalModelsMCP(FastMCP):
+    async def call_tool(self, name: str, arguments: dict[str, Any]):
+        """Every tool call passes through here. File paths in a call from
+        another Mac mean that Mac's files, but would be resolved on this one:
+        at best "not found", at worst a different file at the same path."""
+        if _is_from_another_mac() and tool_call_uses_files(name, arguments):
+            logging.warning("refused %s from %s: it uses files on another Mac",
+                            name, _current_client() or "unknown-client")
+            raise ToolError(_REMOTE_FILES_REFUSED)
+        return await super().call_tool(name, arguments)
+
+
+mcp = _LocalModelsMCP("local-models", host=MCP_HOST, port=MCP_PORT,
               instructions=_SERVER_INSTRUCTIONS,
               transport_security=_transport_security)
 
@@ -276,6 +300,20 @@ def _current_client() -> str:
     if request is None:
         return ""
     return _validated_client(request.headers.get("x-sp-client", ""))
+
+
+def _is_from_another_mac() -> bool:
+    """Whether the request being handled came in through `tailscale serve`.
+
+    It sets these headers itself, replacing anything the caller sent. Host
+    can't tell: the caller chooses it.
+    """
+    try:
+        request = mcp.get_context().request_context.request
+    except (LookupError, ValueError):
+        return False
+    return request is not None and (
+        "x-forwarded-host" in request.headers or "x-forwarded-for" in request.headers)
 
 
 class BearerAuthMiddleware(BaseHTTPMiddleware):
