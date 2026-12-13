@@ -24,7 +24,7 @@ HEARTBEAT_S, SILENCE_LIMIT_S = 0.3, 1.2
 # text and then the reference clip, a drawing is the prompt, and a transcript
 # is what the recording holds. So a result shows what reached the Mac.
 _MEDIA_STAND_INS = """
-import lib.hf_scanner, lib.models, lib.stt, lib.tts
+import time, lib.hf_scanner, lib.models, lib.stt, lib.tts
 lib.hf_scanner.scan_hf_cache = lambda *_: [
     dict(name=name, task=task, total_params_b=1, model_type="cohere_asr_v2" if "cohere" in name else "")
     for name, task in MEDIA_MODELS.items()]
@@ -32,6 +32,11 @@ def speak(*, text, output_path, voice, ref_audio=None, **_):
     print("voice:", voice, flush=True)
     if text == "break":
         raise RuntimeError("no audio came out")
+    if text == "slow":
+        time.sleep(2)
+    if text == "half":
+        open(output_path, "wb").write(b"hal")
+        raise RuntimeError("disk full")
     clip = open(ref_audio, "rb").read() if ref_audio else b""
     open(output_path, "wb").write(b"spoken:" + text.encode() + clip)
 lib.tts.synthesize_speech = speak
@@ -49,6 +54,8 @@ output = pathlib.Path(given["--output"])
 if output.exists():  # mflux never overwrites
     output = output.with_name(output.stem + "_1" + output.suffix)
 output.write_bytes(b"drawn:" + given["--prompt"].encode())
+if given["--prompt"] == "half":
+    sys.exit("crashed after drawing")
 ''']
 lib.models.mflux_command = lambda _model: (DRAW[0], DRAW[1:])
 lib.models.mflux_edit_command = lambda _model: type("Edit", (), dict(
@@ -232,6 +239,15 @@ class Mac:
             f"socket.gethostname = lambda: {name!r}\n"
             f"MEDIA_MODELS = {media_models or {}!r}\n{_MEDIA_STAND_INS}\n"
             f"runpy.run_path({str(REPO / 'mcp/local-models-server.py')!r}, run_name='__main__')\n")
+        # `python -m mlx_video.generate` finds this one first.
+        (folder / "mlx_video").mkdir()
+        (folder / "mlx_video/__init__.py").touch()
+        (folder / "mlx_video/generate.py").write_text(
+            "import sys\ngiven = dict(zip(sys.argv[1::2], sys.argv[2::2]))\n"
+            "open(given['--output-path'], 'w').write('filmed:' + given['--prompt'])\n"
+            "if given['--prompt'] == 'half':\n"
+            "    open(given['--output-path'].replace('.png', '.temp.mp4'), 'w').close()\n"
+            "    sys.exit('crashed while filming')\n")
         # The MLX server's settings list models it could download as well.
         here = folder / "models"
         for model, kind in (("small-chat", "qwen3_5"), ("whisper-small", "whisper")):
@@ -249,7 +265,7 @@ class Mac:
             ["uv", "run", "--no-project", "--python", "3.12", "--with-requirements",
              str(REPO / "mcp/local-models-server.py"), "python", str(launcher)], cwd=folder,
             env={**os.environ, "HOME": str(folder), **_uv_folders(),
-                 "MCP_AUTH_TOKEN": TOKEN, "MCP_PORT": str(port),
+                 "MCP_AUTH_TOKEN": TOKEN, "MCP_PORT": str(port), "HF_HUB_OFFLINE": "1",
                  "SP_CONFIG_DIR": str(folder), "SP_ACTIVITY_DB": str(folder / "activity.db"),
                  "OLLAMA_URL": ollama.url, "MLX_URL": mlx.url, "DS4_URL": ds4.url,
                  "LAYA_URL": "http://127.0.0.1:1"},

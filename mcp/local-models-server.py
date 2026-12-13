@@ -26,7 +26,7 @@ import threading
 import time
 import uuid
 from collections import OrderedDict, defaultdict
-from collections.abc import AsyncIterator, Iterator
+from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager, contextmanager
 from contextvars import ContextVar
 from pathlib import Path
@@ -52,6 +52,7 @@ from lib.tool_files import (
     AUDIO_EXTS,
     TOOL_INPUT_FILES,
     TOOL_OUTPUT_FILE,
+    NewVersion,
     default_output_path,
     tool_call_uses_files,
 )
@@ -190,7 +191,7 @@ class _LocalModelsMCP(FastMCP):
         try:
             return await self._call_on_desktop(route, name, arguments)
         except NotServed as error:
-            why_here = f"{route.desktop_name} didn't answer ({error})"
+            why_here = f"{route.desktop_name} couldn't take it ({error})"
             if name == "local_collect":
                 raise ToolError(f"{why_here}. The job may still be there, so try again.") from error
             return await self._call_here(name, arguments, why_here)
@@ -271,7 +272,6 @@ _ALLOWED_ROOTS: tuple[Path, ...] = _load_allowed_roots()
 
 
 _IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".tiff", ".tif"}
-_AUDIO_EXTS = AUDIO_EXTS
 _VIDEO_EXTS = {".mp4", ".mov", ".webm", ".mkv", ".avi", ".m4v"}
 
 # Tools that ingest the contents of arbitrary files (translate, summarize,
@@ -347,12 +347,31 @@ def _validate_paths(paths: list[str], must_exist: bool = True,
     return None
 
 
-_INPUT_EXTS = {"text": _TEXT_EXTS, "image": _IMAGE_EXTS, "audio": _AUDIO_EXTS}
+def _prepare_output(path: str) -> str | None:
+    """Make the folder for a tool's result. Returns why it can't be saved
+    there, which is worth knowing before minutes of work."""
+    error = _validate_path(path, must_exist=False)
+    if error:
+        return error
+    target = Path(path).resolve()
+    if target.is_dir():
+        return f"Can't save to {path}: it is a folder"
+    if target.exists() and not os.access(target, os.W_OK):
+        return f"Can't replace {path}: it is read-only"
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+    except OSError as e:
+        return f"Can't save to {path}: {e}"
+    return None if os.access(target.parent, os.W_OK) else f"Can't save to {target.parent}"
+
+
+_INPUT_EXTS = {"text": _TEXT_EXTS, "image": _IMAGE_EXTS, "audio": AUDIO_EXTS}
 
 
 def _prepare_files(tool: str, arguments: dict[str, Any]) -> None:
-    """Make a call's paths absolute, and refuse here what the tool would
-    refuse: sent first, a secret file would already have left this Mac."""
+    """Refuse here what the tool would refuse: sent first, a secret file would
+    already have left this Mac. Paths become the real ones that were checked:
+    after a link, `..` means another folder than the text suggests."""
     if tool in TOOL_INPUT_FILES:
         argument, kind = TOOL_INPUT_FILES[tool]
         paths = input_paths(tool, arguments)
@@ -363,16 +382,15 @@ def _prepare_files(tool: str, arguments: dict[str, Any]) -> None:
         if unreadable:
             raise ToolError(f"Error: not a file: {unreadable}")
         if paths:
-            arguments[argument] = (os.path.abspath(paths[0]) if isinstance(arguments[argument], str)
-                                   else [os.path.abspath(path) for path in arguments[argument]])
+            arguments[argument] = (os.path.realpath(paths[0]) if isinstance(arguments[argument], str)
+                                   else [os.path.realpath(path) for path in arguments[argument]])
     if tool in TOOL_OUTPUT_FILE:
         argument, _ = TOOL_OUTPUT_FILE[tool]
-        target = os.path.abspath(arguments.get(argument) or default_output_path(tool))
-        error = _validate_path(target, must_exist=False)
-        # Found out now rather than after minutes of work.
-        if error or not os.access(os.path.dirname(target), os.W_OK):
-            raise ToolError(f"Error: {error or f'can not save to {target}'}")
-        arguments[argument] = target
+        target = arguments.get(argument) or default_output_path(tool)
+        error = _prepare_output(target)
+        if error:
+            raise ToolError(f"Error: {error}")
+        arguments[argument] = os.path.realpath(target)
 
 
 # Only the media models' names. The menu bar reads it without the token
@@ -1538,29 +1556,18 @@ async def _one_media_job_at_a_time() -> AsyncIterator[None]:
 
 
 async def _until_it_exits(generator_run: asyncio.Future):
-    """Await mflux or mlx-video running on a worker thread. Cancelling the
-    call doesn't stop it there, so a cancelled call keeps the media lock
-    until the generator exits; the next job would otherwise load beside it."""
+    """Await a generator running on a worker thread. Cancelling the call
+    doesn't stop it there, so a cancelled call keeps the media lock and its
+    files until the generator exits; the next job would otherwise load beside
+    it, and what it writes late would be left behind."""
     try:
         return await asyncio.shield(generator_run)
     except asyncio.CancelledError:
-        await asyncio.wait([generator_run])
+        # MCP's cancel is repeated until the call ends, so a bare wait here
+        # would be cancelled too.
+        with anyio.CancelScope(shield=True):
+            await asyncio.wait([generator_run])
         raise
-
-
-@contextmanager
-def _drawn_to(output_path: str) -> Iterator[Path]:
-    """Where mflux should draw what belongs at output_path. It never
-    overwrites: given a file that exists it saves beside it, as name_1.png,
-    and the old file would be reported as the result."""
-    target = Path(output_path).resolve()
-    drawing = target.with_name(f".{uuid.uuid4().hex}{target.suffix}")
-    try:
-        yield drawing
-        if drawing.exists():
-            drawing.replace(target)
-    finally:
-        drawing.unlink(missing_ok=True)
 
 
 def _image_candidates(task: str, override: str | None) -> list[str]:
@@ -1626,7 +1633,7 @@ async def local_image(
 
     if not output_path:
         output_path = default_output_path("local_image")
-    err = _validate_path(output_path, must_exist=False)
+    err = _prepare_output(output_path)
     if err:
         return f"Error: {err}"
 
@@ -1643,13 +1650,13 @@ async def local_image(
             caption_note = f"Prompt expanded by {upsampler}:\n{prompt}\n\n"
 
         if backend == "mflux":
-            with _gpu_request("mlx", f"image:{selected}"), _drawn_to(output_path) as drawing:
+            with _gpu_request("mlx", f"image:{selected}"), NewVersion(output_path) as new:
                 warning = _gpu_contention_warning("mlx")
                 loop = asyncio.get_event_loop()
                 binary, extra_args = mflux_command(selected)
                 try:
                     proc = await _until_it_exits(loop.run_in_executor(None, lambda: subprocess.run(
-                        [binary, *extra_args, "--prompt", prompt, "--output", str(drawing)],
+                        [binary, *extra_args, "--prompt", prompt, "--output", str(new.path)],
                         capture_output=True, text=True, timeout=600,
                         env={**os.environ, "PATH": f"/opt/homebrew/bin:{os.environ.get('PATH', '')}"},
                     )))
@@ -1659,8 +1666,9 @@ async def local_image(
                     return _missing_mflux_error(binary)
                 except subprocess.TimeoutExpired:
                     return "Error: image generation timed out after 10 minutes."
-                if not drawing.exists():
+                if not new.path.exists():
                     return f"Error: {binary} exited without drawing an image"
+                new.keep()
 
             size = Path(output_path).stat().st_size
             return f"{warning}[{selected} via mflux]\n\n{caption_note}Image saved to {output_path} ({size} bytes)"
@@ -1743,7 +1751,7 @@ async def local_image_edit(
 
     if not output_path:
         output_path = default_output_path("local_image_edit")
-    err = _validate_path(output_path, must_exist=False)
+    err = _prepare_output(output_path)
     if err:
         return f"Error: {err}"
 
@@ -1772,7 +1780,7 @@ async def _edit_image(selected: str, backend: str, source: str, prompt: str, out
                         f"request into one failed: {e}. Pass expand_prompt=False to send the request as written.")
             caption_note = f"Request expanded by {upsampler}:\n{prompt}\n\n"
 
-        with _gpu_request(backend, f"image_edit:{selected}"), _drawn_to(output_path) as drawing:
+        with _gpu_request(backend, f"image_edit:{selected}"), NewVersion(output_path) as new:
             warning = _gpu_contention_warning(backend)
 
             edit = mflux_edit_command(selected)
@@ -1780,7 +1788,7 @@ async def _edit_image(selected: str, backend: str, source: str, prompt: str, out
                 edit.binary, *edit.extra_args,
                 edit.image_flag, source,
                 "--prompt", prompt,
-                "--output", str(drawing),
+                "--output", str(new.path),
             ]
             if steps:
                 cmd += ["--steps", str(steps)]
@@ -1801,8 +1809,9 @@ async def _edit_image(selected: str, backend: str, source: str, prompt: str, out
                 return _missing_mflux_error(edit.binary)
             except subprocess.TimeoutExpired:
                 return "Error: image editing timed out after 10 minutes."
-            if not drawing.exists():
+            if not new.path.exists():
                 return f"Error: {edit.binary} exited without drawing an image"
+            new.keep()
 
         size = Path(output_path).stat().st_size
         return f"{warning}[{selected} via {backend}]\n\n{caption_note}Edited image saved to {output_path} ({size} bytes)"
@@ -1852,7 +1861,7 @@ async def local_video(
 
     if not output_path:
         output_path = default_output_path("local_video")
-    err = _validate_path(output_path, must_exist=False)
+    err = _prepare_output(output_path)
     if err:
         return f"Error: {err}"
 
@@ -1860,7 +1869,7 @@ async def local_video(
     logging.info("generate video %s (%s, %s): %s", selected, backend, mode, prompt[:50])
 
     async with _one_media_job_at_a_time():
-        with _gpu_request("mlx", f"video:{selected}"):
+        with _gpu_request("mlx", f"video:{selected}"), NewVersion(output_path) as new:
             warning = _gpu_contention_warning("mlx")
             loop = asyncio.get_event_loop()
 
@@ -1869,7 +1878,7 @@ async def local_video(
                 cmd = [
                     sys.executable, "-m", "mlx_video.generate_av",
                     "--prompt", prompt,
-                    "--output-path", output_path,
+                    "--output-path", str(new.path),
                 ]
                 if width:
                     cmd.extend(["--width", str(width)])
@@ -1883,7 +1892,7 @@ async def local_video(
                 cmd = [
                     sys.executable, "-m", "mlx_video.generate",
                     "--prompt", prompt,
-                    "--output-path", output_path,
+                    "--output-path", str(new.path),
                 ]
                 if image_path:
                     cmd.extend(["--image", image_path])
@@ -1910,7 +1919,7 @@ async def local_video(
                     sys.executable, "-m", "mlx_video.generate_wan",
                     "--model-dir", str(snapshot),
                     "--prompt", prompt,
-                    "--output-path", output_path,
+                    "--output-path", str(new.path),
                 ]
                 if image_path:
                     cmd.extend(["--image", image_path])
@@ -1931,9 +1940,9 @@ async def local_video(
                     return f"Error: video generation failed:\n{proc.stderr[-500:]}"
             except subprocess.TimeoutExpired:
                 return f"Error: video generation timed out after {timeout // 60} minutes."
-
-    if not Path(output_path).exists():
-        return f"Error: output video was not created at {output_path}"
+            if not new.path.exists():
+                return "Error: the generator exited without writing a video"
+            new.keep()
 
     size = Path(output_path).stat().st_size
     mb = size / (1024 * 1024)
@@ -1964,7 +1973,7 @@ async def local_transcribe(
     except ValueError:
         return "Error: no transcription model available."
 
-    err = _validate_path(audio_path, allowed_exts=_AUDIO_EXTS)
+    err = _validate_path(audio_path, allowed_exts=AUDIO_EXTS)
     if err:
         return f"Error: {err}"
 
@@ -2062,11 +2071,11 @@ async def local_speak(
         return "Error: no TTS model available: download the profile's TTS pick first."
     if not output_path:
         output_path = default_output_path("local_speak")
-    err = _validate_path(output_path, must_exist=False)
+    err = _prepare_output(output_path)
     if err:
         return f"Error: {err}"
     if ref_audio:
-        err = _validate_path(ref_audio, allowed_exts=_AUDIO_EXTS)
+        err = _validate_path(ref_audio, allowed_exts=AUDIO_EXTS)
         if err:
             return f"Error: {err}"
         try:
@@ -2081,15 +2090,16 @@ async def local_speak(
 
     logging.info("TTS %s: %s", model.split("/")[-1], text[:60])
 
-    with _gpu_request(backend, f"tts:{model.split('/')[-1]}"):
+    with _gpu_request(backend, f"tts:{model.split('/')[-1]}"), NewVersion(output_path) as new:
         warning = _gpu_contention_warning(backend)
         loop = asyncio.get_event_loop()
         try:
-            await loop.run_in_executor(None, lambda: synthesize_speech(
+            await _until_it_exits(loop.run_in_executor(None, lambda: synthesize_speech(
                 text=text, model=model, voice=voice, language=language,
-                output_path=output_path, ref_audio=ref_audio, ref_text=ref_text))
+                output_path=str(new.path), ref_audio=ref_audio, ref_text=ref_text)))
         except Exception as e:
             return f"Error generating speech: {e}"
+        new.keep()
 
     size = Path(output_path).stat().st_size
     return f"{warning}[{model.split('/')[-1]} via {backend}]\n\nAudio saved to {output_path} ({size} bytes)"

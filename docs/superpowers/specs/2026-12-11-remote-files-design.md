@@ -83,10 +83,11 @@ answers `GET /v1/models` with 404). A desktop that is only slow stays `remote`, 
 `FastMCP.call_tool` is the single point every tool call passes through; a subclass overrides it, with the
 logic in `lib/tool_forwarding.py`.
 
-**This Mac** makes the caller's paths absolute and checks them with the same roots and extension lists the
-tools use. That happens before anything is sent, or a prompt-injected `image_path=~/.ssh/id_rsa` would
-leave the laptop. It fills in a default output path when the caller gave none, checks that the output folder is
-writable (not after 15 minutes of work), then sends one `POST /forward`: a JSON line with the tool's name, arguments
+**This Mac** checks the caller's paths with the same roots and extension lists the tools use. That happens before
+anything is sent, or a prompt-injected `image_path=~/.ssh/id_rsa` would leave the laptop. It sends the real paths it
+checked, with links followed: after a link, `..` means another folder than the text suggests. It fills in a default
+output path when the caller gave none, makes the output folder and checks that the result can be saved there (not after
+15 minutes of work), then sends one `POST /forward`: a JSON line with the tool's name, arguments
 and file sizes, then the files' bytes. The reply has the same form, inside the framing the local API uses
 (`lib/mac_to_mac.py`).
 
@@ -109,8 +110,9 @@ paths are removed and notes added in both, and `call_tool` returns a `CallToolRe
 root is emptied when the server starts, for calls cut off by a restart. Files are read and written in chunks, so a
 large one doesn't delay other calls' keep-alives.
 
-**This Mac** writes each output to a temporary file beside its destination, and renames it only after the sizes and
-the end marker check out, so a dropped connection can't truncate an existing file.
+**This Mac** writes the output to a temporary file beside its destination, and renames it only once it's whole, so a
+dropped connection can't truncate an existing file. The tools themselves save the same way, only when they worked, so a
+failed one has no output to send.
 
 A table names each tool's file arguments: input or output, allowed extensions, default output name. A test
 walks every registered tool's signature and fails if a path-like argument is missing from it.
@@ -149,8 +151,8 @@ Closing the connection is the cancel. A spike showed how easily this goes wrong,
 
 This stops what a cancel stops today: chat and vision. Image and video jobs run to the end holding the one-job lock,
 and speech and transcription finish on their threads, exactly as they do for a local call. The staging directory is
-deleted once such a job exits. For the rest it's deleted at once; a speech or transcription thread that still needs
-it fails, with nobody waiting for the result.
+deleted once such a job or a speech thread exits. For the rest it's deleted at once; a transcription thread that still
+needs it fails, with nobody waiting for the result.
 
 Dropping a connection through the real `tailscale serve` was checked on the existing Playground stream:
 the desktop recorded the request as cancelled.

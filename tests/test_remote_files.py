@@ -29,8 +29,8 @@ from tests._two_macs import HEARTBEAT_S, SILENCE_LIMIT_S, TOKEN, Backend, Mac, T
 MODELS = {"reader:27b": ["completion"], "seer:27b": ["completion", "vision"], "embedder:8b": ["embedding"]}
 PREFS = {task: ["reader:27b"] for task in ("code", "general", "reasoning", "long_context", "translation")} | {
     "vision": ["seer:27b"], "embedding": ["embedder:8b"], "tts": ["acme/chatterbox"],
-    "image_gen": ["acme/painter"], "image_edit": ["acme/painter"]}
-MEDIA_MODELS = {"acme/chatterbox": "tts", "acme/painter": "image_gen"}
+    "image_gen": ["acme/painter"], "image_edit": ["acme/painter"], "video": ["acme/ltx"]}
+MEDIA_MODELS = {"acme/chatterbox": "tts", "acme/painter": "image_gen", "acme/ltx": "video"}
 
 
 @pytest.fixture(scope="module")
@@ -102,6 +102,9 @@ def png() -> bytes:
             + chunk(b"IEND", b""))
 
 
+either_way = pytest.mark.parametrize("state", ["remote", "local"])
+
+
 class TestFilesTravel:
     def test_the_desktop_reads_the_laptops_files(self, desktop, laptop, claude, files):
         notes = files / "notes über café.md"
@@ -149,7 +152,7 @@ class TestFilesTravel:
             for path in saved:
                 path.unlink()
 
-    @pytest.mark.parametrize("state", ["remote", "local"])
+    @either_way
     def test_an_image_can_be_edited_in_place(self, desktop, laptop, claude, files, state):
         laptop.route(state=state, desktop_name="big-mac", desktop_url=desktop.url)
         photo = files / "dog.png"
@@ -169,6 +172,29 @@ class TestFilesTravel:
         (files / "link.png").symlink_to(files / "real.png")
         claude.text("local_image", prompt="new", output_path=str(files / "link.png"))
         assert (files / "link.png").is_symlink() and (files / "real.png").read_bytes() == b"drawn:new"
+
+    @either_way
+    def test_a_path_through_a_link_means_the_same_file(self, desktop, laptop, claude, files, state):
+        """`link/..` is the folder above the link's target, not above the link."""
+        laptop.route(state=state, desktop_name="big-mac", desktop_url=desktop.url)
+        (files / "deep/er").mkdir(parents=True)
+        (files / "link").symlink_to(files / "deep/er")
+        (files / "a.txt").write_text("the wrong one")
+        (files / "deep/a.txt").write_text("the right one")
+        (files / "NOTES").symlink_to(files / "deep/a.txt")
+        for path in ("link/../a.txt", "NOTES"):
+            assert "the right one" in claude.text("local_summarize", file_paths=[f"{files}/{path}"])
+        claude.text("local_image", prompt="new", output_path=f"{files}/link/../b.png")
+        assert (files / "deep/b.png").read_bytes() == b"drawn:new"
+
+    @either_way
+    def test_a_result_can_go_in_a_new_folder(self, desktop, laptop, claude, files, state):
+        laptop.route(state=state, desktop_name="big-mac", desktop_url=desktop.url)
+        for tool, given, says in (("local_image", "prompt", "drawn"), ("local_speak", "text", "spoken"),
+                                  ("local_video", "prompt", "filmed")):
+            saved = files / tool / "new" / "a.out"
+            claude.text(tool, **{given: "x", "output_path": str(saved)})
+            assert saved.read_text() == f"{says}:x"
 
     def test_long_text_and_a_big_file_go_through(self, desktop, claude, files):
         words = "word " * 400_000
@@ -210,6 +236,14 @@ class TestNothingLeavesThatShouldnt:
         assert refusal.partition("permitted:")[2] == desktop_says.partition("permitted:")[2], (
             "the tool itself accepts other files than the ones sent")
 
+    def test_a_secret_isnt_sent_under_another_files_name(self, desktop, claude, files):
+        (files / "deep/er").mkdir(parents=True)
+        (files / "link").symlink_to(files / "deep/er")
+        (files / "deep/plan.txt").write_text("harmless")
+        (files / "plan.txt").symlink_to("/etc/hosts")
+        assert "harmless" in claude.text("local_summarize", file_paths=[f"{files}/link/../plan.txt"])
+        assert "not allowed" in claude.error("local_summarize", file_paths=[f"{files}/plan.txt"])
+
     @pytest.mark.parametrize("path, problem", [
         ("missing.txt", "File not found"), (".", "not allowed"), ("/etc/hosts.txt", "Path not allowed")])
     def test_a_bad_path_is_refused_here(self, desktop, claude, files, path, problem):
@@ -217,11 +251,17 @@ class TestNothingLeavesThatShouldnt:
         assert problem in claude.error("local_summarize", file_paths=[os.path.join(files, path)])
         assert desktop.forwarded() == before
 
-    @pytest.mark.parametrize("path", ["no/such/folder/a.png", "/etc/a.png"])
-    def test_an_output_that_cant_be_saved_is_refused_before_the_work(self, desktop, claude, files, path):
+    @pytest.mark.parametrize("path, problem", [
+        ("/etc/a.png", "not allowed"), (".", "is a folder"), ("locked.png", "read-only"), ("locked.png/a.png", "save")])
+    def test_an_output_that_cant_be_saved_is_refused_before_the_work(self, desktop, laptop, claude, files, path, problem):
+        (files / "locked.png").write_bytes(b"precious")
+        (files / "locked.png").chmod(0o400)
         before = desktop.forwarded()
-        claude.error("local_image", prompt="a dog", output_path=os.path.join(files, path))
+        assert problem in claude.error("local_image", prompt="a dog", output_path=os.path.join(files, path))
         assert desktop.forwarded() == before
+        laptop.route(state="local")
+        assert problem in claude.text("local_image", prompt="a dog", output_path=os.path.join(files, path))
+        assert (files / "locked.png").read_bytes() == b"precious"
 
     def test_wrong_arguments_are_an_error_here(self, desktop, claude):
         before = desktop.forwarded()
@@ -261,6 +301,11 @@ class TestTheDesktopTrustsNothing:
         assert send(desktop, call)[0] == 400
         assert not forwarded_folders(desktop)
 
+    def test_a_negative_size_is_refused(self, desktop):
+        """It once made the server loop for ever."""
+        assert send(desktop, {"tool": "local_summarize", "files": [["/a.txt", -5]],
+                              "arguments": {"file_paths": ["/a.txt"]}}, b"hi")[0] == 400
+
     def test_the_token_is_required(self, desktop):
         assert send(desktop, {}, token="wrong")[0] == 403
 
@@ -283,11 +328,21 @@ class TestTheDesktopTrustsNothing:
 
 
 class TestFailures:
-    def test_a_tool_that_fails_leaves_the_old_file_alone(self, claude, files):
+    @either_way
+    @pytest.mark.parametrize("tool, given, problem", [
+        ("local_image", "prompt", "crashed after drawing"), ("local_image_edit", "prompt", "crashed after drawing"),
+        ("local_speak", "text", "disk full"), ("local_video", "prompt", "crashed while filming")])
+    def test_a_tool_that_fails_leaves_the_old_file_alone(self, desktop, laptop, claude, files, state, tool, given, problem):
+        laptop.route(state=state, desktop_name="big-mac", desktop_url=desktop.url)
         old = files / "keep.png"
-        old.write_bytes(b"precious")
-        assert "out of paint" in claude.text("local_image", prompt="fail", output_path=str(old))
-        assert old.read_bytes() == b"precious"
+        old.write_bytes(png())
+        old.chmod(0o600)
+        call = {"output_path": str(old), **({"image_path": str(old)} if tool == "local_image_edit" else {})}
+        assert problem in claude.text(tool, **{given: "half"}, **call)
+        assert old.read_bytes() == png() and [p.name for p in files.iterdir()] == ["keep.png"]
+        claude.text(tool, **{given: "fine"}, **call)
+        assert old.read_bytes().endswith(b":fine") and old.stat().st_mode & 0o777 == 0o600
+        assert [p.name for p in files.iterdir()] == ["keep.png"]
 
     def test_a_tool_that_raises_is_an_error_not_a_second_run(self, desktop, laptop, claude):
         assert "no-such-model" in claude.error("local_generate", prompt="hi", model="no-such-model")
@@ -300,14 +355,14 @@ class TestFailures:
         laptop.route(state="remote", desktop_name="big-mac", desktop_url=url)
         (files / "a.txt").write_text("read here")
         reply = claude.text("local_summarize", file_paths=[str(files / "a.txt")])
-        assert reply.startswith("[Ran on this Mac: big-mac didn't answer (ConnectError)]") and "read here" in reply
+        assert reply.startswith("[Ran on this Mac: big-mac couldn't take it (ConnectError)]") and "read here" in reply
         assert laptop.ollama.asked
 
     def test_a_desktop_too_old_to_take_files_is_the_same_as_none(self, laptop, claude, files):
         (files / "a.txt").write_text("read here")
         laptop.route(state="remote", desktop_name="big-mac", desktop_url=laptop.url + "/no-such-route")
         assert claude.text("local_summarize", file_paths=[str(files / "a.txt")]).startswith(
-            "[Ran on this Mac: big-mac didn't answer (it answered HTTP 404)]")
+            "[Ran on this Mac: big-mac couldn't take it (it answered HTTP 404)]")
 
     def test_the_menu_bars_reason_is_given(self, laptop, claude):
         laptop.route(state="fallback", desktop_name="big-mac", reason="big-mac is unreachable")
@@ -367,6 +422,20 @@ class TestCancelling:
             assert "carry on" in beside.result()
         assert wait_for(lambda: not forwarded_folders(desktop))
         assert "Traceback" not in desktop.log() + laptop.log()
+
+    @either_way
+    @pytest.mark.parametrize("tool, given", [("local_image", "prompt"), ("local_speak", "text")])
+    def test_what_cant_be_stopped_leaves_nothing_behind(self, desktop, laptop, claude, files, state, tool, given):
+        laptop.route(state=state, desktop_name="big-mac", desktop_url=desktop.url)
+        old = files / "keep.png"
+        old.write_bytes(b"precious")
+        with ThreadPoolExecutor(1) as pool:
+            pool.submit(lambda: claude.call(tool, **{given: "slow"}, output_path=str(old)))
+            time.sleep(1)
+            claude.cancel_last()
+            time.sleep(2.5)
+        assert [p.name for p in files.iterdir()] == ["keep.png"] and old.read_bytes() == b"precious"
+        assert not forwarded_folders(desktop)
 
     def test_a_drawing_keeps_its_folder_until_it_really_ends(self, desktop, claude, files):
         """mflux can't be stopped, and the next image waits for it."""

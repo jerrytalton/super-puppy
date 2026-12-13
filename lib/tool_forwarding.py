@@ -11,7 +11,6 @@ import json
 import os
 import re
 import shutil
-import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -23,7 +22,7 @@ from lib.api_requests import ApiError
 from lib.local_api import Caller, Reply, error_response
 from lib.mac_to_mac import NotServed, send_to_mac
 from lib.private_folders import PRIVATE_FOLDER, new_private_folder
-from lib.tool_files import TOOL_INPUT_FILES, TOOL_OUTPUT_FILE
+from lib.tool_files import TOOL_INPUT_FILES, TOOL_OUTPUT_FILE, NewVersion
 
 MAX_INPUT_BYTES = 1_000_000_000
 _CHUNK_BYTES = 1 << 18
@@ -48,6 +47,8 @@ class _Incoming:
         return b"".join([*parts, end])
 
     async def copy(self, size: int, to: BinaryIO) -> None:
+        if size < 0:
+            raise ValueError("a file can't have a negative size")
         while size:
             if not self._waiting:
                 self._waiting = await anext(self._chunks)
@@ -102,15 +103,10 @@ async def call_on_desktop(url: str, headers: dict[str, str], tool: str,
         incoming = _Incoming(reply.chunks())
         answer = json.loads(await incoming.line())
         if answer["output"] is not None:
-            # Through a link to the file it names, as the tool itself would.
-            target = Path(arguments[TOOL_OUTPUT_FILE[tool][0]]).resolve()
-            partial = target.with_name(f".{uuid.uuid4().hex}.part")
-            try:
-                with partial.open("xb") as file:
+            with NewVersion(arguments[TOOL_OUTPUT_FILE[tool][0]]) as new:
+                with new.path.open("xb") as file:
                     await incoming.copy(answer["output"], file)
-                partial.replace(target)
-            finally:
-                partial.unlink(missing_ok=True)
+                new.keep()
     return answer["result"]
 
 
