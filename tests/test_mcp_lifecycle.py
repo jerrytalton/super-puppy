@@ -256,6 +256,14 @@ class TestStartMcpServerAdoptsHealthyOrphan:
         # lists pids in ascending order.
         client = subprocess.Popen([sys.executable, "-c", client_code],
                                   stdout=subprocess.PIPE, text=True)
+        # Tailscale can listen on the same port at this Mac's tailnet address.
+        other_address = subprocess.Popen(
+            [sys.executable, "-c",
+             "import socket, time\n"
+             "s = socket.socket(socket.AF_INET6); s.bind(('::1', %d)); s.listen()\n"
+             "print('listening', flush=True); time.sleep(60)" % port],
+            stdout=subprocess.PIPE, text=True)
+        assert other_address.stdout.readline().strip() == "listening"
         server = subprocess.Popen([sys.executable, "-c", server_code])
         real_check_output, real_popen = subprocess.check_output, subprocess.Popen
 
@@ -275,13 +283,13 @@ class TestStartMcpServerAdoptsHealthyOrphan:
                  patch.object(menubar.LocalModelsApp, "_configure_claude_mcp", MagicMock()):
                 _mcp_app()._start_mcp_server()
         finally:
-            client.kill()
-            server.kill()
-            client.wait()
-            server.wait()
+            for process in (client, other_address, server):
+                process.kill()
+                process.wait()
 
         killed = [call.args[0] for call in os_kill.call_args_list]
         assert client.pid not in killed, "a connected client was SIGTERM'd"
+        assert other_address.pid not in killed, "another address's listener was SIGTERM'd"
         assert killed == [server.pid]
 
     def test_no_orphan_just_spawns(self):
