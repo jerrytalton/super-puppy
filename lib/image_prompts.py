@@ -102,7 +102,8 @@ def upsampler_request(image_model_id: str, prompt: str, backend: str,
             "options": {**sampling, "num_predict": max_tokens},
             "messages": [{"role": "system", "content": system_prompt}, user],
         }
-        if wants_json:
+        # In JSON mode Qwen4 can repeat one token until Ollama aborts with a 500.
+        if wants_json and not upsampler_model.lower().startswith("qwen4"):
             body["format"] = "json"
         return UpsamplerRequest("/api/chat", body)
     if backend == "mlx":
