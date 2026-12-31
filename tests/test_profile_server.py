@@ -1557,6 +1557,8 @@ class TestRoutes:
             with patch.object(ps, "get_all_models", return_value=models), \
                  patch.object(ps, "load_default_prefs", return_value=prefs), \
                  patch.object(ps, "_is_safe_test_path", return_value=True), \
+                 patch.object(ps, "resolve_hf_snapshot", return_value=tmp_path), \
+                 patch.object(ps, "check_wan_snapshot_ready", return_value=None), \
                  patch.object(ps.subprocess, "run", fake_generator):
                 # Its own client: the fixture's keeps request contexts on the main thread.
                 worker = threading.Thread(target=lambda: ps.app.test_client().post("/api/test", json={
