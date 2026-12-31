@@ -389,6 +389,35 @@ class TestGenerateBudget:
         assert captured["client_kwargs"]["timeout"] == 600
 
 
+class TestQwen4Budget:
+    """Qwen4 can think past 8192 tokens before it answers, which comes back
+    as an error with no answer. Other models keep 8192: a Mac running
+    Qwen3.8 below 27 tok/s can't finish 16384 tokens inside the timeout."""
+
+    def _budget(self, model, call):
+        captured = {}
+        body = {"message": {"content": "done"}, "done_reason": "stop"}
+
+        async def run():
+            before = set(server._jobs)
+            await call()
+            for job_id in set(server._jobs) - before:
+                while server._jobs[job_id]["status"] == "running":
+                    await asyncio.sleep(0.01)
+
+        with patch.object(server, "pick_model", lambda task, override=None: (model, "ollama")), \
+             patch.object(server.httpx, "AsyncClient", _fake_async_client(json.dumps(body), captured)):
+            asyncio.run(run())
+        return captured["body"]["options"]["num_predict"]
+
+    @pytest.mark.parametrize("tool", ["local_generate", "local_dispatch"])
+    def test_only_qwen4_gets_the_larger_default(self, tool):
+        ask = getattr(server, tool)
+        assert self._budget("qwen4:35b-a3b-q4_K_M", lambda: ask("write a parser")) == 16384
+        assert self._budget("qwen3.8:27b-mlx", lambda: ask("write a parser")) == 8192
+        assert self._budget("qwen4:35b-a3b-q4_K_M", lambda: ask("write a parser", max_tokens=2048)) == 2048
+
+
 class TestNoAnswerIsAnError:
     """A model that spends its whole token budget thinking returns no
     answer. Returning "" (Ollama, MLX), the raw reasoning (MLX without a

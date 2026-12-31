@@ -1069,6 +1069,16 @@ def ollama_sampling(model: str) -> dict:
     return {}
 
 
+DEFAULT_MAX_TOKENS = 8192
+QWEN4_MAX_TOKENS = 16384
+
+
+def default_max_tokens(model: str) -> int:
+    # Qwen4 can think past 8192 tokens before it answers. Slower models can't
+    # finish 16384 tokens inside the chat timeout, so they keep the smaller cap.
+    return QWEN4_MAX_TOKENS if model.lower().startswith("qwen4") else DEFAULT_MAX_TOKENS
+
+
 def profile_ollama_models(profile: dict) -> set[str]:
     """The Ollama tags a profile's task picks need pulled locally.
 

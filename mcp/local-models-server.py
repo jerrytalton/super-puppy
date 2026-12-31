@@ -76,6 +76,7 @@ from lib.models import (
     LAYA_MULTILINGUAL_REPO,
     laya_params_b,
     LLM_BACKENDS,
+    default_max_tokens,
     ollama_sampling,
     MCP_PREFS_FILE,
     MCP_ROUTE_FILE,
@@ -1186,7 +1187,7 @@ async def local_generate(
     context_files: list[str] | None = None,
     model: str | None = None,
     system_prompt: str | None = None,
-    max_tokens: int = 8192,
+    max_tokens: int | None = None,
 ) -> str:
     """Generate code or text using a local model.
 
@@ -1198,7 +1199,7 @@ async def local_generate(
         context_files: Optional list of absolute file paths to include as context.
         model: Optional model name override. Use local_models_status to see available models.
         system_prompt: Optional system prompt.
-        max_tokens: Maximum tokens to generate, thinking included (default 8192).
+        max_tokens: Maximum tokens to generate, thinking included (default 8192, or 16384 on Qwen4).
     """
     is_code = any(w in prompt.lower() for w in [
         "code", "function", "class", "implement", "refactor", "convert",
@@ -1206,6 +1207,8 @@ async def local_generate(
     ])
     task = "code" if is_code else "general"
     model_name, backend = pick_model(task, model)
+    if max_tokens is None:
+        max_tokens = default_max_tokens(model_name)
 
     messages = []
     if system_prompt:
@@ -2449,7 +2452,7 @@ async def local_dispatch(
     model: str | None = None,
     context_files: list[str] | None = None,
     task_type: str = "reasoning",
-    max_tokens: int = 8192,
+    max_tokens: int | None = None,
 ) -> str:
     """Start a local model working on a task in the background. Returns immediately.
 
@@ -2466,9 +2469,11 @@ async def local_dispatch(
         model: Optional model override. Defaults to best reasoning model.
         context_files: Optional file paths to include as context.
         task_type: Task type for model selection (reasoning, code, general). Default: reasoning.
-        max_tokens: Maximum tokens to generate, thinking included (default 8192).
+        max_tokens: Maximum tokens to generate, thinking included (default 8192, or 16384 on Qwen4).
     """
     model_name, backend = pick_model(task_type, model)
+    if max_tokens is None:
+        max_tokens = default_max_tokens(model_name)
     job_id = uuid.uuid4().hex[:8]
 
     messages = []
