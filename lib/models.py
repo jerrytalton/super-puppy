@@ -768,7 +768,7 @@ TASK_FILTERS: dict[str, dict[str, Any]] = {
         # "qwen3" covers the whole line (3.5/3.6/3.8); ALWAYS_EXCLUDE
         # still drops qwen3-vl / qwen3-embedding.
         "include_names": [
-            "qwen3", "deepseek", "cogito", "nemotron",
+            "qwen3", "qwen4", "deepseek", "cogito", "nemotron",
             "gpt-oss", "llama3.3", "glm", "muse-glimmer",
         ],
         "exclude_names": ALWAYS_EXCLUDE,
@@ -803,7 +803,7 @@ TASK_FILTERS: dict[str, dict[str, Any]] = {
 # max_ram_gb cap gates model-pull validation in install.sh and the profile
 # server. The active default is 64gb (fits M5 / mid GPU class).
 
-PROFILES_VERSION = 40  # bump to force-refresh preset profiles on all machines
+PROFILES_VERSION = 41  # bump to force-refresh preset profiles on all machines
 
 # Image picks (2026-12 bake-off, judged with each model's own prompt
 # upsampler). Artificial Analysis text-to-image Elo: Ming-Image-0.2 1094
@@ -903,7 +903,7 @@ DEFAULT_PROFILES = {
         },
         "128gb": {
             "label": "128 GB",
-            "description": "M5 Max MacBook Pro (max RAM) — dense 27B + strong vision",
+            "description": "M5 Max MacBook Pro (max RAM) — Qwen4 for code, chat and vision",
             "max_ram_gb": 128,
             "warm": ["general", "embedding"],
             # Cohere only takes calls naming a language it knows; the rest need Whisper.
@@ -912,20 +912,23 @@ DEFAULT_PROFILES = {
                           # Until the machine's HF login accepts FLUX 3's license.
                           "image_edit": [FLUX2_KLEIN_4B_REPO]},
             "tasks": {
-                # Leads Qwen3-Coder-Next and the qwen3.6-27B coding tune on published
-                # coding benchmarks, and decodes faster through Ollama's MTP drafting.
-                "code": "qwen3.8:27b-mlx",
-                # Text tasks share the ~18GB -mlx quant, not -mlx-bf16: the
-                # bf16 tag's ~54GB footprint got evicted/reloaded under
-                # concurrent image+video+MLX load, corrupting context (it
-                # echoed a prior request's system prompt, observed on
-                # qwen3.6:27b-mlx-bf16). Same tag the 64gb tier uses.
-                "general": "qwen3.8:27b-mlx",
+                # Qwen4-35B-A3B leads Qwen3.8-27B on published coding and
+                # agentic benchmarks (Artificial Analysis Terminal-Bench 4.1
+                # 21.7 vs 5.6) and ties it on vision (MMMU-Pro 76.0). The GGUF
+                # tag, because its projector metadata is what vision detection
+                # trusts; one tag for all three, so one model stays resident.
+                "code": "qwen4:35b-a3b-q4_K_M",
+                "general": "qwen4:35b-a3b-q4_K_M",
+                # Qwen3.8 leads on GPQA and HLE-Diamond. The ~18GB -mlx quant,
+                # not -mlx-bf16: that tag's ~54GB footprint got evicted and
+                # reloaded under concurrent image+video+MLX load, corrupting
+                # context (seen on qwen3.6:27b-mlx-bf16).
                 "reasoning": "qwen3.8:27b-mlx",
-                # Same Qwen4 split as the 64gb tier (see the comment there).
+                # The NVFP4 tag reads long prompts about twice as fast as the
+                # GGUF (3,303 vs 1,775 tok/s at 29K tokens on an M5 Max).
                 "long_context": "qwen4:35b-a3b-nvfp4",
                 "translation": "qwen4:35b-a3b-nvfp4",
-                "vision": "qwen3.8:27b",
+                "vision": "qwen4:35b-a3b-q4_K_M",
                 "transcription": COHERE_TRANSCRIBE_REPO,
                 "decision": LAYA_MULTILINGUAL_REPO,
                 # Fish Audio Drama 3: top open TTS on Artificial Analysis

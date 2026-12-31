@@ -205,12 +205,12 @@ Profiles are keyed to the machine class they target — the installer picks one 
 |------|-----------------------------------------------|------|--------|---------|
 | **32GB** | `qwen3.5-9b` (small, fast) | (reuse) | `qwen3.8:27b` | embeddinggemma, Voxtral TTS, FLUX 3 image gen¶ |
 | **64GB** | `qwen3.8:27b-mlx` (dense, MLX); long-ctx/translate: `qwen4:35b-a3b-nvfp4`† | (reuse)§ | `qwen3.8:27b` | + computer-use, Voxtral TTS, FLUX 3 image gen + edit¶ |
-| **128GB** | `qwen3.8:27b-mlx` (dense, MLX); long-ctx/translate: `qwen4:35b-a3b-nvfp4`† | (reuse)§ | `qwen3.8:27b` | + video, Drama 3 TTS‡, Ming-Image gen + FLUX 3 edit¶ |
+| **128GB** | `qwen4:35b-a3b-q4_K_M`†; reasoning: `qwen3.8:27b-mlx`; long-ctx/translate: `qwen4:35b-a3b-nvfp4`† | (reuse) | (reuse) | + video, Drama 3 TTS‡, Ming-Image gen + FLUX 3 edit¶ |
 | **512GB** | `glm-5.2` (frontier)\* | `qwen3.8:27b-mlx`§ | `qwen3.8:27b` | full multimedia stack, Drama 3 TTS‡, Ming-Image gen + FLUX 3 edit¶ |
 
 A 256GB machine runs the `128gb` tier; a 512GB machine runs `512gb`.
 
-§ Code runs on `qwen3.8:27b-mlx` on every tier from 64GB up. Qwen3.8-27B
+§ Code runs on `qwen3.8:27b-mlx` on 64GB and 512GB. Qwen3.8-27B
 leads Qwen3-Coder-Next and the qwen3.6-27B coding tune on published coding
 benchmarks (LiveCodeBench v6 90.3, Terminal-Bench 2.1 73.0), and Ollama runs
 it at ~74 tok/s on an M3 Ultra using its multi-token prediction head, faster

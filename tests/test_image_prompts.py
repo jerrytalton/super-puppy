@@ -117,6 +117,13 @@ def test_ming_rewriter_describes_the_canvas_it_will_draw():
     assert body["options"] == {"temperature": 0, "presence_penalty": 0, "num_predict": 4096}
 
 
+def test_ming_rewriter_on_qwen4_skips_ollamas_json_mode():
+    """In JSON mode Qwen4 repeated one token on a Chinese New Year card
+    until Ollama aborted with a 500, every time. Without it, 8 of 8
+    layouts were valid; upsampled_prompt still checks each one."""
+    assert "format" not in upsampler_request(MING, "a fox", "ollama", "qwen4:35b-a3b-q4_K_M").body
+
+
 def test_ming_does_not_edit():
     with pytest.raises(ValueError, match="edit"):
         upsampler_request(MING, "make it blue", "ollama", "qwen3.8:27b", image_b64="aW1n")

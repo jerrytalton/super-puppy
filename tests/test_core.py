@@ -502,6 +502,13 @@ class TestLayaFoundation:
         assert LAYA_MULTILINGUAL_REPO not in profile_ollama_models(prof)
 
 
+def test_the_code_task_offers_qwen4():
+    """The code filter names model families. Without Qwen4's, the 128GB
+    preset's own code pick was missing from the Models page's code list."""
+    from lib.models import TASK_FILTERS, model_matches_filter
+    assert model_matches_filter("qwen4:35b-a3b-q4_K_M", 3.0, 1048576, TASK_FILTERS["code"])
+
+
 class TestOllamaSampling:
     def test_qwen_tags_get_temperature_override(self):
         """Ollama's official qwen3.x tags bake temperature 1.0 (verified via
@@ -536,7 +543,7 @@ class TestAutopull:
         from lib.models import DEFAULT_PROFILES, profile_ollama_models
         prof = DEFAULT_PROFILES["profiles"]["128gb"]
         assert profile_ollama_models(prof) == {
-            "qwen3.8:27b-mlx", "qwen3.8:27b",
+            "qwen3.8:27b-mlx", "qwen4:35b-a3b-q4_K_M",
             "qwen4:35b-a3b-nvfp4", "qwen3-embedding:8b",
         }
 

@@ -1,5 +1,13 @@
 # Super Puppy — Tasks
 
+## Checkpoint (2026-12-31) — Qwen4 for code, general and vision on 128GB (branch `feat/qwen4-128gb-preset`, PROFILES_VERSION 41; not released)
+
+**Last Known Good State:** The 128GB preset runs those three on `qwen4:35b-a3b-q4_K_M`; reasoning stays on Qwen3.8. Tested on an M5 Max: each job once through the real tool code, and Qwen4 as the image-prompt writer (8 of 8 Ming layouts valid without JSON mode, 7 of 8 with it; one FLUX 3 caption and one edit). `local_generate` and `local_dispatch` give Qwen4 16384 tokens (PR #64).
+
+**Next Step:** Release; 128GB Macs then pull 37GB. The live-model tests haven't been run on these changes.
+
+**Found, not fixed:** The Playground caps chats at 8192 tokens for every model, so Qwen4 with thinking on can run out there.
+
 ## Checkpoint (2026-12-13) — Long prompts, and starting servers in Remote (branch `fix/long-prompts-and-local-start`; not released)
 
 **Last Known Good State:** A prompt too long for an Ollama model is refused by every tool and the Playground, where Ollama used to drop its start and answer anyway. `start-local-models` starts nothing on a laptop in Remote; it had been looking for the desktop on a port that is no longer served. The menu bar had come to depend on that, so it now passes `--local`.
